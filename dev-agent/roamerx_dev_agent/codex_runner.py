@@ -26,6 +26,7 @@ _SHARED_HOME_ENTRIES = (
 _MODELS_CACHE_WARNING = "codex_models_manager::cache: failed to load models cache:"
 _MISSING_TOOL_OUTPUT_WARNING = "Custom tool call output is missing for call id:"
 _STALE_ROLLOUT_WARNING = "state db returned stale rollout path"
+_MODEL_PROVIDER_MISMATCH = "modelProviderMismatch"
 
 
 def is_known_models_cache_warning(text: str) -> bool:
@@ -34,6 +35,10 @@ def is_known_models_cache_warning(text: str) -> bool:
 
 def is_session_integrity_warning(text: str) -> bool:
     return _MISSING_TOOL_OUTPUT_WARNING in text or _STALE_ROLLOUT_WARNING in text
+
+
+def is_model_provider_mismatch_error(text: str) -> bool:
+    return _MODEL_PROVIDER_MISMATCH in text and "currentModelProvider" in text
 
 
 def is_missing_tool_output_warning(text: str) -> bool:
@@ -48,6 +53,7 @@ class CodexRunner:
         self._task_id: str | None = None
         self._cancel_requested = False
         self._session_integrity_error = False
+        self._model_provider_mismatch_error = False
 
     @property
     def active_task_id(self) -> str | None:
@@ -58,6 +64,11 @@ class CodexRunner:
     def had_session_integrity_error(self) -> bool:
         with self._lock:
             return self._session_integrity_error
+
+    @property
+    def had_model_provider_mismatch_error(self) -> bool:
+        with self._lock:
+            return self._model_provider_mismatch_error
 
     def run(
         self,
@@ -113,6 +124,7 @@ class CodexRunner:
             self._task_id = task_id
             self._cancel_requested = False
             self._session_integrity_error = False
+            self._model_provider_mismatch_error = False
 
         last_message = ""
         try:
@@ -147,6 +159,9 @@ class CodexRunner:
                     if stream_name == "stderr" and is_missing_tool_output_warning(text):
                         with self._lock:
                             self._session_integrity_error = True
+                    if stream_name == "stderr" and is_model_provider_mismatch_error(text):
+                        with self._lock:
+                            self._model_provider_mismatch_error = True
                     parsed = None
                     if stream_name == "stdout":
                         try:

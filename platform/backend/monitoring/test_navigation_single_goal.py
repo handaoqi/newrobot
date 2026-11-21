@@ -101,6 +101,26 @@ class NavigationSingleGoalTests(TestCase):
         command = RemoteCommand.objects.get(pk=response.data["id"])
         self.assertEqual(command.payload["wait_seconds"], 180.0)
 
+    def test_second_operator_localization_command_reuses_active_command(self):
+        active = RemoteCommand.objects.create(
+            robot=self.robot,
+            command_type="nav.relocalize",
+            status="executing",
+            payload={"seed_source": "progressive"},
+            expires_at=timezone.now() + timezone.timedelta(minutes=10),
+        )
+
+        response = self.client.post(
+            f"/api/robots/{self.robot.id}/navigation/initial-pose/",
+            {"seed_source": "rtk", "wait_seconds": 30},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data["code"], "LOCALIZATION_COMMAND_BUSY")
+        self.assertEqual(response.data["active_command"]["id"], str(active.id))
+        self.assertEqual(RemoteCommand.objects.count(), 1)
+
     def test_rtk_initial_pose_forwards_validation_budget_and_navigation_start(self):
         response = self.client.post(
             f"/api/robots/{self.robot.id}/navigation/initial-pose/",

@@ -21,7 +21,7 @@ const turns = ref([])
 const conversationThreadId = ref('')
 const selectedRobotId = ref('')
 const workspace = ref('robot-main')
-const model = ref('gpt-5.6-terra')
+const model = ref('gpt-6.1-sol')
 const prompt = ref('')
 const submitting = ref(false)
 const cancelling = ref(false)
@@ -34,9 +34,13 @@ let refreshTimer = null
 
 const terminalStates = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'rejected'])
 const modelOptions = [
-  { value: 'gpt-5.6-terra', label: 'Terra（默认 · 均衡）' },
-  { value: 'gpt-5.6-sol', label: 'Sol（复杂任务）' },
-  { value: 'gpt-5.6-luna', label: 'Luna（快速任务）' },
+  { value: 'gpt-6-astra', label: 'GPT-6 Astra' },
+  { value: 'gpt-6-sol', label: 'GPT-6 Sol' },
+  { value: 'gpt-6-luna', label: 'GPT-6 Luna' },
+  { value: 'gpt-6.1-sol', label: 'GPT-6.1 Sol（默认）' },
+  { value: 'gpt-5.6-terra', label: 'GPT-5.6 Terra（均衡）' },
+  { value: 'gpt-5.6-sol', label: 'GPT-5.6 Sol（复杂任务）' },
+  { value: 'gpt-5.6-luna', label: 'GPT-5.6 Luna（快速任务）' },
 ]
 
 const selectedAgent = computed(() => (
@@ -49,6 +53,16 @@ const canSubmit = computed(() => (
 
 const activeTask = computed(() => (
   tasks.value.find(item => String(item.robot) === String(selectedRobotId.value) && !terminalStates.has(item.status))
+))
+
+const currentTurn = computed(() => (
+  turns.value.find(turn => turn.task.id === activeTask.value?.id)
+  || turns.value.at(-1)
+  || null
+))
+
+const currentTurnNumber = computed(() => (
+  currentTurn.value ? turns.value.findIndex(turn => turn.task.id === currentTurn.value.task.id) + 1 : 0
 ))
 
 const statusText = computed(() => (
@@ -355,23 +369,23 @@ onBeforeUnmount(() => {
               <strong>等待任务</strong>
               <span>提交开发指令后，Codex 的分析、命令和结果会显示在这里。</span>
             </div>
-            <section v-for="(turn, turnIndex) in turns" :key="turn.task.id" class="conversation-turn">
+            <section v-if="currentTurn" :key="currentTurn.task.id" class="conversation-turn">
               <div class="user-message">
                 <span class="message-role">你</span>
                 <div>
-                  <p>{{ turn.task.prompt }}</p>
+                  <p>{{ currentTurn.task.prompt }}</p>
                   <small>
-                    第 {{ turnIndex + 1 }} 轮 · {{ formatTime(turn.task.created_at) }} · {{ turn.task.workspace }}
-                    · {{ turn.task.model || 'gpt-5.6-terra' }}
+                    第 {{ currentTurnNumber }} 轮 · {{ formatTime(currentTurn.task.created_at) }} · {{ currentTurn.task.workspace }}
+                    · {{ currentTurn.task.model || 'gpt-6.1-sol' }}
                   </small>
                 </div>
               </div>
-              <div v-if="!turn.events.length && !terminalStates.has(turn.task.status)" class="turn-pending">
+              <div v-if="!currentTurn.events.length && !terminalStates.has(currentTurn.task.status)" class="turn-pending">
                 Codex 正在接收并处理本轮指令…
               </div>
               <div
-                v-for="event in visibleEvents(turn.events)"
-                :key="eventKey(turn.task.id, event)"
+                v-for="event in visibleEvents(currentTurn.events)"
+                :key="eventKey(currentTurn.task.id, event)"
                 class="terminal-line"
                 :class="eventClass(event)"
               >

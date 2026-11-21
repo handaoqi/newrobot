@@ -16,8 +16,16 @@ from .models import DevelopmentAgentState, DevelopmentTask, DevelopmentTaskEvent
 
 
 ALLOWED_WORKSPACES = {"robot-main", "cloud-platform"}
-DEFAULT_CODEX_MODEL = "gpt-5.6-terra"
-ALLOWED_CODEX_MODELS = {"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"}
+DEFAULT_CODEX_MODEL = "gpt-6.1-sol"
+ALLOWED_CODEX_MODELS = {
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-6-astra",
+    "gpt-6-luna",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+}
 CONVERSATION_TASK_LIMIT = 50
 CONVERSATION_EVENT_LIMIT = 5000
 

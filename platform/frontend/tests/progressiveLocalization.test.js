@@ -341,3 +341,35 @@ test('operator conflicts terminate the single NDT-first initialization command',
   )
   assert.deepEqual(actions, ['relocalize'])
 })
+
+test('operator conflict waits for the active localization command instead of creating another one', async () => {
+  const calls = []
+  const progress = []
+  const result = await initializeProgressiveLocalization({
+    mapId: 12,
+    robotId: 3,
+    mapVersion: 'v12',
+    dependencies: {
+      activateRouteMap: async () => ({ navigationStatus: {} }),
+      sendRobotNavigationCommand: async () => {
+        const error = new Error('已有定位初始化正在执行')
+        error.payload = {
+          code: 'LOCALIZATION_COMMAND_BUSY',
+          active_command: { id: 'active-localization', status: 'executing' },
+        }
+        throw error
+      },
+      waitForRobotCommand: async (_robotId, command, options) => {
+        calls.push([command.id, options.timeoutMs])
+        options.onProgress({ ...command, status: 'executing' })
+        return { ...command, status: 'succeeded' }
+      },
+    },
+    onProgress: message => progress.push(message),
+  })
+
+  assert.deepEqual(calls, [['active-localization', 420_000]])
+  assert.equal(result.command.id, 'active-localization')
+  assert.equal(result.selectedSource, 'existing_operator')
+  assert.ok(progress.some(message => message.includes('已有定位初始化正在执行')))
+})

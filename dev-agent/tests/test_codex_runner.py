@@ -4,6 +4,7 @@ from pathlib import Path
 from roamerx_dev_agent.codex_runner import (
     CodexRunner,
     is_known_models_cache_warning,
+    is_model_provider_mismatch_error,
     is_session_integrity_warning,
 )
 from roamerx_dev_agent.config import CodexConfig
@@ -131,3 +132,23 @@ def test_recognizes_recoverable_session_warnings():
     assert is_session_integrity_warning(
         "ERROR codex_rollout::list: state db returned stale rollout path for thread abc"
     )
+
+
+def test_provider_mismatch_is_reported_and_cleared_on_the_next_run(tmp_path: Path):
+    warning = '{"error":"modelProviderMismatch","currentModelProvider":"relay"}'
+    assert is_model_provider_mismatch_error(warning)
+    assert not is_model_provider_mismatch_error("unrelated provider error")
+    fake = tmp_path / "codex"
+    fake.write_text(f"#!/bin/sh\nread prompt\nprintf '%s\\n' '{warning}' >&2\nexit 1\n")
+    fake.chmod(0o755)
+    runner = CodexRunner(CodexConfig(binary=str(fake), home=str(tmp_path), timeout_seconds=30))
+    args = dict(
+        task_id="task", prompt="hello", workspace=str(tmp_path), session_id=None,
+        model="gpt-6.1-sol", on_output=lambda *_: None,
+    )
+    assert runner.run(**args)[0] == 1
+    assert runner.had_model_provider_mismatch_error is True
+
+    fake.write_text("#!/bin/sh\nread prompt\nexit 0\n")
+    assert runner.run(**args)[0] == 0
+    assert runner.had_model_provider_mismatch_error is False

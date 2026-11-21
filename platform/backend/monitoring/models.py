@@ -1647,7 +1647,7 @@ class DevelopmentConversationState(BaseTimestampModel):
     )
     mode = models.CharField(max_length=16, choices=MODE_CHOICES, default="execute")
     workspace = models.CharField(max_length=64, default="robot-main")
-    model = models.CharField(max_length=64, default="gpt-5.6-terra")
+    model = models.CharField(max_length=64, default="gpt-6.1-sol")
 
 
 class DevelopmentTask(BaseTimestampModel):
@@ -1668,7 +1668,7 @@ class DevelopmentTask(BaseTimestampModel):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     robot = models.ForeignKey(Robot, related_name="development_tasks", on_delete=models.PROTECT)
     workspace = models.CharField(max_length=64)
-    model = models.CharField(max_length=64, default="gpt-5.6-terra")
+    model = models.CharField(max_length=64, default="gpt-6.1-sol")
     execution_mode = models.CharField(
         max_length=16,
         choices=[("plan", "规划对话"), ("execute", "执行任务")],

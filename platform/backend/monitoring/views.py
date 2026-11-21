@@ -4260,6 +4260,27 @@ class RobotDebugLogSessionDetailView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+_ACTIVE_LOCALIZATION_COMMAND_STATES = {"created", "published", "accepted", "executing"}
+
+
+def _active_localization_command(robot: Robot):
+    return robot.remote_commands.filter(
+        command_type__in=["nav.initial_pose", "nav.relocalize"],
+        status__in=_ACTIVE_LOCALIZATION_COMMAND_STATES,
+    ).order_by("-issued_at").first()
+
+
+def _localization_command_busy_response(command: RemoteCommand):
+    return Response(
+        {
+            "detail": "已有定位初始化正在执行，请等待当前操作完成。",
+            "code": "LOCALIZATION_COMMAND_BUSY",
+            "active_command": RemoteCommandSerializer(command).data,
+        },
+        status=status.HTTP_409_CONFLICT,
+    )
+
+
 class RobotNavigationCommandView(APIView):
     permission_classes = [permissions.AllowAny]
     command_type = ""
@@ -4272,6 +4293,10 @@ class RobotNavigationCommandView(APIView):
                 {"detail": "机器狗 Edge Agent 当前离线，无法启动导航栈。"},
                 status=status.HTTP_409_CONFLICT,
             )
+        if self.command_type == "nav.relocalize":
+            active_command = _active_localization_command(robot)
+            if active_command:
+                return _localization_command_busy_response(active_command)
         command = CommandService.create_robot_command(
             robot=robot,
             command_type=self.command_type,
@@ -4306,6 +4331,9 @@ class RobotNavigationInitialPoseView(APIView):
                 {"detail": "机器狗 Edge Agent 当前离线，无法设置初始定位。"},
                 status=status.HTTP_409_CONFLICT,
             )
+        active_command = _active_localization_command(robot)
+        if active_command:
+            return _localization_command_busy_response(active_command)
         seed_source = str(request.data.get("seed_source") or "").strip()
         supplied = [request.data.get(field) is not None for field in ("x", "y", "yaw")]
         if not any(supplied) and seed_source not in {"mapping_start", "last_trusted", "rtk"}:

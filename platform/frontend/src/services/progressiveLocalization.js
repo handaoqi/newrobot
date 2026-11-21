@@ -69,6 +69,33 @@ export function localizationCommandVerified(command) {
   return true
 }
 
+function activeLocalizationCommand(error) {
+  const code = String(error?.payload?.code || error?.error_code || error?.code || '').trim()
+  if (code !== 'LOCALIZATION_COMMAND_BUSY') return null
+  const command = error?.payload?.active_command
+  return command?.id ? command : null
+}
+
+async function waitForActiveLocalizationCommand({
+  error,
+  robotId,
+  waitCommand,
+  onProgress,
+  onCommand,
+  timeoutMs,
+}) {
+  const command = activeLocalizationCommand(error)
+  if (!command) throw error
+  onProgress('已有定位初始化正在执行，正在等待其完成')
+  return waitCommand(robotId, command, {
+    timeoutMs,
+    onProgress: latest => {
+      onProgress(`等待已有定位初始化 · ${latest.status || 'created'}`)
+      onCommand({ phase: 'localization', command: latest, showCandidates: true, source: 'existing_operator' })
+    },
+  })
+}
+
 export async function initializeProgressiveLocalization({
   mapId,
   robotId,
@@ -109,7 +136,27 @@ export async function initializeProgressiveLocalization({
     localizationMode,
   })
   onProgress('地图已下发，先搜索建图原点及附近候选并提交最优 NDT，再由 FAST-LIO + IMU 接管，最后执行 RTK/UKF/NDT 二次校正')
-  const createdCommand = await sendCommand(robotId, 'relocalize', payload, { traceId })
+  let createdCommand
+  try {
+    createdCommand = await sendCommand(robotId, 'relocalize', payload, { traceId })
+  } catch (error) {
+    const command = await waitForActiveLocalizationCommand({
+      error,
+      robotId,
+      waitCommand,
+      onProgress,
+      onCommand,
+      timeoutMs: progressiveLocalizationTimeoutMs(payload),
+    })
+    return {
+      activation,
+      payload,
+      command,
+      selectedSource: 'existing_operator',
+      rtkAttempted: false,
+      rtkAttempt: null,
+    }
+  }
   const command = await waitCommand(robotId, createdCommand, {
     timeoutMs: progressiveLocalizationTimeoutMs(payload),
     onProgress: latest => {

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import socket
 import shutil
 import signal
 import subprocess
@@ -72,6 +73,35 @@ def navigation_status_observation(snapshot: object) -> dict:
         actual_age is None and requested_age is None
     )
     return navigation
+
+
+_WATCHDOG_INTERVAL_SECONDS = 10.0
+_WATCHDOG_LAST_PING = 0.0
+
+
+def _watchdog_ping() -> None:
+    """Report liveness to systemd so a hung edge agent is restarted.
+
+    Talks to NOTIFY_SOCKET directly to avoid a Python dependency.  When the
+    process was not started by systemd the variable is absent and this is a
+    no-op, so running the agent by hand stays unaffected.
+    """
+    global _WATCHDOG_LAST_PING
+    now = time.monotonic()
+    if now - _WATCHDOG_LAST_PING < _WATCHDOG_INTERVAL_SECONDS:
+        return
+    _WATCHDOG_LAST_PING = now
+    path = os.environ.get("NOTIFY_SOCKET")
+    if not path:
+        return
+    if path.startswith("@"):
+        path = "\0" + path[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(path)
+            sock.send(b"WATCHDOG=1")
+    except OSError:
+        pass
 
 
 class EdgeAgentApplication:
@@ -260,6 +290,10 @@ class EdgeAgentApplication:
         self._docking_undock_pending = False
         self.charge_control_adapter.set_charge_started_handler(self._handle_charge_started)
         self.charge_control_adapter.set_full_charge_handler(self._finish_docking_undock)
+        self.charge_control_adapter.set_idle_provider(self._charge_auto_start_allowed)
+        self.charge_control_adapter.set_posture_handlers(
+            self._auto_charge_lie_down, self._auto_charge_stand_up
+        )
         self.task_executor.docking_arrived_handler = self._start_docking_charge
         self.audio_control_adapter = AudioControlAdapter(config.audio_control)
         self.safety = SafetyPolicy(config.safety, self.safety_state)
@@ -311,6 +345,9 @@ class EdgeAgentApplication:
         os._exit(70)
 
     def start(self) -> None:
+        # Boot can take tens of seconds (service reconcile, MQTT, telemetry probes).
+        # Report liveness before and during that work, or systemd would kill us.
+        _watchdog_ping()
         self.power_mode_controller.reconcile_startup()
         if self.ros_runtime:
             self.ros_runtime.start()
@@ -333,6 +370,7 @@ class EdgeAgentApplication:
         self.structured_logs.emit("INFO", "system", "edge.started", "Edge Agent 已启动")
         self.structured_logs.flush()
         self._publish_sync_request()
+        _watchdog_ping()
         self._threads = [
             threading.Thread(target=self._heartbeat_loop, daemon=True, name="heartbeat"),
             threading.Thread(target=self._status_loop, daemon=True, name="status"),
@@ -427,6 +465,33 @@ class EdgeAgentApplication:
             message="充电服务已启动，等待蓝牙与极片接触",
             extra={"dock": result},
         )
+
+    def _charge_auto_start_allowed(self) -> bool:
+        """Automatic charging must never interrupt a task or a moving robot."""
+        try:
+            if self.task_executor.has_active_task():
+                return False
+            navigation = getattr(self, "navigation", None)
+            is_stopped = getattr(navigation, "is_robot_stopped", None)
+            if callable(is_stopped) and not is_stopped():
+                return False
+        except Exception:
+            LOGGER.exception("auto-charge idle check failed")
+            return False
+        return True
+
+    def _auto_charge_lie_down(self) -> None:
+        """自动充电前先趴下：极片接触靠狗身压住桩面，站立时永远接触不到。"""
+        action = getattr(self.navigation, "remote_teleop_action", None)
+        if not callable(action):
+            raise RuntimeError("remote teleop adapter unavailable")
+        action("lie_down")
+
+    def _auto_charge_stand_up(self) -> None:
+        action = getattr(self.navigation, "remote_teleop_action", None)
+        if not callable(action):
+            raise RuntimeError("remote teleop adapter unavailable")
+        action("stand_up")
 
     def _refresh_charge_power(self) -> dict:
         power = self.system_telemetry.poll_power()
@@ -595,6 +660,7 @@ class EdgeAgentApplication:
     def _heartbeat_loop(self) -> None:
         started = time.monotonic()
         while not self.stop_event.wait(self.config.telemetry.heartbeat_interval_seconds):
+            _watchdog_ping()
             context = self.task_executor.context
             self.mqtt.publish_presence(
                 "presence.heartbeat",
@@ -613,6 +679,7 @@ class EdgeAgentApplication:
 
     def _status_loop(self) -> None:
         while not self.stop_event.wait(self.config.telemetry.status_interval_seconds):
+            _watchdog_ping()
             try:
                 mapping_status = self.mapping_adapter.status()
                 self._observe_mapping_health(mapping_status)

@@ -4,11 +4,15 @@ import uuid
 from dataclasses import dataclass
 
 
-DEFAULT_CODEX_MODEL = "gpt-5.6-terra"
+DEFAULT_CODEX_MODEL = "gpt-6.1-sol"
 ALLOWED_CODEX_MODELS = frozenset({
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
+    "gpt-6-astra",
+    "gpt-6-luna",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
 })
 ALLOWED_EXECUTION_MODES = frozenset({"plan", "execute"})
 _WAKE_COMMAND_PREFIX_PUNCTUATION = "，,。！？!?：:；;"

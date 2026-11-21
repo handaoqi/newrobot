@@ -48,6 +48,16 @@ class ChargeControlAdapter:
         self._low_battery_handler = None
         self._full_charge_handler = None
         self._charge_started_handler = None
+        self._idle_provider = None
+        self._auto_charge_thread: threading.Thread | None = None
+        self._auto_charge_samples = 0
+        self._last_auto_charge_attempt_at: float | None = None
+        self._idle_since: float | None = None
+        self._pending_contact_timeout: float | None = None
+        self._rollback_thread: threading.Thread | None = None
+        self._lie_down_handler = None
+        self._stand_up_handler = None
+        self._auto_charge_active = False
         persisted = store.get_metadata("low_battery_episode") if store else None
         self._low_battery_episode = persisted if isinstance(persisted, dict) else {}
 
@@ -60,6 +70,19 @@ class ChargeControlAdapter:
 
     def set_charge_started_handler(self, handler) -> None:
         self._charge_started_handler = handler
+
+    def set_idle_provider(self, provider) -> None:
+        """Register the application-level "robot is idle" check for auto charging."""
+        self._idle_provider = provider
+
+    def set_posture_handlers(self, lie_down, stand_up) -> None:
+        """Register the posture commands used by automatic charging.
+
+        极片接触是"狗身压住桩面"的机械结果，所以盲试前必须先让机器人趴下；
+        失败回滚或充满之后要再站起来。
+        """
+        self._lie_down_handler = lie_down
+        self._stand_up_handler = stand_up
 
     def start(self) -> dict:
         with self._lock:
@@ -268,6 +291,7 @@ class ChargeControlAdapter:
                 # optional diagnostic fails. Reconcile the UI with the BMS
                 # instead of permanently showing "stopping charge".
                 self._set_charge_stage("idle", "")
+            self._maybe_auto_charge_on_dock(power)
             self._observe_low_battery(power)
             return
 
@@ -291,6 +315,159 @@ class ChargeControlAdapter:
                 name="full-charge-restore",
             )
             self._completion_thread.start()
+
+    def _idle_state(self, now: float) -> tuple[bool, float]:
+        """(机器人是否空闲, 已空闲多少秒)。
+
+        空闲时长由遥测节拍累计，用于"停了很久才允许盲试充电"，避免走廊测试中
+        任务间隙被误判为停在桩上。
+        """
+        idle = True
+        if callable(self._idle_provider):
+            try:
+                idle = bool(self._idle_provider())
+            except Exception:
+                LOGGER.exception("auto-charge idle check failed; skipping this cycle")
+                idle = False
+        with self._lock:
+            if not idle:
+                self._idle_since = None
+            elif self._idle_since is None:
+                self._idle_since = now
+            return idle, (now - self._idle_since if self._idle_since else 0.0)
+
+    def _maybe_auto_charge_on_dock(self, power: dict) -> None:
+        """低电量且空闲时自动开始充电。
+
+        接触确认只有在充电桩控制器运行后才会上报，而控制器要等"趴下"动作才启动。
+        所以只等接触会形成死锁：机器人停在桩上永远不满足条件。这里改为：
+        - 已有接触 → 直接充；
+        - 没有接触，但机器人已经空闲超过 auto_charge_idle_seconds → 允许盲试一次，
+          由 dock_contact_wait_timeout 兜底，超时后自动回滚（见 _monitor_pending_dock）。
+        """
+        if not self.config.auto_charge_on_dock_enabled:
+            return
+        if not power.get("available") or power.get("percent") is None:
+            with self._lock:
+                self._auto_charge_samples = 0
+            return
+        percent = int(power["percent"])
+        if percent > self.config.auto_charge_on_dock_percent:
+            with self._lock:
+                self._auto_charge_samples = 0
+            return
+        now = time.monotonic()
+        dock_confirmed = self._charger_ready(power)
+        idle, idle_seconds = self._idle_state(now)
+        if not idle:
+            with self._lock:
+                self._auto_charge_samples = 0
+            return
+        blind = (
+            self.config.auto_charge_blind_attempt
+            and not dock_confirmed
+            and idle_seconds >= self.config.auto_charge_idle_seconds
+        )
+        if not dock_confirmed and not blind:
+            with self._lock:
+                self._auto_charge_samples = 0
+            return
+        with self._lock:
+            if now < self._manual_disconnect_inhibit_until:
+                self._auto_charge_samples = 0
+                return
+            if self._pending_charge or self.power_mode.snapshot().get("auto_charge_enabled"):
+                self._auto_charge_samples = 0
+                return
+            if self._charge_begin_thread and self._charge_begin_thread.is_alive():
+                self._auto_charge_samples = 0
+                return
+            if self._auto_charge_thread and self._auto_charge_thread.is_alive():
+                return
+            cooldown_elapsed = (
+                self._last_auto_charge_attempt_at is None
+                or now - self._last_auto_charge_attempt_at
+                >= self.config.auto_charge_on_dock_cooldown_seconds
+            )
+            if not cooldown_elapsed:
+                return
+            self._auto_charge_samples += 1
+            if self._auto_charge_samples < max(
+                1, self.config.auto_charge_on_dock_confirmation_samples
+            ):
+                return
+            self._auto_charge_samples = 0
+            self._last_auto_charge_attempt_at = now
+            if blind:
+                self._pending_contact_timeout = float(self.config.dock_contact_wait_timeout_seconds)
+            self._auto_charge_thread = threading.Thread(
+                target=self._auto_charge_on_dock,
+                args=(percent, blind),
+                daemon=True,
+                name="auto-charge-on-dock",
+            )
+            self._auto_charge_thread.start()
+
+    def _auto_charge_on_dock(self, percent: int, blind: bool = False) -> None:
+        try:
+            LOGGER.warning(
+                "battery %d%% and robot idle%s; starting charge automatically",
+                percent,
+                " (no confirmed contact, blind attempt)" if blind else " with dock contact",
+            )
+            self._auto_charge_active = True
+            if blind:
+                # 接触靠狗身压住极片，所以先趴下，等姿态稳定再拉起桩控制器。
+                self._invoke_posture_handler(self._lie_down_handler, "lie_down")
+                settle = max(0.0, float(self.config.auto_charge_lie_down_settle_seconds))
+                if settle:
+                    time.sleep(settle)
+            result = self.start()
+            LOGGER.info(
+                "automatic charge start: stage=%s dock_ready=%s blind=%s",
+                result.get("charge_stage"),
+                result.get("dock_ready"),
+                blind,
+            )
+        except Exception:
+            LOGGER.exception("automatic charge start failed")
+            self._auto_charge_active = False
+
+    @staticmethod
+    def _invoke_posture_handler(handler, name: str) -> bool:
+        if not callable(handler):
+            LOGGER.warning("automatic charge: %s handler is not registered", name)
+            return False
+        try:
+            handler()
+            return True
+        except Exception:
+            LOGGER.exception("automatic charge: %s failed", name)
+            return False
+
+    def _rollback_charge_async(self, reason: str) -> None:
+        """盲试没等到接触时把姿态和ARC恢复回去，避免一直趴在地上。"""
+        with self._lock:
+            if self._rollback_thread and self._rollback_thread.is_alive():
+                return
+            self._rollback_thread = threading.Thread(
+                target=self._rollback_charge,
+                args=(reason,),
+                daemon=True,
+                name="auto-charge-rollback",
+            )
+            self._rollback_thread.start()
+
+    def _rollback_charge(self, reason: str) -> None:
+        try:
+            LOGGER.warning("rolling back automatic charge attempt: %s", reason)
+            self.stop(manual=False)
+        except Exception:
+            LOGGER.exception("automatic charge rollback failed")
+        finally:
+            if self._auto_charge_active:
+                self._auto_charge_active = False
+                self._invoke_posture_handler(self._stand_up_handler, "stand_up")
 
     def _observe_low_battery(self, power: dict) -> None:
         if not power.get("available", False) or power.get("percent") is None:
@@ -426,6 +603,13 @@ class ChargeControlAdapter:
                 self._full_charge_handler()
         except Exception:
             LOGGER.exception("automatic full-charge restore failed")
+        finally:
+            # 默认自动充电结束后把狗从趴姿恢复站立；无人值守场景可在配置里关掉，
+            # 让狗一直趴在桩上，只在低电量时补电。
+            if self._auto_charge_active:
+                self._auto_charge_active = False
+                if self.config.auto_charge_stand_up_after_full_charge:
+                    self._invoke_posture_handler(self._stand_up_handler, "stand_up")
 
     def _restore_after_stale_charge_async(self) -> None:
         with self._lock:
@@ -521,11 +705,17 @@ class ChargeControlAdapter:
 
     def _monitor_pending_dock(self) -> None:
         interval = max(0.1, float(self.config.dock_status_poll_interval_seconds))
-        timeout = max(interval, float(self.config.dock_contact_wait_timeout_seconds))
         while True:
             with self._lock:
                 if not self._pending_charge:
                     return
+                timeout = max(
+                    interval,
+                    float(
+                        self._pending_contact_timeout
+                        or self.config.dock_contact_wait_timeout_seconds
+                    ),
+                )
                 started_at = self._pending_charge_started_at or time.monotonic()
                 elapsed = time.monotonic() - started_at
                 if elapsed >= timeout:
@@ -533,6 +723,8 @@ class ChargeControlAdapter:
                     self._pending_charge_started_at = None
                     self._set_charge_stage("error", "等待充电极片接触超时")
                     LOGGER.error("dock contact was not confirmed within %.1f seconds", timeout)
+                    # 盲试失败：机器人可能正趴在平地上，必须把姿态和 ARC 恢复回去
+                    self._rollback_charge_async("dock contact timeout")
                     return
             time.sleep(interval)
             try:

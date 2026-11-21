@@ -17,7 +17,7 @@ def test_parse_task_request():
     task = DevTaskRequest.parse({"task_id": task_id, "prompt": "修改并测试", "workspace": "robot-main"})
     assert task.task_id == task_id
     assert task.prompt == "修改并测试"
-    assert task.model == "gpt-5.6-terra"
+    assert task.model == "gpt-6.1-sol"
     assert task.execution_mode == "execute"
 
 

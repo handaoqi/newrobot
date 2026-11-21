@@ -15,6 +15,7 @@ from . import __version__
 from .codex_runner import (
     CodexRunner,
     is_known_models_cache_warning,
+    is_model_provider_mismatch_error,
     is_session_integrity_warning,
 )
 from .config import DevAgentConfig
@@ -271,15 +272,20 @@ class DevAgentApplication:
                     task.task_id, task.conversation_id, stream, text, parsed
                 ),
             )
-            if self.runner.had_session_integrity_error and not cancelled:
+            recovery_message = ""
+            if self.runner.had_session_integrity_error:
+                recovery_message = "会话工具状态不完整，已自动新建会话并重试当前指令"
+            elif self.runner.had_model_provider_mismatch_error:
+                recovery_message = "Codex provider 已切换，已放弃旧会话并使用当前 provider 重试"
+            if recovery_message and not cancelled:
                 # A completed tool call without its output cannot be replayed by
-                # Codex. Do not keep resuming that corrupted thread forever.
+                # Codex. Provider changes also make the prior thread unusable.
                 self.conversation.clear(task.conversation_id)
                 self._emit(
                     task.task_id,
                     "conversation",
                     status="recovering",
-                    text="会话工具状态不完整，已自动新建会话并重试当前指令",
+                    text=recovery_message,
                     conversation_id=task.conversation_id,
                 )
                 exit_code, last_message, cancelled = self.runner.run(

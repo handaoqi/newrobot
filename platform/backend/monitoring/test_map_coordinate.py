@@ -67,6 +67,8 @@ class MapCoordinateTests(TestCase):
         from .models import PatrolTask
         from django.utils import timezone
 
+        self.local_map.scene_scope = "outdoor"
+        self.local_map.save(update_fields=["scene_scope", "updated_at"])
         self.task_route.scene_scope = "outdoor"
         self.task_route.save(update_fields=["scene_scope", "updated_at"])
         task = PatrolTask.objects.create(
