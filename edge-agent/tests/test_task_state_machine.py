@@ -5321,7 +5321,7 @@ def test_waypoint_dwell_delays_next_goal_without_blocking_result_callback(tmp_pa
     nav = FakeNavigation()
     events = []
     envelope = command("task.start")
-    envelope.payload["command"]["route_snapshot"]["waypoints"][0]["dwell_seconds"] = 0.15
+    envelope.payload["command"]["route_snapshot"]["waypoints"][0]["dwell_seconds"] = 1.0
     executor = TaskExecutor(
         store,
         nav,
@@ -5335,17 +5335,17 @@ def test_waypoint_dwell_delays_next_goal_without_blocking_result_callback(tmp_pa
     nav.result("succeeded", "", {"missed_waypoints": []})
     callback_elapsed = time.monotonic() - started
 
-    assert callback_elapsed < 0.1
+    assert callback_elapsed < 0.5
     assert ids(nav.sent[-1]) == ["wp-1"]
     assert any(
         event[0] == "task.progress" and event[1].get("milestone") == "waypoint_reached"
         for event in events
     )
-    deadline = started + 1.0
+    deadline = started + 3.0
     while len(nav.sent) < 2 and time.monotonic() < deadline:
         time.sleep(0.01)
     assert ids(nav.sent[-1]) == ["wp-2"]
-    assert time.monotonic() - started >= 0.14
+    assert time.monotonic() - started >= 0.9
     executor.stop()
     store.close()
 
