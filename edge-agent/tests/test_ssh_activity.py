@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pwd
 import shlex
+import sys
 import subprocess
 from unittest.mock import Mock, patch
 import uuid
@@ -14,7 +15,7 @@ import unittest
 
 import pytest
 
-from roamerx_edge.ssh_activity import ActivityStore, SshActivityBridge, local_request, peer_login, scan_sessions, serve_collector, session_source
+from roamerx_edge.ssh_activity import ActivityStore, SshActivityBridge, local_request, peer_login, scan_sessions, serve_collector, session_source, ssh_address
 
 
 def session():
@@ -110,6 +111,25 @@ def test_source_mapping_checks_the_full_peer_and_preserves_history(tmp_path):
     assert ended["source_ip"] == "2001:db8::8"
     assert ended["ended_at"]
     restored.db.close()
+
+
+def test_session_address_uses_its_accepted_socket_without_proc_children():
+    sockets = {"accepted": (("127.0.0.1", 22), ("127.0.0.1", 45500)),
+               "forwarded": (("127.0.0.1", 54321), ("192.0.2.99", 22))}
+    with patch("roamerx_edge.ssh_activity.tcp_connections", return_value=sockets), patch(
+        "roamerx_edge.ssh_activity.process_sockets", return_value={"accepted", "forwarded"},
+    ), patch.object(Path, "read_text", side_effect=FileNotFoundError):
+        assert ssh_address(123) == ("127.0.0.1", 45500)
+
+
+@pytest.mark.parametrize("flags", [["-I"], ["-E", "-s"]])
+def test_standalone_reporter_can_import_its_installed_neighbor(tmp_path, flags):
+    reporter = Path(__file__).resolve().parents[1] / "roamerx_edge" / "ssh_activity.py"
+    result = subprocess.run(
+        [sys.executable, *flags, str(reporter), "register", "--socket", str(tmp_path / "absent.sock")],
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_reporter_session_identity_comes_from_peer_cgroup():

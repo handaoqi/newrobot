@@ -15,12 +15,15 @@ import socket
 import sqlite3
 import struct
 import subprocess
+import sys
 import uuid
 
 if __package__:
-    from .ssh_source import SOURCE_DIRECTORY, normalized_ip, program_from_environment
+    from .ssh_source import SOURCE_DIRECTORY, normalized_ip, process_sockets, program_from_environment, tcp_connections
 else:
-    from ssh_source import SOURCE_DIRECTORY, normalized_ip, program_from_environment
+    # Isolated Bash reporters still need the root-owned installed helper.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from ssh_source import SOURCE_DIRECTORY, normalized_ip, process_sockets, program_from_environment, tcp_connections
 
 
 LOGGER = logging.getLogger(__name__)
@@ -57,6 +60,12 @@ def process_environment(pid):
 
 
 def ssh_address(leader):
+    # Some NX kernels omit /proc/<pid>/task/<pid>/children entirely.
+    connections = tcp_connections()
+    for inode in process_sockets(leader):
+        endpoints = connections.get(inode)
+        if endpoints and endpoints[0][1] == 22:
+            return endpoints[1]
     pending = [leader]
     visited = set()
     while pending and len(visited) < 256:

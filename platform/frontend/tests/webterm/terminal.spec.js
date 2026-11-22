@@ -267,7 +267,7 @@ test('disconnect retains a draft and prevents sending', async ({ context, page }
   expect(await page.evaluate(() => window.clipboardReads)).toBe(0)
 })
 
-test('copy hints live on buttons and Shift-Ctrl-C copies plain text without interrupting the terminal', async ({ context, page }) => {
+test('native mouse tracking and Shift selection preserve clipboard buttons and shortcuts', async ({ context, page }) => {
   await prepare(context)
   await context.addInitScript(() => {
     window.copiedTerminalText = null
@@ -282,7 +282,7 @@ test('copy hints live on buttons and Shift-Ctrl-C copies plain text without inte
       messages.push(message)
       if (message.type === 'auth') {
         socket.send(JSON.stringify({ type: 'ready' }))
-        socket.send(Buffer.from('COPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
+        socket.send(Buffer.from('\u001b[?1000h\u001b[?1006hCOPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
       }
     })
   })
@@ -294,38 +294,37 @@ test('copy hints live on buttons and Shift-Ctrl-C copies plain text without inte
   await expect(row).toHaveText('COPY-PLAIN-TEXT')
   const box = await row.boundingBox()
   await page.mouse.click(box.x + 1, box.y + box.height / 2)
+  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toMatch(/\u001b\[<0;\d+;\d+m$/)
+  messages.length = 0
   await page.keyboard.down('Shift')
   await page.mouse.move(box.x + 1, box.y + box.height / 2)
   await page.mouse.down()
   await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2, { steps: 10 })
   await page.mouse.up()
   await page.keyboard.up('Shift')
+  await page.getByRole('button', { name: '复制选中内容' }).click()
+  await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('COPY-PLAIN-TEXT')
+  expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
+  await page.evaluate(() => { window.copiedTerminalText = null })
+  await page.locator('.xterm-helper-textarea').focus()
   await page.keyboard.press('Control+Shift+c')
   await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('COPY-PLAIN-TEXT')
   expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
   await page.evaluate(() => { window.copiedTerminalText = null })
   await page.keyboard.press('Control+c')
-  await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('COPY-PLAIN-TEXT')
-  expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
+  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe('\u0003')
+  expect(await page.evaluate(() => window.copiedTerminalText)).toBe(null)
   await page.getByRole('button', { name: '输入', exact: true }).click()
   await page.getByRole('dialog', { name: '输入', exact: true }).getByRole('button', { name: '取消', exact: true }).click()
 })
 
-test('Shift-Ctrl-V pastes plain text exactly once and handles clipboard denial', async ({ context, page }) => {
-  await context.addInitScript(() => {
-    window.clipboardReads = 0
-    Object.defineProperty(navigator, 'clipboard', { value: { readText: async () => {
-      if (window.clipboardReads++) throw new Error('denied')
-      return 'plain\ttext\n'
-    } } })
-  })
+test('Shift-Ctrl-V uses the native clipboard paste event exactly once', async ({ context, page }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   const messages = await connectedTerminal(context, page)
+  await page.evaluate(() => navigator.clipboard.writeText('plain\ttext\n'))
   await page.locator('.xterm-helper-textarea').press('Control+Shift+v')
   await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe('plain\ttext\r')
-  expect(await page.evaluate(() => window.clipboardReads)).toBe(1)
-  await page.locator('.xterm-helper-textarea').press('Control+Shift+v')
-  await expect(page.getByRole('dialog', { name: '输入', exact: true })).toBeVisible()
-  await expect(page.getByRole('alert')).toContainText('无法读取剪贴板')
+  await expect(page.getByRole('dialog', { name: '输入', exact: true })).not.toBeVisible()
 })
 
 test('missing origin and program stay unknown rather than displaying the tunnel peer as the origin', async ({ context, page }) => {

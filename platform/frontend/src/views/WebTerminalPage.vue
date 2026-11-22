@@ -189,12 +189,7 @@ onMounted(async () => {
   terminal.open(container.value)
   terminal.onData(sendInput)
   terminal.attachCustomKeyEventHandler(event => {
-    if (event.type === 'keydown' && event.ctrlKey && event.shiftKey && !event.altKey && event.code === 'KeyV') {
-      event.preventDefault()
-      pasteClipboard()
-      return false
-    }
-    if (event.type === 'keydown' && event.ctrlKey && !event.altKey && event.code === 'KeyC' && (event.shiftKey || terminal.hasSelection())) {
+    if (event.type === 'keydown' && event.ctrlKey && event.shiftKey && !event.altKey && event.code === 'KeyC') {
       event.preventDefault()
       copySelection()
       return false

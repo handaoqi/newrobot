@@ -9,7 +9,7 @@ User=root
 RuntimeDirectory=roamerx-ssh-activity
 RuntimeDirectoryMode=0755
 UMask=0077
-ExecStart=/usr/bin/python3 -E -s /usr/local/lib/roamerx/ssh_activity.py serve
+ExecStart=/usr/bin/python3 -I /usr/local/lib/roamerx/ssh_activity.py serve
 Restart=on-failure
 RestartSec=3
 
