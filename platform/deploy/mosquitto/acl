@@ -8,11 +8,13 @@ topic read robots/+/commands/+/result
 topic read robots/+/sync/state
 topic write robots/+/commands
 topic write robots/+/sync/request
+topic write robots/+/sync/state
 topic write robots/+/telemetry/trajectory/ack
 
 # Device usernames must exactly equal robot_id, for example rx-001.
 pattern read robots/%u/commands
 pattern read robots/%u/sync/request
+pattern read robots/%u/sync/state
 pattern read robots/%u/telemetry/trajectory/ack
 pattern write robots/%u/presence
 pattern write robots/%u/telemetry/#

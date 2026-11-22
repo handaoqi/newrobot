@@ -1991,6 +1991,46 @@ class ValidationCheckResult(BaseTimestampModel):
         ]
 
 
+class SshCollectionState(models.Model):
+    robot = models.OneToOneField(Robot, on_delete=models.CASCADE, related_name="ssh_collection")
+    observed_at = models.DateTimeField()
+    received_at = models.DateTimeField(default=timezone.now)
+    status = models.CharField(max_length=24, default="available")
+    boot_id = models.CharField(max_length=64, blank=True)
+
+
+class SshSession(models.Model):
+    id = models.UUIDField(primary_key=True, editable=False)
+    robot = models.ForeignKey(Robot, on_delete=models.CASCADE, related_name="ssh_sessions")
+    boot_id = models.CharField(max_length=64)
+    login_id = models.CharField(max_length=64)
+    username = models.CharField(max_length=150)
+    client_ip = models.CharField(max_length=255, blank=True)
+    client_port = models.PositiveIntegerField(null=True)
+    source_ip = models.GenericIPAddressField(null=True, blank=True)
+    source_port = models.PositiveIntegerField(null=True, blank=True)
+    client_program = models.CharField(max_length=80, blank=True)
+    source_kind = models.CharField(max_length=16, blank=True)
+    tty = models.CharField(max_length=128, blank=True)
+    started_at = models.DateTimeField()
+    ended_at = models.DateTimeField(null=True, db_index=True)
+    last_seen_at = models.DateTimeField()
+    command_capture = models.CharField(max_length=24, default="not_enabled")
+
+    class Meta:
+        indexes = [models.Index(fields=["robot", "started_at"], name="ssh_robot_started_idx")]
+
+
+class SshCommand(models.Model):
+    id = models.UUIDField(primary_key=True, editable=False)
+    session = models.ForeignKey(SshSession, on_delete=models.CASCADE, related_name="commands")
+    occurred_at = models.DateTimeField(db_index=True)
+    text = models.TextField()
+
+    class Meta:
+        indexes = [models.Index(fields=["session", "occurred_at", "id"], name="ssh_command_time_idx")]
+
+
 class GoldenBaseline(BaseTimestampModel):
     profile = models.ForeignKey(ValidationProfile, related_name="golden_baselines", on_delete=models.PROTECT)
     job = models.OneToOneField(ValidationJob, related_name="golden_baseline", on_delete=models.PROTECT)

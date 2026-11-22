@@ -46,6 +46,7 @@ from .telemetry_collector import TelemetryCollector
 from .teleop_control_adapter import TeleopControlAdapter
 from .trajectory_buffer import TrajectoryBuffer
 from .system_telemetry import SystemTelemetryProbe
+from .ssh_activity import SshActivityBridge
 
 LOGGER = logging.getLogger(__name__)
 
@@ -134,6 +135,7 @@ class EdgeAgentApplication:
             config.charge_control,
         )
         self.mqtt = EdgeMqttClient(config, self.store)
+        self.ssh_activity = SshActivityBridge(self.mqtt, config)
         self._latest_task_state_event: dict = {}
         self.structured_logs = StructuredLogEmitter(self.mqtt.publish_system_logs)
         self.navigation_boundary = NavigationBoundaryManager(
@@ -379,6 +381,7 @@ class EdgeAgentApplication:
             threading.Thread(target=self._system_telemetry_loop, daemon=True, name="system-telemetry"),
             threading.Thread(target=self._boundary_loop, daemon=True, name="navigation-boundary"),
             threading.Thread(target=self._log_flush_loop, daemon=True, name="structured-log-flush"),
+            threading.Thread(target=self._ssh_activity_loop, daemon=True, name="ssh-activity"),
         ]
         for thread in self._threads:
             thread.start()
@@ -633,7 +636,9 @@ class EdgeAgentApplication:
     def _handle_sync_message(self, raw: dict) -> None:
         message_type = raw.get("message_type")
         payload = raw.get("payload") or {}
-        if message_type == "trajectory.ack":
+        if message_type == "ssh.activity.ack":
+            self.ssh_activity.acknowledge(payload)
+        elif message_type == "trajectory.ack":
             self.trajectory.handle_ack(payload)
         elif message_type == "sync.response":
             action = payload.get("action")
@@ -823,6 +828,14 @@ class EdgeAgentApplication:
                 self.structured_logs.flush()
             except Exception:
                 LOGGER.exception("failed to flush structured logs")
+
+    def _ssh_activity_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.ssh_activity.poll()
+            except Exception:
+                LOGGER.exception("SSH activity publish failed")
+            self.stop_event.wait(5)
 
     def _outbox_loop(self) -> None:
         while not self.stop_event.wait(2):

@@ -52,6 +52,10 @@ scripts/deploy_cloud_platform.sh
 
 仅更新页面可用 `--frontend-only`；仅更新 Django 后端可用 `--backend-only`。脚本在本机构建 Vue，再同步到云端并检查服务状态；不会重启机器狗端 Edge Agent。
 
+远程 AI 开发页面的「远程登录」按钮会在新标签页打开 SSH 终端。
+云端终端服务与隧道配置见 [Web Terminal](docs/webterm.md)，部署入口为
+`scripts/deploy_cloud_webterm.sh`。
+
 ### Docker 生产运行时
 
 `platform/docker-compose.yml` 仅用于本地 playground。生产 Compose、持久目录和操作脚本统一位于仓库根目录 `runtime/platform/`：

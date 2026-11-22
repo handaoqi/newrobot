@@ -15,6 +15,12 @@ const routes = [
   { path: '/configuration-error', name: 'configuration-error', component: ConfigurationErrorPage },
   { path: '/page-load-error', name: 'page-load-error', component: PageLoadErrorPage },
   {
+    path: '/webterm/:robotId',
+    name: 'webterm',
+    component: () => import('../views/WebTerminalPage.vue'),
+    meta: { requiresAuth: true, moduleId: 'remote-development', title: '远程终端' },
+  },
+  {
     path: '/dashboard',
     component: DashboardLayout,
     meta: { requiresAuth: true },

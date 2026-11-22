@@ -1,0 +1,15 @@
+[Unit]
+Description=RoamerX authenticated SSH web terminal
+After=network.target roamerx-center-api.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/roamerx/current
+EnvironmentFile=/opt/roamerx/shared/center.env
+EnvironmentFile=-/etc/roamerx/ssh-source-webterm.env
+ExecStart=/root/miniconda/envs/py310/bin/python backend/manage.py run_webterm --host 127.0.0.1 --port 8766
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

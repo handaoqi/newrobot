@@ -1,6 +1,19 @@
 import { API_BASE, listCache, request } from './api/client.js'
 
 export { API_BASE, listCache, request }
+
+export function fetchDevelopmentTerminal(robotId) {
+  return request(`/development/robots/${encodeURIComponent(robotId)}/terminal/`)
+}
+
+export function fetchTerminalSessions(robotId, { view = 'online', page = 1 } = {}) {
+  const params = new URLSearchParams({ view, page: String(page) })
+  return request(`/development/robots/${encodeURIComponent(robotId)}/terminal/sessions/?${params}`)
+}
+
+export function fetchTerminalCommands(robotId, sessionId, page = 1) {
+  return request(`/development/robots/${encodeURIComponent(robotId)}/terminal/sessions/${encodeURIComponent(sessionId)}/commands/?page=${page}`)
+}
 const ROBOT_LIST_TIMEOUT_MS = 8_000
 const NAVIGATION_STATUS_SUMMARY_TIMEOUT_MS = 8_000
 

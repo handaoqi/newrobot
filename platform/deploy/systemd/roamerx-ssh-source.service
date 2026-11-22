@@ -1,0 +1,17 @@
+[Unit]
+Description=RoamerX SSH source gateway
+After=network.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/opt/roamerx/shared/center.env
+RuntimeDirectory=roamerx-ssh-source
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/lib/roamerx/ssh_source.py cloud
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

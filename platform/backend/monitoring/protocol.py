@@ -77,6 +77,7 @@ COMMAND_TYPES = {
     "teleop.person_follow_status",
 }
 UPLINK_MESSAGE_TYPES = {
+    "ssh.activity",
     "presence.online",
     "presence.heartbeat",
     "presence.offline",
@@ -124,6 +125,7 @@ UPLINK_MESSAGE_TYPES = {
     "sync.request",
 }
 CENTER_DOWNLINK_MESSAGE_TYPES = {
+    "ssh.activity.ack",
     "sync.response",
     "trajectory.ack",
 }

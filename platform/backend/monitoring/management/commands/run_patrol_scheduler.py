@@ -59,6 +59,11 @@ class Command(BaseCommand):
 
     def _run_hourly_retention(self, now) -> None:
         try:
+            from monitoring.services.ssh_activity_service import prune_activity
+            prune_activity()
+        except Exception:
+            LOGGER.exception("SSH activity retention scan failed")
+        try:
             result = InboundMessageRetentionService.prune_once(now=now)
             if result.deleted:
                 LOGGER.info(

@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -24,6 +25,13 @@ DEFAULT_ROBOT_CONTROL_ENDPOINT = ""
 ROBOT_CONTROL_ENDPOINTS = {
     "ZSL-1A-07": "http://192.168.234.1:9100/commands",
 }
+
+WEBTERM_SOURCE_PROXY = os.getenv("WEBTERM_SOURCE_PROXY", "")
+WEBTERM_SOURCE_SOCKET = os.getenv("WEBTERM_SOURCE_SOCKET", "/run/roamerx-ssh-source/webterm.sock")
+WEBTERM_SSH_TARGETS = json.loads(os.getenv(
+    "WEBTERM_SSH_TARGETS",
+    '{"ZSL-1A-07": {"host": "127.0.0.1", "port": 9000, "username": "dogrobot"}}',
+))
 
 INSTALLED_APPS = [
     "django.contrib.admin",

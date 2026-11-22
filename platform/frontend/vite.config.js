@@ -41,6 +41,10 @@ export default defineConfig(({ mode }) => {
       host: '0.0.0.0',
       port: 5173,
       proxy: {
+        '/webterm-ws': {
+          target: 'ws://127.0.0.1:8766',
+          ws: true,
+        },
         '/api': {
           target: 'http://127.0.0.1:8000',
           changeOrigin: true,

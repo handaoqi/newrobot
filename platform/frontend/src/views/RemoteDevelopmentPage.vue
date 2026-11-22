@@ -1,5 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { SquareTerminal } from '@lucide/vue'
+import { webtermPageUrl } from '../services/webterm.js'
 
 import {
   API_BASE,
@@ -296,10 +298,20 @@ onBeforeUnmount(() => {
         <h3>远程 AI 开发控制台</h3>
         <p>指令通过云端下发到机器狗，本页实时显示 Codex CLI 输出。</p>
       </div>
-      <div class="agent-state" :class="selectedAgent?.status === 'online' ? 'online' : 'offline'">
-        <i></i>
-        <span>Dev Agent {{ selectedAgent?.status === 'online' ? '在线' : '离线' }}</span>
-        <small v-if="selectedAgent">v{{ selectedAgent.agent_version }}</small>
+      <div class="dev-toolbar-actions">
+        <a
+          v-if="selectedRobotId"
+          class="remote-login-btn"
+          :href="webtermPageUrl(selectedRobotId)"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="在新标签页打开机器狗 SSH 终端"
+        ><SquareTerminal :size="18" aria-hidden="true" />远程登录</a>
+        <div class="agent-state" :class="selectedAgent?.status === 'online' ? 'online' : 'offline'">
+          <i></i>
+          <span>Dev Agent {{ selectedAgent?.status === 'online' ? '在线' : '离线' }}</span>
+          <small v-if="selectedAgent">v{{ selectedAgent.agent_version }}</small>
+        </div>
       </div>
     </div>
 
@@ -461,6 +473,9 @@ onBeforeUnmount(() => {
 .dev-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 22px 26px; }
 .dev-toolbar h3 { margin: 4px 0 5px; font-size: 24px; }
 .dev-toolbar p { margin: 0; color: var(--muted); }
+.dev-toolbar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.remote-login-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 42px; padding: 0 14px; border: 1px solid var(--line); border-radius: 6px; color: var(--text); background: var(--panel-soft); text-decoration: none; white-space: nowrap; }
+.remote-login-btn:hover { border-color: var(--cyan); color: var(--cyan); }
 .dev-kicker { color: var(--cyan); font-size: 11px; font-weight: 800; letter-spacing: .16em; }
 .agent-state { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel-soft); }
 .agent-state i { width: 9px; height: 9px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 12px var(--danger); }

@@ -74,6 +74,7 @@ class PlatformMqttClient:
             "robots/+/telemetry/trajectory",
             "robots/+/events/task",
             "robots/+/events/alert",
+            "robots/+/events/ssh",
             "robots/+/commands/+/ack",
             "robots/+/commands/+/progress",
             "robots/+/commands/+/result",

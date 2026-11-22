@@ -1,0 +1,347 @@
+import { expect, test } from '@playwright/test'
+import { defaultRuntimeConfig } from '../../src/services/runtimeConfig.js'
+
+const robots = [
+  { id: 1, code: 'robot-a', name: '南入口机器狗' },
+  { id: 2, code: 'robot-b', name: '北入口机器狗' },
+]
+
+const session = {
+  id: '2a393b49-0842-481e-85f8-cd714054ec1c', username: 'dogrobot',
+  client_ip: '192.0.2.42', client_port: 54321, tty: 'pts/2',
+  source_ip: '2001:db8::42', source_port: 12345, client_program: 'MobaXterm', source_kind: 'jump',
+  started_at: new Date(Date.now() - 600000).toISOString(), ended_at: null,
+  command_capture: 'enabled',
+}
+
+async function prepare(context, { unavailable = false, activity = { status: 'available', online_count: 2 } } = {}) {
+  await context.addInitScript(() => {
+    localStorage.setItem('inspection_token', 'test-platform-token')
+    localStorage.setItem('inspection_user', JSON.stringify({ username: 'operator' }))
+  })
+  await context.route('**/modules.json', route => route.fulfill({ json: defaultRuntimeConfig() }))
+  await context.route(url => url.pathname.startsWith('/api/'), route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/robots/') return route.fulfill({ json: robots })
+    if (path.endsWith('/commands/') && path.includes('/terminal/sessions/')) {
+      return route.fulfill({ json: { session, count: 1, page: 1, has_next: false,
+        results: [{ id: 'command-1', occurred_at: new Date().toISOString(), text: 'cd /tmp\nprintf "ready"' }],
+      } })
+    }
+    if (path.endsWith('/terminal/sessions/')) {
+      return route.fulfill({ json: { ...activity, observed_at: new Date().toISOString(), server_time: new Date().toISOString(),
+        count: 1, page: 1, has_next: false, results: [session],
+      } })
+    }
+    if (path.includes('/terminal/')) {
+      if (unavailable) return route.fulfill({ status: 400, json: { detail: '该机器狗尚未配置 SSH 隧道' } })
+      const robot = robots.find(item => path.includes(`/robots/${item.id}/`))
+      return route.fulfill({ json: {
+        robot: robot.id, robot_code: robot.code, robot_name: robot.name,
+        address: `dogrobot@127.0.0.1:${8999 + robot.id}`, websocket_path: '/webterm-ws/',
+      } })
+    }
+    return route.fulfill({ json: path.includes('/conversations/') ? { tasks: [], turns: [] } : [] })
+  })
+}
+
+test('selected robot opens an authenticated terminal in a separate tab', async ({ context, page }) => {
+  await prepare(context)
+  const messages = []
+  const sockets = []
+  await context.routeWebSocket('**/webterm-ws/', socket => {
+    sockets.push(socket)
+    socket.onMessage(raw => {
+      const message = JSON.parse(String(raw))
+      messages.push(message)
+      if (message.type === 'auth') {
+        socket.send(JSON.stringify({ type: 'ready' }))
+        socket.send(Buffer.from('SSH TEST READY\r\n$ '))
+      }
+    })
+  })
+  await page.goto('/dashboard/remote-development')
+  await page.locator('.robot-field select').selectOption('2')
+  const login = page.getByRole('link', { name: '远程登录' })
+  await expect(login).toHaveAttribute('href', '/webterm/2')
+  const popupPromise = context.waitForEvent('page')
+  await login.click()
+  const terminal = await popupPromise
+  await terminal.waitForLoadState()
+  await expect(terminal.getByRole('heading', { name: '北入口机器狗' })).toBeVisible()
+  await expect(terminal.getByRole('status')).toHaveText('SSH 会话')
+  await expect.poll(() => messages.find(message => message.type === 'auth')).toMatchObject({
+    token: 'test-platform-token', robot_id: 2,
+  })
+  expect(terminal.url()).not.toContain('test-platform-token')
+  await terminal.locator('.xterm-helper-textarea').press('Control+c')
+  await expect.poll(() => messages.some(message => message.type === 'input' && message.data === '\u0003')).toBe(true)
+  const sizeBefore = messages.length
+  await terminal.setViewportSize({ width: 900, height: 600 })
+  await expect.poll(() => messages.slice(sizeBefore).some(message => message.type === 'resize')).toBe(true)
+  await terminal.getByRole('button', { name: '断开连接' }).click()
+  await expect(terminal.getByRole('status')).toHaveText('已断开')
+  await terminal.getByRole('button', { name: '重新连接' }).click()
+  await expect.poll(() => sockets.length).toBe(2)
+  await expect(terminal.getByRole('status')).toHaveText('SSH 会话')
+})
+
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`terminal fits ${viewport.width}px viewport`, async ({ context, page }) => {
+    await prepare(context)
+    await context.routeWebSocket('**/webterm-ws/', socket => {
+      socket.onMessage(raw => {
+        if (JSON.parse(String(raw)).type === 'auth') {
+          socket.send(JSON.stringify({ type: 'ready' }))
+          socket.send(Buffer.from('dogrobot@127.0.0.1 password:\r\n'))
+        }
+      })
+    })
+    await page.setViewportSize(viewport)
+    await page.goto('/webterm/1')
+    await expect(page.getByRole('status')).toHaveText('SSH 会话')
+    await expect(page.locator('.xterm-screen')).toBeVisible()
+    const geometry = await page.evaluate(() => {
+      const terminal = document.querySelector('.xterm-screen').getBoundingClientRect()
+      const header = document.querySelector('.webterm-header').getBoundingClientRect()
+      return { right: terminal.right, bottom: terminal.bottom, top: terminal.top, headerBottom: header.bottom, width: innerWidth, height: innerHeight }
+    })
+    expect(geometry.right).toBeLessThanOrEqual(geometry.width)
+    expect(geometry.bottom).toBeLessThanOrEqual(geometry.height)
+    expect(geometry.top).toBeGreaterThanOrEqual(geometry.headerBottom)
+    await page.screenshot({ path: `test-results/webterm-${viewport.width}.png` })
+  })
+}
+
+test('missing tunnel shows a usable error state', async ({ context, page }) => {
+  await prepare(context, { unavailable: true })
+  await page.goto('/webterm/2')
+  await expect(page.getByRole('alert')).toHaveText('该机器狗尚未配置 SSH 隧道')
+  await expect(page.getByRole('button', { name: '重新连接' })).toBeEnabled()
+})
+
+async function connectedTerminal(context, page, options = {}) {
+  await prepare(context, options)
+  const messages = []
+  await context.routeWebSocket('**/webterm-ws/', socket => {
+    socket.onMessage(raw => {
+      const message = JSON.parse(String(raw))
+      messages.push(message)
+      if (message.type === 'auth') socket.send(JSON.stringify({ type: 'ready' }))
+    })
+  })
+  await page.goto('/webterm/1')
+  await expect(page.getByRole('status')).toHaveText('SSH 会话')
+  return messages
+}
+
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`session details and history fit ${viewport.width}px viewport`, async ({ context, page }) => {
+    await page.setViewportSize(viewport)
+    await connectedTerminal(context, page)
+    const count = page.getByRole('button', { name: '查看登录终端详情' })
+    await expect(count).toContainText('登录终端 2')
+    await count.click()
+    const dialog = page.getByRole('dialog', { name: 'SSH 会话', exact: true })
+    await expect(dialog).toBeVisible()
+    await expect(dialog.getByText('会话采集未知', { exact: true })).not.toBeVisible()
+    await dialog.getByRole('button', { name: /dogrobot.*在线/ }).click()
+    await expect(dialog.getByRole('heading', { name: '命令列表' })).toBeVisible()
+    await expect(dialog.locator('pre')).toHaveText('cd /tmp\nprintf "ready"')
+    await expect(dialog.getByRole('definition').nth(0)).toHaveText('[2001:db8::42]:12345')
+    await expect(dialog.getByRole('definition').nth(1)).toHaveText('MobaXterm')
+    await expect(dialog.getByRole('definition').nth(2)).toHaveText('192.0.2.42:54321')
+    const geometry = await dialog.evaluate(el => {
+      const rect = el.getBoundingClientRect()
+      return { right: rect.right, bottom: rect.bottom, width: innerWidth, height: innerHeight, overflow: el.scrollWidth > el.clientWidth }
+    })
+    expect(geometry.right).toBeLessThanOrEqual(geometry.width)
+    expect(geometry.bottom).toBeLessThanOrEqual(geometry.height)
+    expect(geometry.overflow).toBe(false)
+    await page.screenshot({ path: `test-results/webterm-sessions-${viewport.width}.png` })
+    if (viewport.width < 640) await dialog.getByRole('button', { name: '返回会话列表' }).click()
+    await dialog.getByRole('tab', { name: '最近 7 天' }).click()
+    await expect(dialog.getByRole('tab', { name: '最近 7 天' })).toHaveAttribute('aria-selected', 'true')
+    await page.keyboard.press('Escape')
+    await expect(dialog).not.toBeVisible()
+  })
+}
+
+for (const width of [1440, 390]) {
+  test(`input dialog fits ${width}px viewport`, async ({ context, page }) => {
+    await page.setViewportSize({ width, height: 844 })
+    const messages = await connectedTerminal(context, page)
+    await page.getByRole('button', { name: '输入', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '输入', exact: true })
+    await dialog.getByRole('textbox').fill('printf first')
+    await dialog.getByRole('textbox').press('End')
+    await dialog.getByRole('textbox').press('Enter')
+    await dialog.getByRole('textbox').pressSequentially('printf second')
+    await expect(dialog.getByRole('textbox')).toHaveValue('printf first\nprintf second')
+    expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
+    const geometry = await dialog.evaluate(el => ({ width: innerWidth, right: el.getBoundingClientRect().right, overflow: el.scrollWidth > el.clientWidth }))
+    expect(geometry.right).toBeLessThanOrEqual(geometry.width)
+    expect(geometry.overflow).toBe(false)
+    await page.screenshot({ path: `test-results/webterm-input-${width}.png` })
+  })
+}
+
+test('unavailable collection never displays a zero session count', async ({ context, page }) => {
+  await connectedTerminal(context, page, { activity: { status: 'stale', online_count: null } })
+  await expect(page.getByRole('button', { name: '查看登录终端详情' })).toHaveText('登录终端 未知')
+  await page.getByRole('button', { name: '查看登录终端详情' }).click()
+  await expect(page.getByText('采集数据已过期', { exact: true })).toBeVisible()
+})
+
+test('input dialog cancels without sending and preserves raw text on confirmation', async ({ context, page }) => {
+  const messages = await connectedTerminal(context, page)
+  await page.getByRole('button', { name: '输入', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '输入', exact: true })
+  const content = '中文\n\\n\tprintf test'
+  await dialog.getByRole('textbox').fill(content)
+  await dialog.getByRole('button', { name: '取消', exact: true }).click()
+  expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
+  await page.getByRole('button', { name: '输入', exact: true }).click()
+  await expect(dialog.getByRole('textbox')).toHaveValue(content)
+  await expect(dialog.getByRole('checkbox', { name: '发送后回车' })).not.toBeChecked()
+  await dialog.getByRole('button', { name: '发送', exact: true }).click()
+  await expect(dialog).not.toBeVisible()
+  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe(content)
+})
+
+test('long unicode input is chunked and optional return is appended once', async ({ context, page }) => {
+  const messages = await connectedTerminal(context, page)
+  await page.getByRole('button', { name: '输入', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '输入', exact: true })
+  const content = '中文\u{1f600}'.repeat(5000)
+  await dialog.getByRole('textbox').fill(content)
+  await dialog.getByRole('checkbox', { name: '发送后回车' }).check()
+  await dialog.getByRole('button', { name: '发送', exact: true }).click()
+  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe(`${content}\r`)
+  expect(messages.filter(item => item.type === 'input').length).toBeGreaterThan(1)
+})
+
+test('paste reads clipboard and failed permission opens manual input', async ({ context, page }) => {
+  await context.addInitScript(() => {
+    let reads = 0
+    Object.defineProperty(navigator, 'clipboard', { value: { readText: async () => {
+      if (reads++) throw new Error('denied')
+      return 'printf clipboard\n'
+    } } })
+  })
+  const messages = await connectedTerminal(context, page)
+  await page.getByRole('button', { name: '粘贴', exact: true }).click()
+  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe('printf clipboard\r')
+  await page.getByRole('button', { name: '粘贴', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: '输入', exact: true })).toBeVisible()
+  await expect(page.getByRole('alert')).toContainText('无法读取剪贴板')
+})
+
+test('disconnect retains a draft and prevents sending', async ({ context, page }) => {
+  await context.addInitScript(() => {
+    window.clipboardReads = 0
+    Object.defineProperty(navigator, 'clipboard', { value: { readText: async () => {
+      window.clipboardReads += 1
+      return 'disconnected clipboard'
+    } } })
+  })
+  await prepare(context)
+  let current
+  await context.routeWebSocket('**/webterm-ws/', socket => {
+    current = socket
+    socket.onMessage(raw => {
+      if (JSON.parse(String(raw)).type === 'auth') socket.send(JSON.stringify({ type: 'ready' }))
+    })
+  })
+  await page.goto('/webterm/1')
+  await expect(page.getByRole('status')).toHaveText('SSH 会话')
+  await page.getByRole('button', { name: '输入', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '输入', exact: true })
+  await dialog.getByRole('textbox').fill('keep draft')
+  current.close()
+  await expect(dialog.getByRole('button', { name: '发送', exact: true })).toBeDisabled()
+  await expect(dialog.getByRole('textbox')).toHaveValue('keep draft')
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('button', { name: '粘贴', exact: true })).toBeDisabled()
+  await page.locator('.xterm-helper-textarea').press('Control+Shift+v')
+  expect(await page.evaluate(() => window.clipboardReads)).toBe(0)
+})
+
+test('copy hints live on buttons and Shift-Ctrl-C copies plain text without interrupting the terminal', async ({ context, page }) => {
+  await prepare(context)
+  await context.addInitScript(() => {
+    window.copiedTerminalText = null
+    Object.defineProperty(navigator, 'clipboard', { value: {
+      writeText: async text => { window.copiedTerminalText = text },
+    } })
+  })
+  const messages = []
+  await context.routeWebSocket('**/webterm-ws/', socket => {
+    socket.onMessage(raw => {
+      const message = JSON.parse(String(raw))
+      messages.push(message)
+      if (message.type === 'auth') {
+        socket.send(JSON.stringify({ type: 'ready' }))
+        socket.send(Buffer.from('COPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
+      }
+    })
+  })
+  await page.goto('/webterm/1')
+  await expect(page.locator('.webterm-hint')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '复制选中内容' })).toHaveAttribute('title', '按住 Shift 选择文本；Shift+Ctrl+C 复制选中纯文本')
+  await expect(page.getByRole('button', { name: '粘贴', exact: true })).toHaveAttribute('title', 'Shift+Ctrl+V 粘贴纯文本')
+  const row = page.locator('.xterm-rows > div').first()
+  await expect(row).toHaveText('COPY-PLAIN-TEXT')
+  const box = await row.boundingBox()
+  await page.mouse.click(box.x + 1, box.y + box.height / 2)
+  await page.keyboard.down('Shift')
+  await page.mouse.move(box.x + 1, box.y + box.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2, { steps: 10 })
+  await page.mouse.up()
+  await page.keyboard.up('Shift')
+  await page.keyboard.press('Control+Shift+c')
+  await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('COPY-PLAIN-TEXT')
+  expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
+  await page.evaluate(() => { window.copiedTerminalText = null })
+  await page.keyboard.press('Control+c')
+  await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('COPY-PLAIN-TEXT')
+  expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
+  await page.getByRole('button', { name: '输入', exact: true }).click()
+  await page.getByRole('dialog', { name: '输入', exact: true }).getByRole('button', { name: '取消', exact: true }).click()
+})
+
+test('Shift-Ctrl-V pastes plain text exactly once and handles clipboard denial', async ({ context, page }) => {
+  await context.addInitScript(() => {
+    window.clipboardReads = 0
+    Object.defineProperty(navigator, 'clipboard', { value: { readText: async () => {
+      if (window.clipboardReads++) throw new Error('denied')
+      return 'plain\ttext\n'
+    } } })
+  })
+  const messages = await connectedTerminal(context, page)
+  await page.locator('.xterm-helper-textarea').press('Control+Shift+v')
+  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe('plain\ttext\r')
+  expect(await page.evaluate(() => window.clipboardReads)).toBe(1)
+  await page.locator('.xterm-helper-textarea').press('Control+Shift+v')
+  await expect(page.getByRole('dialog', { name: '输入', exact: true })).toBeVisible()
+  await expect(page.getByRole('alert')).toContainText('无法读取剪贴板')
+})
+
+test('missing origin and program stay unknown rather than displaying the tunnel peer as the origin', async ({ context, page }) => {
+  await prepare(context)
+  await context.routeWebSocket('**/webterm-ws/', socket => {
+    socket.onMessage(raw => {
+      if (JSON.parse(String(raw)).type === 'auth') socket.send(JSON.stringify({ type: 'ready' }))
+    })
+  })
+  const old = { ...session, source_ip: null, source_port: null, client_program: '', source_kind: '' }
+  await context.route('**/terminal/sessions/**', route => route.fulfill({ json: {
+    status: 'available', online_count: 1, count: 1, page: 1, has_next: false, results: [old],
+  } }))
+  await page.goto('/webterm/1')
+  await page.getByRole('button', { name: '查看登录终端详情' }).click()
+  const dialog = page.getByRole('dialog', { name: 'SSH 会话', exact: true })
+  await expect(dialog.getByText('源头 未知', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('未知客户端', { exact: true })).toBeVisible()
+})

@@ -16,6 +16,8 @@
     "test:foxglove": "playwright test --config playwright.foxglove.config.js"
   },
   "dependencies": {
+    "@xterm/xterm": "^5.5.0",
+    "@xterm/addon-fit": "^0.10.0",
     "@foxglove/rosmsg": "^5.0.5",
     "@foxglove/rosmsg2-serialization": "^3.1.2",
     "@foxglove/ws-protocol": "^0.8.0",
@@ -23,6 +25,7 @@
     "echarts": "^6.0.0",
     "fzstd": "^0.1.1",
     "hls.js": "^1.6.16",
+    "@lucide/vue": "^1.77.0",
     "mpegts.js": "^1.8.0",
     "three": "^0.180.0",
     "vue": "^3.4.15",

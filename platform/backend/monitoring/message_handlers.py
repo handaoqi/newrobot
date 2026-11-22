@@ -484,6 +484,18 @@ def _handle_mqtt_message_once(
     if robot is None:
         raise ProtocolError("UNKNOWN_ROBOT", f"unknown robot: {envelope.robot_id}")
 
+    if envelope.message_type == "ssh.activity":
+        from .services.ssh_activity_service import ingest_activity
+
+        if topic != f"robots/{robot.code}/events/ssh":
+            raise ProtocolError("INVALID_MESSAGE", "SSH topic does not match robot")
+        receipt = ingest_activity(robot, envelope.payload)
+        if publish_response:
+            publish_response(f"robots/{robot.code}/sync/state", {
+                "message_type": "ssh.activity.ack", "robot_id": robot.code, "payload": receipt,
+            }, qos=1)
+        return {"accepted": True}
+
     # Trajectory batches already have TrajectoryBatchReceipt for idempotency.
     # Writing the full point list into InboundMessage first holds the SQLite
     # writer lock and is the usual reason points never land.

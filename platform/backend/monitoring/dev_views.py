@@ -13,6 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import DevelopmentAgentState, DevelopmentTask, DevelopmentTaskEvent, Robot, VoiceRecognitionEvent
+from .services.webterm_service import terminal_target
 
 
 ALLOWED_WORKSPACES = {"robot-main", "cloud-platform"}
@@ -28,6 +29,22 @@ ALLOWED_CODEX_MODELS = {
 }
 CONVERSATION_TASK_LIMIT = 50
 CONVERSATION_EVENT_LIMIT = 5000
+
+
+class DevelopmentTerminalView(APIView):
+    def get(self, request, robot_id):
+        robot = get_object_or_404(Robot, pk=robot_id)
+        try:
+            target = terminal_target(robot)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({
+            "robot": target.robot_id,
+            "robot_code": target.robot_code,
+            "robot_name": target.robot_name,
+            "address": target.address,
+            "websocket_path": "/webterm-ws/",
+        })
 
 
 def serialize_event(event) -> dict:
