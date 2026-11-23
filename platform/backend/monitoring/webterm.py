@@ -6,6 +6,8 @@ import ipaddress
 import json
 import logging
 import os
+import time
+import uuid
 from urllib.parse import urlsplit
 
 from ptyprocess import PtyProcess
@@ -81,7 +83,7 @@ async def copy_input(process: PtyProcess, websocket) -> None:
         if message.get("type") == "resize":
             process.setwinsize(*terminal_size(message))
         elif message.get("type") == "keepalive":
-            continue
+            await websocket.send(json.dumps({"type": "keepalive"}))
         elif message.get("type") == "input" and isinstance(message.get("data"), str):
             data = memoryview(message["data"].encode("utf-8"))
             while data:
@@ -96,7 +98,12 @@ async def copy_input(process: PtyProcess, websocket) -> None:
 
 async def terminal_connection(websocket, path: str) -> None:
     process = None
+    target = None
     tasks = []
+    session_id = uuid.uuid4().hex[:12]
+    started = time.monotonic()
+    end_reason = "server_shutdown"
+    close_details = ""
     try:
         origin = websocket.request_headers.get("Origin")
         if origin and urlsplit(origin).netloc != websocket.request_headers.get("Host"):
@@ -111,33 +118,38 @@ async def terminal_connection(websocket, path: str) -> None:
         target = await asyncio.to_thread(
             authorize_terminal, str(message.get("token", "")), message.get("robot_id"),
         )
+        source = browser_source(websocket)
         process = PtyProcess.spawn(
             target.command,
             dimensions=terminal_size(message),
-            env={**os.environ, "TERM": "xterm-256color", **browser_source(websocket)},
+            env={**os.environ, "TERM": "xterm-256color", **source},
         )
         os.set_blocking(process.fd, False)
-        LOGGER.info("Web terminal opened for robot %s", target.robot_code)
+        LOGGER.info("Web terminal opened session=%s robot=%s source_ip=%s", session_id, target.robot_code, source["ROAMERX_WEBTERM_SOURCE_IP"])
         await websocket.send(json.dumps({"type": "ready", "robot_code": target.robot_code}))
         tasks = [
             asyncio.create_task(copy_output(process, websocket)),
             asyncio.create_task(copy_input(process, websocket)),
         ]
         done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        end_reason = "ssh_exit" if tasks[0] in done else "browser_closed"
         for task in done:
             task.result()
         if tasks[0] in done:
             process.isalive()
             await websocket.send(json.dumps({"type": "exit", "exit_code": process.exitstatus}))
-    except ConnectionClosed:
-        pass
+    except ConnectionClosed as exc:
+        end_reason = "websocket_closed"
+        close_details = f"received={exc.rcvd!s} sent={exc.sent!s}"
     except (ValueError, TypeError, AttributeError, PermissionError, asyncio.TimeoutError) as exc:
+        end_reason = "rejected"
         try:
             await websocket.send(json.dumps({"type": "error", "message": str(exc) or "终端登录超时"}))
             await websocket.close(code=1008)
         except ConnectionClosed:
             pass
     except Exception:
+        end_reason = "server_error"
         LOGGER.exception("Web terminal failed")
         try:
             await websocket.send(json.dumps({"type": "error", "message": "无法启动 SSH 终端"}))
@@ -151,3 +163,10 @@ async def terminal_connection(websocket, path: str) -> None:
             await asyncio.gather(*tasks, return_exceptions=True)
         if process is not None:
             await asyncio.to_thread(process.close, force=True)
+            LOGGER.info(
+                "Web terminal closed session=%s robot=%s cause=%s duration_seconds=%.1f "
+                "websocket_code=%s websocket_reason=%r transport=%r ssh_exit=%s ssh_signal=%s",
+                session_id, target.robot_code, end_reason, time.monotonic() - started,
+                websocket.close_code, websocket.close_reason, close_details,
+                process.exitstatus, process.signalstatus,
+            )

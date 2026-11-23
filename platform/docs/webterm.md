@@ -211,6 +211,12 @@ highlighted stays local to the browser. Releasing the mouse or Shift does not
 forward mouse reports to the CLI or dismiss the highlight; normal terminal
 mouse interaction resumes after a new click or keyboard input.
 
+Keepalive messages receive a JSON acknowledgement and never enter the SSH PTY.
+The transport sends protocol pings every 20 seconds and allows 120 seconds for
+a pong. Connection lifecycle logs in `journalctl -u roamerx-webterm` include a
+session ID, duration, WebSocket close details, and SSH exit or signal status;
+they omit authentication tokens and terminal content.
+
 Paste reads the browser clipboard and uses xterm's normal paste behavior,
 including bracketed paste when requested by the remote application. Clipboard
 access requires a secure context and browser permission. If it fails, the page

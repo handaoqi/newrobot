@@ -150,6 +150,11 @@ class WebTerminalTransportTests(unittest.IsolatedAsyncioTestCase):
         async with websockets.connect(self.url) as socket:
             await self.authenticate(socket)
             await socket.send(json.dumps({"type": "keepalive"}))
+            while True:
+                message = await asyncio.wait_for(socket.recv(), timeout=5)
+                if isinstance(message, str):
+                    self.assertEqual(json.loads(message), {"type": "keepalive"})
+                    break
             await socket.send(json.dumps({"type": "input", "data": "printf 'KA-%s-END\\n' OK\r"}))
             output = await self.output_until(socket, b"KA-OK-END")
             self.assertIn(b"KA-OK-END", output)
@@ -170,6 +175,19 @@ class WebTerminalTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_browser_disconnect_terminates_shell(self):
         async with websockets.connect(self.url) as socket:
             await self.authenticate(socket)
+
+    async def test_browser_close_records_code_and_duration_without_credentials(self):
+        with self.assertLogs("monitoring.webterm", level="INFO") as captured:
+            async with websockets.connect(self.url) as socket:
+                await self.authenticate(socket)
+                await socket.close(code=1001, reason="tab closed")
+            self.server.close()
+            await self.server.wait_closed()
+        records = "\n".join(captured.output)
+        self.assertIn("websocket_code=1001", records)
+        self.assertIn("websocket_reason='tab closed'", records)
+        self.assertIn("duration_seconds=", records)
+        self.assertNotIn("platform-token", records)
 
     async def test_local_nginx_source_is_passed_to_the_proxy_environment(self):
         async with websockets.connect(self.url, extra_headers={"X-Real-IP": "192.0.2.42", "X-Real-Port": "12345"}) as socket:
