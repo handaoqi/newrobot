@@ -529,8 +529,9 @@ async function pollCapabilities(robotId, commandId) {
     const command = await fetchRobotCommand(robotId, commandId)
     if (terminal.has(command.status)) {
       if (command.status === 'succeeded') {
-        const payload = command.result_payload || {}
-        return payload.result || payload.payload?.result || {}
+        // result_payload holds the capability dict directly
+        // ({resolutions, fps}), not a nested .result envelope.
+        return command.result_payload || {}
       }
       throw new Error(command.error_message || '能力查询失败')
     }
