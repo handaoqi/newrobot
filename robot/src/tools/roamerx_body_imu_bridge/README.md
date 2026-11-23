@@ -57,3 +57,12 @@ only through `robot/script/robot/start_navigation_real.sh`.
 The factory IMU origin is treated as the body reference used by the controller
 and existing factory LiDAR calibration. No new physical lever-arm calibration
 or moving navigation validation was performed by this change.
+
+The existing charging/cooling policy stops factory `imu_daemon` and navigation.
+During that state the bridge stays idle, publishes no fabricated samples, and
+waits for eCAL to rediscover the source when normal operation resumes. The
+post-validation automatic charging transition at 01:55 was preserved.
+
+The existing LiDAR/NX clock difference also produces Nav2 scan/TF timestamp
+warnings. Aligning the two LIO inputs does not change global system clocks or
+resolve those pre-existing warnings; moving navigation has not been validated.

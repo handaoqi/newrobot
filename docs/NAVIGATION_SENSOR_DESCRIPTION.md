@@ -111,6 +111,8 @@ colcon build --packages-select localization robot_navigo --parallel-workers 4
 - 本体流与雷达 IMU 的相对时差平均约 1.8 ms。导航启动前检查原生频率、单调时间戳及传感器相对时差；断流或不满足要求时不启动新导航。
 - LiDAR→本体外参采用现役厂家 `base_link→livox_frame` 标定，静止初始化门限改为 3000 个样本。定位保持直接 `use_imu=false`，通过 LIO 使用本体 IMU，避免重复融合。
 - 实机验证：LIO 确认订阅 `/imu/body`，3055 样本完成初始化；连续 10 秒定位状态均为 3，LIO 约 10 Hz，静止 XY 最大变化约 3.4 mm。Nav2 执行节点已恢复启用。
+- 验证后 01:55:14，自动充电流程开始，随后按现有电源策略停止导航、雷达及厂家 IMU 源；桥接服务保持等待状态。未强制退出充电或重新启动被电源策略停止的进程。
+- 原有雷达/NX 时基差仍会使 Nav2 的扫描 TF 过滤器报告时间不匹配。此次只对齐 LIO 的雷达和本体 IMU 输入，没有修改全局系统授时或完成移动导航验收。
 - 本次仅做静止验证，没有发送运动指令或导航目标，也没有重新测量 IMU 安装杆臂。正式建图继续使用原来的雷达 IMU 配置。
 
 详细构建和运行说明见 `robot/src/tools/roamerx_body_imu_bridge/README.md`。
