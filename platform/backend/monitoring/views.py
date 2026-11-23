@@ -2443,7 +2443,7 @@ def _dispatch_settings_command(robot, command_type, settings, request):
         command_type=command_type,
         payload=settings,
         operator=request.user if request.user.is_authenticated else None,
-        expiry_seconds=10,
+        expiry_seconds=120,
     )
     return True
 
@@ -2490,7 +2490,7 @@ def _dispatch_capabilities_command(robot, command_type, request):
         command_type=command_type,
         payload={},
         operator=request.user if request.user.is_authenticated else None,
-        expiry_seconds=30,
+        expiry_seconds=300,
     )
 
 
