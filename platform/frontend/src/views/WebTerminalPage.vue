@@ -21,6 +21,7 @@ const sessionsError = ref('')
 const sessionsOpen = ref(false)
 const inputOpen = ref(false)
 const keepAlive = ref(initialKeepAlive())
+const selectedText = ref('')
 const connected = computed(() => state.value === 'connected')
 const sessionCount = computed(() => sessionsError.value || sessions.value?.status !== 'available' ? '未知' : sessions.value.online_count)
 const sessionTooltip = computed(() => sessionsError.value || sshStatusLabel(sessions.value?.status) || '查看 SSH 会话详情')
@@ -79,7 +80,11 @@ function closeInput() {
 }
 
 function submitInput(text, complete) {
-  if (sendInput(text)) complete()
+  if (sendInput(text)) {
+    selectedText.value = ''
+    terminal.clearSelection()
+    complete()
+  }
 }
 
 async function pasteClipboard() {
@@ -88,6 +93,7 @@ async function pasteClipboard() {
   try {
     const text = await navigator.clipboard.readText()
     if (disposed || version !== connectionVersion || !connected.value) return
+    selectedText.value = ''
     terminal.paste(text)
     terminal.focus()
   } catch {
@@ -150,6 +156,7 @@ async function connect() {
   const version = connectionVersion
   state.value = 'connecting'
   error.value = ''
+  selectedText.value = ''
   terminal.reset()
   terminal.options.disableStdin = true
   try {
@@ -210,13 +217,53 @@ async function connect() {
 }
 
 async function copySelection() {
-  const text = terminal?.getSelection()
+  const current = readSelection()
+  const text = current === null ? '' : current || selectedText.value
   if (!text) return
   try {
     await navigator.clipboard.writeText(text)
   } catch {
     error.value = '无法访问剪贴板，请使用浏览器复制菜单'
   }
+}
+
+function readSelection() {
+  const selection = window.getSelection()
+  if (selection?.rangeCount && !selection.isCollapsed) {
+    const range = selection.getRangeAt(0)
+    // xterm's user-select styles can hide range text from Selection.toString().
+    const text = range.toString()
+    if (text) return container.value?.contains(range.commonAncestorContainer) ? text : null
+  }
+  return terminal?.getSelection() || ''
+}
+
+function updateSelection() {
+  const text = readSelection()
+  if (text !== '') selectedText.value = text || ''
+}
+
+function updateTerminalSelection() {
+  // Mouse reporting can clear the highlight before the copy button is reached.
+  const text = terminal.getSelection()
+  if (text) selectedText.value = text
+}
+
+function terminalKeydown(event) {
+  const target = event.target instanceof Element ? event.target : null
+  const inTerminal = container.value?.contains(target)
+  const copy = event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.code === 'KeyC'
+  if (inTerminal && !copy && !['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) {
+    selectedText.value = ''
+    terminal.clearSelection()
+  }
+  if (!copy) return
+  if (!inTerminal && target?.closest('dialog, input, textarea, [contenteditable="true"]')) return
+  const current = readSelection()
+  if (!inTerminal && (current === null || !(current || selectedText.value))) return
+  event.preventDefault()
+  event.stopPropagation()
+  copySelection()
 }
 
 onMounted(async () => {
@@ -230,14 +277,9 @@ onMounted(async () => {
   terminal.loadAddon(fit)
   terminal.open(container.value)
   terminal.onData(sendInput)
-  terminal.attachCustomKeyEventHandler(event => {
-    if (event.type === 'keydown' && event.ctrlKey && event.shiftKey && !event.altKey && event.code === 'KeyC') {
-      event.preventDefault()
-      copySelection()
-      return false
-    }
-    return true
-  })
+  terminal.onSelectionChange(updateTerminalSelection)
+  document.addEventListener('selectionchange', updateSelection)
+  document.addEventListener('keydown', terminalKeydown, true)
   await nextTick()
   observer = new ResizeObserver(resize)
   observer.observe(container.value)
@@ -251,6 +293,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   disposed = true
+  document.removeEventListener('selectionchange', updateSelection)
+  document.removeEventListener('keydown', terminalKeydown, true)
   disconnect()
   observer?.disconnect()
   clearInterval(sessionsTimer)
@@ -274,8 +318,8 @@ onBeforeUnmount(() => {
       <div class="webterm-actions">
         <span class="webterm-status" :class="state" role="status">{{ statusLabel }}</span>
         <button type="button" class="sessions-button" :title="sessionTooltip" aria-label="查看登录终端详情" @click="sessionsOpen = true"><Users :size="18" /><span>登录终端 {{ sessionCount }}</span></button>
-        <button type="button" title="按住 Shift 选择文本；Shift+Ctrl+C 复制选中纯文本" aria-label="复制选中内容" @click="copySelection"><Copy :size="18" /></button>
-        <button type="button" title="Shift+Ctrl+V 粘贴纯文本" aria-label="粘贴" :disabled="!connected" @click="pasteClipboard"><ClipboardPaste :size="18" /></button>
+        <button type="button" title="按住 Shift 选择文本；Shift+Ctrl+C 复制选中纯文本" aria-label="复制选中内容" :disabled="!selectedText" @pointerdown.prevent @click="copySelection"><Copy :size="18" /></button>
+        <button type="button" title="Shift+Ctrl+V 粘贴纯文本" aria-label="粘贴" :disabled="!connected" @pointerdown.prevent @click="pasteClipboard"><ClipboardPaste :size="18" /></button>
         <button type="button" title="输入" aria-label="输入" :disabled="!connected" @click="inputOpen = true"><Keyboard :size="18" /></button>
         <button type="button" class="keepalive-button" :class="{ active: keepAlive }" :aria-pressed="keepAlive" title="保持连接：空闲时发送心跳，断线自动重连" aria-label="保持连接" @click="toggleKeepAlive"><HeartPulse :size="18" /></button>
         <button type="button" title="重新连接" aria-label="重新连接" :disabled="state === 'connecting'" @click="connect"><RotateCw :size="18" /></button>
@@ -283,7 +327,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
     <div v-if="error" class="webterm-error" role="alert">{{ error }}</div>
-    <div ref="container" class="webterm-terminal" aria-label="SSH 交互终端"></div>
+    <div ref="container" class="webterm-terminal" aria-label="SSH 交互终端" @pointerdown.capture.left="selectedText = ''"></div>
     <TerminalInputDialog :open="inputOpen" :connected="connected" @close="closeInput" @send="submitInput" />
     <TerminalSessionsDialog v-if="sessionsOpen" :robot-id="route.params.robotId" @close="sessionsOpen = false" @status="updateSessions" />
   </main>

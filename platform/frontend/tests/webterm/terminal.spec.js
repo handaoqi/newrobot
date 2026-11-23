@@ -14,6 +14,8 @@ const session = {
   command_capture: 'enabled',
 }
 
+const codexModes = '\u001b[?1049h\u001b[?1000h\u001b[?1002h\u001b[?1003h\u001b[?1004h\u001b[?1006h\u001b[?2004h'
+
 async function prepare(context, { unavailable = false, activity = { status: 'available', online_count: 2 } } = {}) {
   await context.addInitScript(() => {
     localStorage.setItem('inspection_token', 'test-platform-token')
@@ -127,7 +129,10 @@ async function connectedTerminal(context, page, options = {}) {
     socket.onMessage(raw => {
       const message = JSON.parse(String(raw))
       messages.push(message)
-      if (message.type === 'auth') socket.send(JSON.stringify({ type: 'ready' }))
+      if (message.type === 'auth') {
+        socket.send(JSON.stringify({ type: 'ready' }))
+        if (options.output) socket.send(Buffer.from(options.output))
+      }
     })
   })
   await page.goto('/webterm/1')
@@ -267,7 +272,7 @@ test('disconnect retains a draft and prevents sending', async ({ context, page }
   expect(await page.evaluate(() => window.clipboardReads)).toBe(0)
 })
 
-test('native mouse tracking and Shift selection preserve clipboard buttons and shortcuts', async ({ context, page }) => {
+test('Codex-style alternate screen and mouse modes preserve Shift selection, copy, and focus', async ({ context, page }) => {
   await prepare(context)
   await context.addInitScript(() => {
     window.copiedTerminalText = null
@@ -282,7 +287,7 @@ test('native mouse tracking and Shift selection preserve clipboard buttons and s
       messages.push(message)
       if (message.type === 'auth') {
         socket.send(JSON.stringify({ type: 'ready' }))
-        socket.send(Buffer.from('\u001b[?1000h\u001b[?1006hCOPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
+        socket.send(Buffer.from(`${codexModes}COPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ `))
       }
     })
   })
@@ -302,9 +307,14 @@ test('native mouse tracking and Shift selection preserve clipboard buttons and s
   await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2, { steps: 10 })
   await page.mouse.up()
   await page.keyboard.up('Shift')
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 5 })
+  await expect.poll(() => messages.filter(item => item.type === 'input' && item.data.startsWith('\u001b[<35;')).length).toBe(5)
+  const mouseInput = messages.filter(item => item.type === 'input').map(item => item.data).join('')
   await page.getByRole('button', { name: '复制选中内容' }).click()
   await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('COPY-PLAIN-TEXT')
-  expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
+  await expect(page.locator('.xterm-helper-textarea')).toBeFocused()
+  expect(messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe(mouseInput)
+  messages.length = 0
   await page.evaluate(() => { window.copiedTerminalText = null })
   await page.locator('.xterm-helper-textarea').focus()
   await page.keyboard.press('Control+Shift+c')
@@ -313,9 +323,72 @@ test('native mouse tracking and Shift selection preserve clipboard buttons and s
   await page.evaluate(() => { window.copiedTerminalText = null })
   await page.keyboard.press('Control+c')
   await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe('\u0003')
+  await expect(page.getByRole('button', { name: '复制选中内容' })).toBeDisabled()
   expect(await page.evaluate(() => window.copiedTerminalText)).toBe(null)
   await page.getByRole('button', { name: '输入', exact: true }).click()
   await page.getByRole('dialog', { name: '输入', exact: true }).getByRole('button', { name: '取消', exact: true }).click()
+})
+
+test('browser terminal selection copies to the real clipboard with a shortcut or button outside terminal focus', async ({ context, page }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const messages = await connectedTerminal(context, page, { output: 'CODEX-\u001b[31mPLAIN\u001b[0m-TEXT\r\n' })
+  const row = page.locator('.xterm-rows > div').first()
+  await expect(row).toHaveText('CODEX-PLAIN-TEXT')
+  await expect(page.getByRole('button', { name: '复制选中内容' })).toBeDisabled()
+  await page.getByRole('status').evaluate(element => {
+    element.tabIndex = -1
+    element.focus()
+  })
+  await row.evaluate(element => {
+    const range = document.createRange()
+    range.selectNodeContents(element)
+    window.getSelection().removeAllRanges()
+    window.getSelection().addRange(range)
+  })
+  expect(await page.evaluate(() => window.getSelection().getRangeAt(0).toString())).toBe('CODEX-PLAIN-TEXT')
+  await page.keyboard.press('Control+Shift+c')
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('CODEX-PLAIN-TEXT')
+  await page.evaluate(() => navigator.clipboard.writeText('reset'))
+  await page.getByRole('button', { name: '复制选中内容' }).click()
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('CODEX-PLAIN-TEXT')
+  expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
+  await row.click({ position: { x: 1, y: 5 } })
+  await expect(page.getByRole('button', { name: '复制选中内容' })).toBeDisabled()
+  await page.getByRole('heading').first().evaluate(element => {
+    const range = document.createRange()
+    range.selectNodeContents(element)
+    window.getSelection().removeAllRanges()
+    window.getSelection().addRange(range)
+  })
+  await expect(page.getByRole('button', { name: '复制选中内容' })).toBeDisabled()
+})
+
+test('paste button preserves Codex focus and bracketed paste', async ({ context, page }) => {
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { readText: async () => 'first\nsecond' } })
+  })
+  const messages = await connectedTerminal(context, page, { output: `${codexModes}CODEX READY\r\n` })
+  await expect(page.locator('.xterm-rows > div').first()).toHaveText('CODEX READY')
+  await expect.poll(() => messages.some(item => item.type === 'input' && item.data === '\u001b[I')).toBe(true)
+  messages.length = 0
+  await page.getByRole('button', { name: '粘贴', exact: true }).click()
+  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe('\u001b[200~first\rsecond\u001b[201~')
+  await expect(page.locator('.xterm-helper-textarea')).toBeFocused()
+})
+
+test('copy shortcut in the input dialog does not copy an older terminal selection', async ({ context, page }) => {
+  await context.addInitScript(() => {
+    window.copiedTerminalText = null
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copiedTerminalText = text } } })
+  })
+  await connectedTerminal(context, page, { output: 'SELECTED\r\n' })
+  const row = page.locator('.xterm-rows > div').first()
+  await expect(row).toHaveText('SELECTED')
+  await row.dblclick({ position: { x: 15, y: 5 } })
+  await expect(page.getByRole('button', { name: '复制选中内容' })).toBeEnabled()
+  await page.getByRole('button', { name: '输入', exact: true }).click()
+  await page.getByRole('dialog', { name: '输入', exact: true }).getByRole('textbox').press('Control+Shift+c')
+  expect(await page.evaluate(() => window.copiedTerminalText)).toBe(null)
 })
 
 test('Shift-Ctrl-V uses the native clipboard paste event exactly once', async ({ context, page }) => {

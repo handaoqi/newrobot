@@ -195,6 +195,17 @@ Mouse selection and keyboard paste use xterm's native behavior; users can hold
 Shift to select text when the remote application handles mouse events. There is
 no persistent selection hint below the title.
 
+Copy reads the active terminal or browser text selection inside the terminal.
+Shift-Ctrl-C also works when the terminal's hidden input is not focused. The
+copy button is enabled only with a selection. Pointer clicks on copy and paste
+preserve terminal focus, so full-screen applications such as Codex CLI do not
+receive toolbar-induced blur/focus reports. Selections in other dialogs keep
+their normal clipboard behavior.
+
+The selected text is retained when full mouse reporting clears xterm's visual
+highlight during pointer movement. A new terminal click, keyboard input, paste,
+or connection resets this saved selection.
+
 Paste reads the browser clipboard and uses xterm's normal paste behavior,
 including bracketed paste when requested by the remote application. Clipboard
 access requires a secure context and browser permission. If it fails, the page
