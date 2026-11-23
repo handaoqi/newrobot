@@ -45,17 +45,6 @@ let fatalError = false
 let reconnectAttempts = 0
 let reconnectTimer = null
 let heartbeatTimer = null
-let terminalDecoder = new TextDecoder('utf-8')
-// Modes that make the terminal report interaction back to the app (mouse
-// tracking, focus events). We strip them so the browser always owns text
-// selection, and focus never reaches the remote app as an Escape/Ctrl-C.
-const INPUT_REPORTING_MODES = new Set(['9', '1000', '1002', '1003', '1005', '1006', '1015'])
-
-function stripInputReporting(text) {
-  return text.replace(/\x1b\[\?([0-9;]*)([hl])/g, (match, modes) => (
-    modes.split(';').some(mode => INPUT_REPORTING_MODES.has(mode)) ? '' : match
-  ))
-}
 
 function send(message) {
   if (socket?.readyState !== WebSocket.OPEN) return false
@@ -67,12 +56,6 @@ function sendInput(text) {
   if (!connected.value || socket?.readyState !== WebSocket.OPEN) return false
   for (const data of terminalInputChunks(text)) send({ type: 'input', data })
   return true
-}
-
-function writeTerminal(bytes) {
-  const decoded = terminalDecoder.decode(bytes, { stream: true })
-  const cleaned = stripInputReporting(decoded)
-  if (cleaned) terminal.write(new TextEncoder().encode(cleaned))
 }
 
 async function refreshSessions() {
@@ -172,7 +155,6 @@ async function connect() {
   state.value = 'connecting'
   error.value = ''
   terminal.reset()
-  terminalDecoder = new TextDecoder('utf-8')
   terminal.options.disableStdin = true
   try {
     const details = await fetchDevelopmentTerminal(route.params.robotId)
@@ -193,7 +175,7 @@ async function connect() {
     current.onmessage = (event) => {
       if (socket !== current) return
       if (event.data instanceof ArrayBuffer) {
-        writeTerminal(new Uint8Array(event.data))
+        terminal.write(new Uint8Array(event.data))
         return
       }
       const message = JSON.parse(event.data)
@@ -317,6 +299,9 @@ onMounted(async () => {
       return false
     }
     return true
+  })
+  terminal.onSelectionChange(() => {
+    console.debug('[webterm:selection]', JSON.stringify(terminal.getSelection()))
   })
   container.value.addEventListener('contextmenu', openContextMenu)
   window.addEventListener('mousedown', onWindowMouseDown)

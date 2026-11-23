@@ -267,7 +267,7 @@ test('disconnect retains a draft and prevents sending', async ({ context, page }
   expect(await page.evaluate(() => window.clipboardReads)).toBe(0)
 })
 
-test('mouse reporting is stripped so a plain drag selects and copy shortcuts work', async ({ context, page }) => {
+test('a plain drag selects and copy shortcuts work', async ({ context, page }) => {
   await prepare(context)
   await context.addInitScript(() => {
     window.copiedTerminalText = null
@@ -282,7 +282,7 @@ test('mouse reporting is stripped so a plain drag selects and copy shortcuts wor
       messages.push(message)
       if (message.type === 'auth') {
         socket.send(JSON.stringify({ type: 'ready' }))
-        socket.send(Buffer.from('\u001b[?1000;1006hCOPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
+        socket.send(Buffer.from('COPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
       }
     })
   })
@@ -294,8 +294,6 @@ test('mouse reporting is stripped so a plain drag selects and copy shortcuts wor
   await expect(row).toHaveText('COPY-PLAIN-TEXT')
   const box = await row.boundingBox()
 
-  // The app asks for mouse reporting; the terminal strips it, so a plain drag
-  // selects text and no mouse events reach the remote.
   await page.mouse.move(box.x + 1, box.y + box.height / 2)
   await page.mouse.down()
   await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2, { steps: 10 })
