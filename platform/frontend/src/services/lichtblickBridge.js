@@ -1,3 +1,6 @@
+import { h, render } from 'vue'
+import FullscreenButton from '../components/FullscreenButton.vue'
+
 /**
  * Remote control for the self-hosted Lichtblick host embedded at /foxglove/.
  *
@@ -279,6 +282,53 @@ export function createLichtblickBridge(getFrame) {
     },
 
     collapseSidebars,
+
+    /** Replace mosaic maximization with native screen fullscreen on live views. */
+    enablePanelFullscreen({ onError } = {}) {
+      const d = doc()
+      const selector = '[data-testid^="panel-mouseenter-container "]'
+      const controls = new Map()
+      const style = d.createElement('style')
+      style.textContent = `
+        ${selector} header button[value="fullscreen"],
+        ${selector} header button[value="exit-fullscreen"] { display: none !important; }
+        ${selector}:fullscreen { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; max-width: none !important; max-height: none !important; }
+        .roamerx-panel-fullscreen-control { display: inline-flex; vertical-align: middle; }
+        .roamerx-panel-fullscreen-control button { display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; }
+        .roamerx-panel-fullscreen-control button:hover { background: rgba(127,127,127,0.15); }
+        .roamerx-panel-fullscreen-control button:focus-visible { outline: 2px solid #2588ff; }
+      `
+      d.head.appendChild(style)
+      const sync = () => {
+        for (const [button, host] of controls) {
+          if (!button.isConnected) {
+            render(null, host)
+            host.remove()
+            controls.delete(button)
+          }
+        }
+        for (const button of d.querySelectorAll(`${selector} header button[value="fullscreen"]`)) {
+          if (controls.has(button)) continue
+          const host = d.createElement('span')
+          host.className = 'roamerx-panel-fullscreen-control'
+          button.before(host)
+          controls.set(button, host)
+          render(h(FullscreenButton, { target: button.closest(selector), onError }), host)
+        }
+      }
+      const observer = new d.defaultView.MutationObserver(sync)
+      observer.observe(d.body, { childList: true, subtree: true })
+      sync()
+      return () => {
+        observer.disconnect()
+        for (const host of controls.values()) {
+          render(null, host)
+          host.remove()
+        }
+        controls.clear()
+        style.remove()
+      }
+    },
 
     /**
      * Hand the operator's file to the host without an upload and without a

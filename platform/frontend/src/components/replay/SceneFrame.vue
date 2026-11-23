@@ -109,6 +109,7 @@ defineExpose({ frame })
       class="scene-host"
       :src="src"
       :title="title"
+      allowfullscreen
       @load="onLoad"
     />
 

@@ -43,7 +43,7 @@
       - "^/camera/front/image/compressed$"
       - "^/camera/color/image_raw$"
       - "^/camera/depth/image_rect_raw$"
-      - "^/camera/infra1/image_rect_raw$"
+      - "^/camera/infra[12]/image_rect_raw$"
       - "^/camera/aligned_depth_to_color/image_raw$"
       - "^/camera/depth/color/points$"
       - "^/battery_state$"

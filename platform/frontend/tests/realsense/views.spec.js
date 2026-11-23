@@ -7,7 +7,7 @@ const python = process.env.PYTHON || 'python3'
 const panels = {
   'Image!color': '/camera/color/image_raw',
   'Image!depth': '/camera/depth/image_rect_raw',
-  'Image!ir': '/camera/infra1/image_rect_raw',
+  'Image!ir': '/studio_script/infra_stereo',
   'Image!aligned': '/camera/aligned_depth_to_color/image_raw',
   '3D!points': '/camera/depth/color/points',
 }
@@ -46,6 +46,30 @@ for (const viewport of [{ width: 1600, height: 1000 }, { width: 390, height: 844
     await expect(frame.getByTestId('AppMenuButton')).not.toBeVisible()
     await expect(page.locator('.scene-legend')).toHaveCount(0)
     await expect(frame.getByText('This panel encountered an unexpected error')).toHaveCount(0)
+    await expect(frame.getByTestId('panel-mouseenter-container Image!ir').getByText('Image topic does not exist.')).toHaveCount(0)
+    await expect(frame.getByTestId('panel-mouseenter-container Image!ir').getByText(/Waiting for image messages/)).toHaveCount(0)
+
+    for (const id of Object.keys(panels)) {
+      const panel = frame.getByTestId(`panel-mouseenter-container ${id}`)
+      await panel.getByRole('button', { name: '全屏', exact: true }).click()
+      await expect.poll(() => iframe.evaluate(element => element.contentDocument.fullscreenElement?.dataset.testid))
+        .toBe(`panel-mouseenter-container ${id}`)
+      const size = await panel.evaluate(element => ({ width: element.clientWidth, viewport: element.ownerDocument.defaultView.innerWidth }))
+      expect(size.width).toBe(size.viewport)
+      if (id === 'Image!ir') {
+        const session = await page.context().newCDPSession(page)
+        const screenshot = await session.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
+        writeFileSync(info.outputPath(`infrared-fullscreen-${viewport.width}.png`), Buffer.from(screenshot.data, 'base64'))
+        await session.detach()
+      }
+      await panel.getByRole('button', { name: '退出全屏', exact: true }).click()
+      await expect.poll(() => page.evaluate(() => document.fullscreenElement === null)).toBe(true)
+    }
+    await page.getByRole('button', { name: '五视图整体全屏', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement?.classList.contains('realsense-views-page'))).toBe(true)
+    for (const id of Object.keys(panels)) await expect(frame.getByTestId(`panel-mouseenter-container ${id}`)).toBeVisible()
+    await page.getByRole('button', { name: '退出全屏', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => document.fullscreenElement === null)).toBe(true)
 
     const geometry = await iframe.evaluate(element => {
       const rect = element.getBoundingClientRect()

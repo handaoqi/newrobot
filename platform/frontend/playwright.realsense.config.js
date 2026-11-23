@@ -8,7 +8,7 @@ const layout = fileURLToPath(new URL('../../docs/yuwang/embedded_scene_layout.js
 // Integration suite: requires the vendored renderer and a camera bridge on 8765.
 export default defineConfig({
   testDir: './tests/realsense',
-  timeout: 180_000,
+  timeout: 360_000,
   expect: { timeout: 45_000 },
   workers: 1,
   reporter: 'line',

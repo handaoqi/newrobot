@@ -40,7 +40,7 @@
       "imageMode": { "imageTopic": "/camera/color/image_raw", "synchronize": false }
     },
     "Image!ir": {
-      "imageMode": { "imageTopic": "/camera/infra1/image_rect_raw", "synchronize": false }
+      "imageMode": { "imageTopic": "/studio_script/infra_stereo", "synchronize": false }
     },
     "Image!aligned": {
       "imageMode": {
@@ -50,7 +50,12 @@
     }
   },
   "globalVariables": {},
-  "userNodes": {},
+  "userNodes": {
+    "infra_stereo": {
+      "name": "infra_stereo",
+      "sourceCode": "import { Input, Message } from \"./types\";\n\nexport const inputs = [\"/camera/infra1/image_rect_raw\", \"/camera/infra2/image_rect_raw\"];\nexport const output = \"/studio_script/infra_stereo\";\n\nlet left: Message<\"sensor_msgs/msg/Image\"> | undefined;\nlet right: Message<\"sensor_msgs/msg/Image\"> | undefined;\n\nexport default function script(\n  event: Input<\"/camera/infra1/image_rect_raw\"> | Input<\"/camera/infra2/image_rect_raw\">\n): Message<\"sensor_msgs/msg/Image\"> {\n  if (event.topic === inputs[0]) left = event.message;\n  else right = event.message;\n  if (!left || !right) return undefined!;\n\n  // Only join images from the same hardware capture.\n  const a = left.header.stamp;\n  const b = right.header.stamp;\n  if (a.sec !== b.sec || a.nsec !== b.nsec) return undefined!;\n  if (left.width !== right.width || left.height !== right.height ||\n      left.encoding !== right.encoding || left.is_bigendian !== right.is_bigendian) return undefined!;\n  const bytes = left.encoding === \"mono8\" || left.encoding === \"8UC1\" ? 1 :\n    left.encoding === \"mono16\" || left.encoding === \"16UC1\" ? 2 : 0;\n  if (!bytes) return undefined!;\n  const rowBytes = left.width * bytes;\n  const step = rowBytes * 2;\n  const data = new Uint8Array(step * left.height);\n  for (let row = 0; row < left.height; row++) {\n    data.set(left.data.slice(row * left.step, row * left.step + rowBytes), row * step);\n    data.set(right.data.slice(row * right.step, row * right.step + rowBytes), row * step + rowBytes);\n  }\n  const result = {\n    header: left.header, width: left.width * 2, height: left.height,\n    encoding: left.encoding, is_bigendian: left.is_bigendian, step, data,\n  };\n  left = undefined;\n  right = undefined;\n  return result;\n}\n"
+    }
+  },
   "playbackConfig": { "speed": 1 },
   "layout": {
     "first": {
