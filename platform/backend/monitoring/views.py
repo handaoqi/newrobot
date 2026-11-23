@@ -2372,6 +2372,108 @@ class RobotPersonDetectionView(APIView):
         return Response({"robot_id": robot.id, "enabled": state.enabled})
 
 
+def _validate_camera_settings(data):
+    def boolean(key, default):
+        value = data.get(key, default)
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} 必须是布尔值")
+        return value
+
+    def integer(key, default):
+        value = data.get(key, default)
+        if value is None or value == "":
+            return default
+        try:
+            return int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} 必须是整数") from exc
+
+    return {
+        "enabled": boolean("enabled", True),
+        "source_rtsp": str(data.get("source_rtsp", "") or "").strip(),
+        "width": integer("width", 0),
+        "height": integer("height", 0),
+        "fps": integer("fps", 0),
+    }
+
+
+def _validate_realsense_settings(data):
+    def boolean(key, default):
+        value = data.get(key, default)
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} 必须是布尔值")
+        return value
+
+    def integer(key, default):
+        value = data.get(key, default)
+        if value is None or value == "":
+            return default
+        try:
+            return int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} 必须是整数") from exc
+
+    return {
+        "enabled": boolean("enabled", True),
+        "depth": boolean("depth", True),
+        "color": boolean("color", True),
+        "infra": boolean("infra", True),
+        "aligned_depth": boolean("aligned_depth", True),
+        "pointcloud": boolean("pointcloud", True),
+        "width": integer("width", 0),
+        "height": integer("height", 0),
+        "fps": integer("fps", 0),
+        "emitter": boolean("emitter", True),
+    }
+
+
+def _dispatch_settings_command(robot, command_type, settings, request):
+    if robot.effective_connection_status() != "online":
+        return False
+    CommandService.create_robot_command(
+        robot=robot,
+        command_type=command_type,
+        payload=settings,
+        operator=request.user if request.user.is_authenticated else None,
+        expiry_seconds=10,
+    )
+    return True
+
+
+class RobotCameraSettingsView(APIView):
+    def get(self, request, robot_id):
+        robot = get_object_or_404(Robot, pk=robot_id)
+        return Response({"robot_id": robot.id, "settings": robot.camera_settings or {}})
+
+    def post(self, request, robot_id):
+        robot = get_object_or_404(Robot, pk=robot_id)
+        try:
+            settings = _validate_camera_settings(request.data or {})
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        robot.camera_settings = settings
+        robot.save(update_fields=["camera_settings", "updated_at"])
+        dispatched = _dispatch_settings_command(robot, "camera.config", settings, request)
+        return Response({"robot_id": robot.id, "settings": settings, "dispatched": dispatched})
+
+
+class RobotRealsenseSettingsView(APIView):
+    def get(self, request, robot_id):
+        robot = get_object_or_404(Robot, pk=robot_id)
+        return Response({"robot_id": robot.id, "settings": robot.realsense_settings or {}})
+
+    def post(self, request, robot_id):
+        robot = get_object_or_404(Robot, pk=robot_id)
+        try:
+            settings = _validate_realsense_settings(request.data or {})
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        robot.realsense_settings = settings
+        robot.save(update_fields=["realsense_settings", "updated_at"])
+        dispatched = _dispatch_settings_command(robot, "realsense.config", settings, request)
+        return Response({"robot_id": robot.id, "settings": settings, "dispatched": dispatched})
+
+
 class MediaUploadView(APIView):
     permission_classes = [IsAuthenticatedOrDeviceCredential]
 

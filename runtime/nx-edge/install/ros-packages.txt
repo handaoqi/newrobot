@@ -3,6 +3,7 @@ ros-humble-behaviortree-cpp
 ros-humble-cv-bridge
 ros-humble-image-transport
 ros-humble-laser-geometry
+ros-humble-librealsense2
 ros-humble-nav2-bringup
 ros-humble-nav2-velocity-smoother
 ros-humble-navigation2
@@ -10,6 +11,8 @@ ros-humble-pcl-conversions
 ros-humble-pcl-msgs
 ros-humble-pcl-ros
 ros-humble-pointcloud-to-laserscan
+ros-humble-realsense2-camera
+ros-humble-realsense2-camera-msgs
 ros-humble-robot-localization
 ros-humble-ros-base
 ros-humble-rviz2

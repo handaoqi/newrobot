@@ -267,7 +267,7 @@ test('disconnect retains a draft and prevents sending', async ({ context, page }
   expect(await page.evaluate(() => window.clipboardReads)).toBe(0)
 })
 
-test('native mouse tracking and Shift selection preserve clipboard buttons and shortcuts', async ({ context, page }) => {
+test('mouse reporting is stripped so a plain drag selects and copy shortcuts work', async ({ context, page }) => {
   await prepare(context)
   await context.addInitScript(() => {
     window.copiedTerminalText = null
@@ -293,15 +293,13 @@ test('native mouse tracking and Shift selection preserve clipboard buttons and s
   const row = page.locator('.xterm-rows > div').first()
   await expect(row).toHaveText('COPY-PLAIN-TEXT')
   const box = await row.boundingBox()
-  await page.mouse.click(box.x + 1, box.y + box.height / 2)
-  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toMatch(/\u001b\[<0;\d+;\d+m$/)
-  messages.length = 0
-  await page.keyboard.down('Shift')
+
+  // The app asks for mouse reporting; the terminal strips it, so a plain drag
+  // selects text and no mouse events reach the remote.
   await page.mouse.move(box.x + 1, box.y + box.height / 2)
   await page.mouse.down()
   await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2, { steps: 10 })
   await page.mouse.up()
-  await page.keyboard.up('Shift')
   await page.getByRole('button', { name: '复制选中内容' }).click()
   await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('COPY-PLAIN-TEXT')
   expect(messages.filter(item => item.type === 'input')).toHaveLength(0)

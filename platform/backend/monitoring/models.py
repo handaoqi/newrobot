@@ -45,6 +45,8 @@ class Robot(BaseTimestampModel):
     camera_id = models.CharField(max_length=32, default="front")
     stream_id = models.CharField(max_length=96, blank=True)
     play_urls = models.JSONField(default=dict, blank=True)
+    camera_settings = models.JSONField(default=dict, blank=True)
+    realsense_settings = models.JSONField(default=dict, blank=True)
     connection_status = models.CharField(
         max_length=16,
         choices=[("unknown", "未知"), ("online", "在线"), ("offline", "离线")],
@@ -1167,6 +1169,8 @@ class RemoteCommand(BaseTimestampModel):
         ("motion.start", "启动运控"),
         ("motion.stop", "停止运控"),
         ("audio.volume", "调节扬声器音量"),
+        ("camera.config", "配置视频摄像头"),
+        ("realsense.config", "配置 RealSense"),
         ("teleop.takeover_enter", "进入远程接管"),
         ("teleop.takeover_exit", "退出远程接管"),
         ("teleop.stand_up", "站立"),

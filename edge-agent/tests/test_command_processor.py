@@ -1920,3 +1920,66 @@ def test_nav_start_uses_prepared_ndt_first_lifecycle_when_ros_adapter_is_availab
     assert navigation.progressive_relocalize_requests[0]["origin"]["source"] == "mapping_start"
     assert result["payload"]["result"]["navigation_allowed"] is True
     store.close()
+
+
+class _FakeCameraControl:
+    def __init__(self):
+        self.calls = []
+
+    def set_camera(self, enabled):
+        self.calls.append(("camera", enabled))
+        return {"camera": "stopped" if not enabled else "started"}
+
+    def set_realsense(self, enabled):
+        self.calls.append(("realsense", enabled))
+        return {"realsense": "stopped" if not enabled else "starting"}
+
+
+def test_camera_config_dispatches_to_camera_control_adapter(tmp_path):
+    raw = json.loads((Path(__file__).parent / "fixtures" / "task_start.json").read_text())
+    raw["message_type"] = "camera.config"
+    raw["payload"].pop("task_execution_id", None)
+    raw["payload"]["command"] = {"enabled": False}
+    store = LocalStore(str(tmp_path / "edge.db"))
+    executor = TaskExecutor(
+        store, FakeNavigation(), event_callback=lambda *args: None, start_result_callback=lambda *args: None,
+    )
+    adapter = _FakeCameraControl()
+    processor = CommandProcessor(
+        robot_id="rx-001",
+        store=store,
+        safety=SafetyPolicy(SafetyConfig(), RuntimeSafetyState()),
+        task_executor=executor,
+        publish_ack=lambda *args: None,
+        publish_result=lambda *args: None,
+        camera_control_adapter=adapter,
+    )
+    _, result = processor.handle_command(raw)
+    assert result["payload"]["status"] == "succeeded"
+    assert adapter.calls == [("camera", False)]
+    store.close()
+
+
+def test_realsense_config_dispatches_to_camera_control_adapter(tmp_path):
+    raw = json.loads((Path(__file__).parent / "fixtures" / "task_start.json").read_text())
+    raw["message_type"] = "realsense.config"
+    raw["payload"].pop("task_execution_id", None)
+    raw["payload"]["command"] = {"enabled": True}
+    store = LocalStore(str(tmp_path / "edge.db"))
+    executor = TaskExecutor(
+        store, FakeNavigation(), event_callback=lambda *args: None, start_result_callback=lambda *args: None,
+    )
+    adapter = _FakeCameraControl()
+    processor = CommandProcessor(
+        robot_id="rx-001",
+        store=store,
+        safety=SafetyPolicy(SafetyConfig(), RuntimeSafetyState()),
+        task_executor=executor,
+        publish_ack=lambda *args: None,
+        publish_result=lambda *args: None,
+        camera_control_adapter=adapter,
+    )
+    _, result = processor.handle_command(raw)
+    assert result["payload"]["status"] == "succeeded"
+    assert adapter.calls == [("realsense", True)]
+    store.close()

@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import { fetchMapSummaries, fetchRobotCommand, fetchRobotDetail, fetchRobots, fetchRobotSessions, fetchRobotStatus, fetchRoutes, fetchTaskExecution, sendRobotCommand, startRobotChargingDock } from '../services/api'
+import { fetchMapSummaries, fetchRobotCameraSettings, fetchRobotCommand, fetchRobotDetail, fetchRobotRealsenseSettings, fetchRobots, fetchRobotSessions, fetchRobotStatus, fetchRoutes, fetchTaskExecution, saveRobotCameraSettings, saveRobotRealsenseSettings, sendRobotCommand, startRobotChargingDock } from '../services/api'
 
 const robots = ref([])
 const selectedRobot = ref(null)
@@ -33,6 +33,19 @@ let chargeRefreshTimer = null
 let dockProgressTimer = null
 const volumeDebounceTimers = {}
 const volumeRequestVersions = { speaker_3588: 0, speaker_nx: 0 }
+
+const CAMERA_SETTINGS_DEFAULTS = { enabled: true, source_rtsp: '', width: 0, height: 0, fps: 0 }
+const REALSENSE_SETTINGS_DEFAULTS = { enabled: true, depth: true, color: true, infra: true, aligned_depth: true, pointcloud: true, width: 0, height: 0, fps: 0, emitter: true }
+const cameraSettings = ref({ ...CAMERA_SETTINGS_DEFAULTS })
+const realsenseSettings = ref({ ...REALSENSE_SETTINGS_DEFAULTS })
+const cameraFeedback = ref('')
+const realsenseFeedback = ref('')
+const cameraSaving = ref(false)
+const realsenseSaving = ref(false)
+
+function normalizeSettings(defaults, value) {
+  return { ...defaults, ...(value && typeof value === 'object' ? value : {}) }
+}
 
 const status = computed(() => liveStatus.value?.status || null)
 const power = computed(() => status.value?.power || null)
@@ -208,6 +221,8 @@ function recordBatterySample(powerSnapshot, sampledAt) {
 async function chooseRobot(robotId) {
   if (String(selectedRobot.value?.id || '') !== String(robotId || '')) batterySamples.value = []
   selectedRobot.value = await fetchRobotDetail(robotId)
+  cameraSettings.value = normalizeSettings(CAMERA_SETTINGS_DEFAULTS, selectedRobot.value?.camera_settings)
+  realsenseSettings.value = normalizeSettings(REALSENSE_SETTINGS_DEFAULTS, selectedRobot.value?.realsense_settings)
   ;[liveStatus.value, sessions.value] = await Promise.all([
     fetchRobotStatus(robotId),
     fetchRobotSessions(robotId),
@@ -412,6 +427,50 @@ async function setSpeakerVolume(target, volume, version) {
       [target]: `下发失败：${error.message || '未知错误'}`,
     }
   }
+}
+
+async function saveCameraSettings() {
+  const robotId = selectedRobot.value?.id
+  if (!robotId || cameraSaving.value) return
+  cameraSaving.value = true
+  cameraFeedback.value = ''
+  try {
+    await saveRobotCameraSettings(robotId, cameraSettings.value)
+    cameraFeedback.value = cameraSettings.value.enabled ? '已启用视频摄像头' : '已停用视频摄像头'
+  } catch (error) {
+    cameraFeedback.value = `保存失败：${error.message || '未知错误'}`
+  } finally {
+    cameraSaving.value = false
+  }
+}
+
+function toggleCameraEnabled() {
+  cameraSettings.value.enabled = !cameraSettings.value.enabled
+  saveCameraSettings()
+}
+
+async function saveRealsenseSettings() {
+  const robotId = selectedRobot.value?.id
+  if (!robotId || realsenseSaving.value) return
+  realsenseSaving.value = true
+  realsenseFeedback.value = ''
+  try {
+    await saveRobotRealsenseSettings(robotId, realsenseSettings.value)
+    realsenseFeedback.value = realsenseSettings.value.enabled ? '已启用 RealSense' : '已停用 RealSense'
+  } catch (error) {
+    realsenseFeedback.value = `保存失败：${error.message || '未知错误'}`
+  } finally {
+    realsenseSaving.value = false
+  }
+}
+
+function toggleRealsenseEnabled() {
+  realsenseSettings.value.enabled = !realsenseSettings.value.enabled
+  saveRealsenseSettings()
+}
+
+function openRealsenseViews() {
+  window.open('/foxglove/', '_blank', 'noopener')
 }
 
 async function refreshRobots() {
@@ -765,6 +824,63 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div class="detail-card management-control-card">
+          <div class="detail-card-head">
+            <strong>视频摄像头设置</strong>
+            <button
+              type="button"
+              class="toggle-command"
+              :class="{ active: cameraSettings.enabled }"
+              :aria-pressed="cameraSettings.enabled"
+              :disabled="cameraSaving"
+              @click="toggleCameraEnabled"
+            >{{ cameraSaving ? '切换中' : cameraSettings.enabled ? '已启用' : '已停用' }}</button>
+          </div>
+          <label class="setting-field">
+            <span>RTSP 视频源</span>
+            <input v-model="cameraSettings.source_rtsp" type="text" placeholder="rtsp://192.168.234.1:8554/test">
+          </label>
+          <div class="setting-row">
+            <label class="setting-field">分辨率宽 <input v-model.number="cameraSettings.width" type="number" min="0"></label>
+            <label class="setting-field">高 <input v-model.number="cameraSettings.height" type="number" min="0"></label>
+            <label class="setting-field">帧率 <input v-model.number="cameraSettings.fps" type="number" min="0"></label>
+          </div>
+          <button type="button" class="primary-btn compact-command" :disabled="cameraSaving" @click="saveCameraSettings">保存视频摄像头设置</button>
+          <p v-if="cameraFeedback" class="command-feedback">{{ cameraFeedback }}</p>
+        </div>
+
+        <div class="detail-card management-control-card">
+          <div class="detail-card-head">
+            <strong>RealSense 设置</strong>
+            <button
+              type="button"
+              class="toggle-command"
+              :class="{ active: realsenseSettings.enabled }"
+              :aria-pressed="realsenseSettings.enabled"
+              :disabled="realsenseSaving"
+              @click="toggleRealsenseEnabled"
+            >{{ realsenseSaving ? '切换中' : realsenseSettings.enabled ? '已启用' : '已停用' }}</button>
+          </div>
+          <div class="stream-toggles">
+            <button type="button" :class="['stream-toggle', { active: realsenseSettings.depth }]" :aria-pressed="realsenseSettings.depth" @click="realsenseSettings.depth = !realsenseSettings.depth">深度</button>
+            <button type="button" :class="['stream-toggle', { active: realsenseSettings.color }]" :aria-pressed="realsenseSettings.color" @click="realsenseSettings.color = !realsenseSettings.color">彩色</button>
+            <button type="button" :class="['stream-toggle', { active: realsenseSettings.infra }]" :aria-pressed="realsenseSettings.infra" @click="realsenseSettings.infra = !realsenseSettings.infra">红外</button>
+            <button type="button" :class="['stream-toggle', { active: realsenseSettings.aligned_depth }]" :aria-pressed="realsenseSettings.aligned_depth" @click="realsenseSettings.aligned_depth = !realsenseSettings.aligned_depth">对齐深度</button>
+            <button type="button" :class="['stream-toggle', { active: realsenseSettings.pointcloud }]" :aria-pressed="realsenseSettings.pointcloud" @click="realsenseSettings.pointcloud = !realsenseSettings.pointcloud">点云</button>
+            <button type="button" :class="['stream-toggle', { active: realsenseSettings.emitter }]" :aria-pressed="realsenseSettings.emitter" @click="realsenseSettings.emitter = !realsenseSettings.emitter">红外发射器</button>
+          </div>
+          <div class="setting-row">
+            <label class="setting-field">分辨率宽 <input v-model.number="realsenseSettings.width" type="number" min="0"></label>
+            <label class="setting-field">高 <input v-model.number="realsenseSettings.height" type="number" min="0"></label>
+            <label class="setting-field">帧率 <input v-model.number="realsenseSettings.fps" type="number" min="0"></label>
+          </div>
+          <div class="setting-actions">
+            <button type="button" class="primary-btn compact-command" :disabled="realsenseSaving" @click="saveRealsenseSettings">保存 RealSense 设置</button>
+            <button type="button" class="ghost-btn compact-command" @click="openRealsenseViews">查看 5 视图</button>
+          </div>
+          <p v-if="realsenseFeedback" class="command-feedback">{{ realsenseFeedback }}</p>
+        </div>
+
         <div class="detail-card">
           <strong>近期识别事件</strong>
           <div v-if="selectedRobot.recent_events?.length" class="robot-event-list">
@@ -812,3 +928,16 @@ onBeforeUnmount(() => {
     </div>
   </section>
 </template>
+
+<style scoped>
+.toggle-command { padding: 4px 12px; border: 1px solid var(--line, #494f55); border-radius: 999px; background: transparent; color: var(--muted, #adb5bd); font-size: 12px; cursor: pointer; }
+.toggle-command.active { border-color: var(--cyan, #50d5a1); color: var(--cyan, #50d5a1); }
+.toggle-command:disabled { cursor: default; opacity: .6; }
+.stream-toggles { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.stream-toggle { padding: 3px 10px; border: 1px solid var(--line, #494f55); border-radius: 999px; background: transparent; color: var(--muted, #adb5bd); font-size: 12px; cursor: pointer; }
+.stream-toggle.active { border-color: var(--cyan, #50d5a1); color: var(--cyan, #50d5a1); background: rgba(80, 213, 161, 0.12); }
+.setting-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted, #adb5bd); }
+.setting-field input { padding: 6px 8px; border: 1px solid var(--line, #494f55); border-radius: 6px; background: var(--stage-bg, #151719); color: var(--text, #e5e7eb); font-size: 13px; }
+.setting-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 8px 0; }
+.setting-actions { display: flex; gap: 8px; margin-top: 8px; }
+</style>

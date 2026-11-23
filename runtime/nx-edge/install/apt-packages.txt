@@ -31,6 +31,7 @@ python3
 python3-pip
 python3-rosdep
 python3-venv
+realsense2
 rsync
 sqlite3
 

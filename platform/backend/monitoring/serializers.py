@@ -188,6 +188,8 @@ class RobotSerializer(serializers.ModelSerializer):
             "camera_id",
             "stream_id",
             "play_urls",
+            "camera_settings",
+            "realsense_settings",
             "connection_status",
             "agent_version",
             "capabilities",

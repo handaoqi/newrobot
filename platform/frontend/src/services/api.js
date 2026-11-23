@@ -92,6 +92,28 @@ export async function setRobotPersonDetection(robotId, enabled) {
   })
 }
 
+export async function fetchRobotCameraSettings(robotId, { signal } = {}) {
+  return request(`/robots/${robotId}/camera-settings/`, { signal })
+}
+
+export async function saveRobotCameraSettings(robotId, settings) {
+  return request(`/robots/${robotId}/camera-settings/`, {
+    method: 'POST',
+    body: JSON.stringify(settings),
+  })
+}
+
+export async function fetchRobotRealsenseSettings(robotId, { signal } = {}) {
+  return request(`/robots/${robotId}/realsense-settings/`, { signal })
+}
+
+export async function saveRobotRealsenseSettings(robotId, settings) {
+  return request(`/robots/${robotId}/realsense-settings/`, {
+    method: 'POST',
+    body: JSON.stringify(settings),
+  })
+}
+
 export async function sendRobotCommand(robotId, payload) {
   return request(`/robots/${robotId}/commands/`, {
     method: 'POST',

@@ -1,0 +1,15 @@
+# Intel RealSense D435i — standard realsense2_camera driver parameters.
+# Consumed by script/robot/ensure_realsense_sensors.sh via `config_file`.
+# rs_launch.py defaults the topic namespace to /camera (camera_name=camera,
+# camera_namespace=camera), so these produce:
+#   /camera/color/image_raw
+#   /camera/depth/image_rect_raw
+#   /camera/infra1/image_rect_raw
+#   /camera/aligned_depth_to_color/image_raw
+#   /camera/depth/color/points
+enable_color: true
+enable_depth: true
+enable_infra1: true
+align_depth.enable: true
+pointcloud.enable: true
+pointcloud.stream_filter: 2

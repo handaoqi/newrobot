@@ -48,6 +48,8 @@ COMMAND_TYPES = {
     "motion.start",
     "motion.stop",
     "audio.volume",
+    "camera.config",
+    "realsense.config",
     "teleop.takeover_enter",
     "teleop.takeover_exit",
     "teleop.stand_up",

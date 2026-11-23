@@ -36,6 +36,7 @@ from .ros_adapter import ROS_AVAILABLE, RosAdapter, RosRuntime, rclpy
 from .rosbag_recorder import RosbagRecorder
 from .safety_policy import RuntimeSafetyState, SafetyPolicy
 from .sensor_control_adapter import SensorControlAdapter
+from .camera_control_adapter import CameraControlAdapter
 from .self_healing import (
     FaultDiagnoser,
     SelfHealingCoordinator,
@@ -281,6 +282,7 @@ class EdgeAgentApplication:
         self.teleop_control_adapter = TeleopControlAdapter(config.teleop_control)
         self.person_follow_controller = PersonFollowController(navigation, config.person_follow)
         self.sensor_control_adapter = SensorControlAdapter(config.sensor_control)
+        self.camera_control_adapter = CameraControlAdapter(config.camera_control)
         self.power_mode_controller = PowerModeController(config.power_mode)
         self.charge_control_adapter = ChargeControlAdapter(
             config.charge_control,
@@ -314,6 +316,7 @@ class EdgeAgentApplication:
             teleop_control_adapter=self.teleop_control_adapter,
             person_follow_controller=self.person_follow_controller,
             sensor_control_adapter=self.sensor_control_adapter,
+            camera_control_adapter=self.camera_control_adapter,
             charge_control_adapter=self.charge_control_adapter,
             audio_control_adapter=self.audio_control_adapter,
             structured_logs=self.structured_logs,

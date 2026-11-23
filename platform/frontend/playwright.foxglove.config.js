@@ -29,6 +29,7 @@ export const LAYOUT_PORTS = {
   // only checks that Lichtblick accepts the layout -- no data source is attached
   // and nothing is fetched over the network.
   'nuscenes_demo_layout.json': 8093,
+  'realsense_5views_layout.json': 8094,
 }
 
 export default defineConfig({

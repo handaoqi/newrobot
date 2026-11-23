@@ -45,6 +45,8 @@ let fatalError = false
 let reconnectAttempts = 0
 let reconnectTimer = null
 let heartbeatTimer = null
+let terminalDecoder = new TextDecoder('utf-8')
+const MOUSE_REPORTING = /\x1b\[\?(1000|1002|1003|1005|1006|1015)[hl]/g
 
 function send(message) {
   if (socket?.readyState !== WebSocket.OPEN) return false
@@ -56,6 +58,15 @@ function sendInput(text) {
   if (!connected.value || socket?.readyState !== WebSocket.OPEN) return false
   for (const data of terminalInputChunks(text)) send({ type: 'input', data })
   return true
+}
+
+function writeTerminal(bytes) {
+  const decoded = terminalDecoder.decode(bytes, { stream: true })
+  // Strip mouse-reporting mode switches so the browser always owns text
+  // selection: apps such as claude CLI / vim enable mouse reporting, which turns
+  // a left drag into mouse events (interrupts in a TUI) instead of selection.
+  const cleaned = decoded.replace(MOUSE_REPORTING, '')
+  if (cleaned) terminal.write(new TextEncoder().encode(cleaned))
 }
 
 async function refreshSessions() {
@@ -155,6 +166,7 @@ async function connect() {
   state.value = 'connecting'
   error.value = ''
   terminal.reset()
+  terminalDecoder = new TextDecoder('utf-8')
   terminal.options.disableStdin = true
   try {
     const details = await fetchDevelopmentTerminal(route.params.robotId)
@@ -175,7 +187,7 @@ async function connect() {
     current.onmessage = (event) => {
       if (socket !== current) return
       if (event.data instanceof ArrayBuffer) {
-        terminal.write(new Uint8Array(event.data))
+        writeTerminal(new Uint8Array(event.data))
         return
       }
       const message = JSON.parse(event.data)

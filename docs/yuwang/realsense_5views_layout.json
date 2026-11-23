@@ -1,0 +1,70 @@
+{
+  "configById": {
+    "3D!points": {
+      "cameraState": {
+        "perspective": true,
+        "distance": 3,
+        "phi": 50,
+        "thetaOffset": 0,
+        "targetOffset": [0, 0, 0],
+        "target": [0, 0, 0],
+        "targetOrientation": [0, 0, 0, 1],
+        "fovy": 45,
+        "near": 0.1,
+        "far": 100
+      },
+      "followMode": "follow-none",
+      "followTf": "camera",
+      "scene": {
+        "enableStats": false,
+        "transforms": { "showLabel": true, "axisScale": 0.5 }
+      },
+      "transforms": {},
+      "topics": {
+        "/camera/depth/color/points": {
+          "visible": true,
+          "pointSize": 2,
+          "colorMode": "rgb"
+        }
+      },
+      "layers": {},
+      "publish": { "type": "point" }
+    },
+    "Image!depth": {
+      "imageMode": { "imageTopic": "/camera/depth/image_rect_raw", "synchronize": false }
+    },
+    "Image!color": {
+      "imageMode": { "imageTopic": "/camera/color/image_raw", "synchronize": false }
+    },
+    "Image!ir": {
+      "imageMode": { "imageTopic": "/camera/infra1/image_rect_raw", "synchronize": false }
+    },
+    "Image!aligned": {
+      "imageMode": { "imageTopic": "/camera/aligned_depth_to_color/image_raw", "synchronize": false }
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": { "speed": 1 },
+  "layout": {
+    "first": {
+      "first": "Image!color",
+      "second": "3D!points",
+      "direction": "row",
+      "splitPercentage": 55
+    },
+    "second": {
+      "first": "Image!depth",
+      "second": {
+        "first": "Image!ir",
+        "second": "Image!aligned",
+        "direction": "row",
+        "splitPercentage": 50
+      },
+      "direction": "row",
+      "splitPercentage": 33
+    },
+    "direction": "column",
+    "splitPercentage": 55
+  }
+}

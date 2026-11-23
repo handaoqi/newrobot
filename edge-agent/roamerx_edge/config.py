@@ -500,6 +500,13 @@ class AudioControlConfig:
 
 
 @dataclass
+class CameraControlConfig:
+    camera_service: str = "roamerx-bike-bot.service"
+    realsense_script: str = "/home/dogrobot/robot/script/robot/ensure_realsense_sensors.sh"
+    command_timeout_seconds: int = 30
+
+
+@dataclass
 class EdgeConfig:
     robot: RobotConfig
     mqtt: MqttConfig
@@ -518,6 +525,7 @@ class EdgeConfig:
     charge_control: ChargeControlConfig
     power_mode: PowerModeConfig
     audio_control: AudioControlConfig
+    camera_control: CameraControlConfig = field(default_factory=CameraControlConfig)
     # Defaulted so existing constructions of EdgeConfig keep working; the
     # cross-check is pure monitoring and has no required configuration.
     imu_cross_check: ImuCrossCheckConfig = field(default_factory=ImuCrossCheckConfig)
@@ -566,6 +574,7 @@ class EdgeConfig:
             charge_control=ChargeControlConfig(**raw.get("charge_control", {})),
             power_mode=PowerModeConfig(**raw.get("power_mode", {})),
             audio_control=AudioControlConfig(**raw.get("audio_control", {})),
+            camera_control=CameraControlConfig(**raw.get("camera_control", {})),
             imu_cross_check=ImuCrossCheckConfig(**raw.get("imu_cross_check", {})),
             ros_callback_optimization=RosCallbackOptimizationConfig(
                 **raw.get("ros_callback_optimization", {})

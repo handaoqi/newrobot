@@ -104,6 +104,7 @@ class CommandProcessor:
         teleop_control_adapter=None,
         person_follow_controller=None,
         sensor_control_adapter=None,
+        camera_control_adapter=None,
         charge_control_adapter=None,
         audio_control_adapter=None,
         structured_logs=None,
@@ -121,6 +122,7 @@ class CommandProcessor:
         self.teleop_control_adapter = teleop_control_adapter
         self.person_follow_controller = person_follow_controller
         self.sensor_control_adapter = sensor_control_adapter
+        self.camera_control_adapter = camera_control_adapter
         self.charge_control_adapter = charge_control_adapter
         self.audio_control_adapter = audio_control_adapter
         self.structured_logs = structured_logs
@@ -963,6 +965,10 @@ class CommandProcessor:
             return self._execute_teleop(envelope, started_at)
         if envelope.message_type.startswith("sensor."):
             return self._execute_sensor(envelope, started_at)
+        if envelope.message_type == "camera.config":
+            return self._execute_camera_config(envelope, started_at)
+        if envelope.message_type == "realsense.config":
+            return self._execute_realsense_config(envelope, started_at)
         if envelope.message_type.startswith("charge."):
             return self._execute_charge(envelope, started_at)
         if envelope.message_type.startswith("motion."):
@@ -1768,6 +1774,22 @@ class CommandProcessor:
             result=result_payload,
             started_at=started_at,
         )
+
+    def _execute_camera_config(self, envelope: MessageEnvelope, started_at: str) -> dict:
+        if not self.camera_control_adapter:
+            raise ProtocolError("CAMERA_CONTROL_UNAVAILABLE", "camera control adapter is not configured")
+        command = envelope.payload.get("command") or {}
+        enabled = bool(command.get("enabled", True))
+        result_payload = self.camera_control_adapter.set_camera(enabled)
+        return build_result(envelope, status="succeeded", result=result_payload, started_at=started_at)
+
+    def _execute_realsense_config(self, envelope: MessageEnvelope, started_at: str) -> dict:
+        if not self.camera_control_adapter:
+            raise ProtocolError("REALSENSE_CONTROL_UNAVAILABLE", "realsense control adapter is not configured")
+        command = envelope.payload.get("command") or {}
+        enabled = bool(command.get("enabled", True))
+        result_payload = self.camera_control_adapter.set_realsense(enabled)
+        return build_result(envelope, status="succeeded", result=result_payload, started_at=started_at)
 
     def _execute_charge(self, envelope: MessageEnvelope, started_at: str) -> dict:
         if not self.charge_control_adapter:
