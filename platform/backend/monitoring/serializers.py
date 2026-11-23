@@ -1430,6 +1430,7 @@ class RobotStatusSerializer(serializers.ModelSerializer):
     task_execution_id = serializers.UUIDField(source="task_execution.id", read_only=True, allow_null=True)
     localization_quality = serializers.SerializerMethodField()
     raw_rtk = serializers.SerializerMethodField()
+    imu_cross_check = serializers.SerializerMethodField()
     time_diagnostics = serializers.SerializerMethodField()
     current_map = serializers.SerializerMethodField()
     sensors = serializers.SerializerMethodField()
@@ -1457,6 +1458,10 @@ class RobotStatusSerializer(serializers.ModelSerializer):
     def get_raw_rtk(self, obj):
         raw_localization = (obj.raw_payload or {}).get("localization") or {}
         return raw_localization.get("raw_rtk")
+
+    def get_imu_cross_check(self, obj):
+        raw_localization = (obj.raw_payload or {}).get("localization") or {}
+        return raw_localization.get("imu_cross_check") or {}
 
     def get_time_diagnostics(self, obj):
         raw_localization = (obj.raw_payload or {}).get("localization") or {}

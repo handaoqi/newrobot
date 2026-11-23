@@ -5813,10 +5813,29 @@ class TaskExecutionTrajectoryView(APIView):
         )
 
 
+def _localization_command_payload(command):
+    if not command:
+        return None
+    return {
+        "id": str(command.id),
+        "command_type": command.command_type,
+        "status": command.status,
+        "issued_at": command.issued_at,
+        "started_at": command.started_at,
+        "acknowledged_at": command.acknowledged_at,
+        "finished_at": command.finished_at,
+        "error_code": command.error_code,
+        "error_message": command.error_message,
+    }
+
+
 class RobotStatusView(APIView):
     def get(self, request, robot_id):
         robot = get_object_or_404(Robot, pk=robot_id)
         latest = RobotStatusLatest.objects.filter(robot=robot).first()
+        localization_command = robot.remote_commands.filter(
+            command_type__in=["nav.initial_pose", "nav.relocalize"]
+        ).order_by("-issued_at").first()
         return Response(
             {
                 "robot_id": robot.id,
@@ -5825,6 +5844,7 @@ class RobotStatusView(APIView):
                 "raw_connection_status": robot.connection_status,
                 "last_seen_at": robot.last_seen_at,
                 "status": RobotStatusSerializer(latest).data if latest else None,
+                "localization_command": _localization_command_payload(localization_command),
             }
         )
 

@@ -447,11 +447,6 @@ async function saveCameraSettings() {
   }
 }
 
-function onCameraEnabledChange(value) {
-  cameraSettings.value.enabled = value
-  saveCameraSettings()
-}
-
 async function saveRealsenseSettings() {
   const robotId = selectedRobot.value?.id
   if (!robotId || realsenseSaving.value) return
@@ -467,11 +462,6 @@ async function saveRealsenseSettings() {
   }
 }
 
-function onRealsenseEnabledChange(value) {
-  realsenseSettings.value.enabled = value
-  saveRealsenseSettings()
-}
-
 function openCameraView() {
   const robotId = selectedRobot.value?.id
   if (robotId) router.push(`/dashboard/camera-view/${robotId}`)
@@ -482,8 +472,50 @@ function openRealsenseViews() {
   if (robotId) router.push(`/dashboard/realsense-views/${robotId}`)
 }
 
-const cameraCapabilities = computed(() => cameraSettings.value.capabilities || { resolutions: [], fps: [] })
-const realsenseCapabilities = computed(() => realsenseSettings.value.capabilities || { resolutions: [], fps: [] })
+const DEFAULT_CAMERA_CAPABILITIES = {
+  resolutions: [{ width: 1280, height: 720 }],
+  fps: [30],
+}
+const DEFAULT_REALSENSE_CAPABILITIES = {
+  resolutions: [
+    { width: 256, height: 144 }, { width: 424, height: 240 }, { width: 480, height: 270 },
+    { width: 640, height: 360 }, { width: 640, height: 480 }, { width: 848, height: 480 },
+    { width: 1280, height: 720 }, { width: 1920, height: 1080 },
+  ],
+  fps: [6, 8, 10, 15, 30, 60, 90],
+}
+
+function effectiveCapabilities(settings, defaults) {
+  const caps = settings.capabilities
+  return caps && (caps.resolutions?.length || caps.fps?.length) ? caps : defaults
+}
+
+const cameraCapabilities = computed(() => effectiveCapabilities(cameraSettings.value, DEFAULT_CAMERA_CAPABILITIES))
+const realsenseCapabilities = computed(() => effectiveCapabilities(realsenseSettings.value, DEFAULT_REALSENSE_CAPABILITIES))
+
+const rtkStatus = computed(() => status.value?.raw_rtk || status.value?.sensors?.rtk || {})
+const rtkQualityText = computed(() => ({
+  fixed: '固定解', float: '浮点解', standalone: '单点', invalid: '无解',
+}[rtkStatus.value.quality] || rtkStatus.value.quality || '未知'))
+const rtkFixedText = computed(() => (rtkStatus.value.quality === 'fixed' ? '是' : '否'))
+const rtkSatellitesText = computed(() => (rtkStatus.value.solution_satellites != null ? `${rtkStatus.value.solution_satellites} 颗` : '未知'))
+const imuStatusText = computed(() => ({
+  ok: '正常', mismatch: '不一致', body_stream_absent: '离线',
+}[status.value?.imu_cross_check?.status] || '未知'))
+const localizationCommand = computed(() => liveStatus.value?.localization_command || null)
+const localizationInitText = computed(() => {
+  const command = localizationCommand.value
+  if (!command) return '暂无'
+  const started = command.started_at || command.issued_at
+  const finished = command.finished_at
+  const time = started ? formatTime(started) : '未知'
+  let duration = '—'
+  if (started && finished) {
+    const seconds = Math.max(0, Math.round((new Date(finished) - new Date(started)) / 1000))
+    duration = `${seconds}s`
+  }
+  return `${time}（${duration}）`
+})
 
 function applyResolution(settings, value) {
   const [width, height] = String(value || '').split('x').map(Number)
@@ -885,6 +917,11 @@ onBeforeUnmount(() => {
             <span>前方障碍 <b>{{ navigation?.front_obstacle_distance_m != null ? `${navigation.front_obstacle_distance_m.toFixed(2)} m` : '未检测到' }}</b></span>
             <span>规划速度 <b>{{ navigation?.requested_planar_speed_mps != null ? `${navigation.requested_planar_speed_mps.toFixed(2)} m/s` : '0.00 m/s' }}</b></span>
             <span>实际速度 <b>{{ navigation?.actual_planar_speed_mps != null ? `${navigation.actual_planar_speed_mps.toFixed(2)} m/s` : '0.00 m/s' }}</b></span>
+            <span>3588 IMU <b>{{ imuStatusText }}</b></span>
+            <span>RTK <b>{{ rtkQualityText }}</b></span>
+            <span>RTK 卫星 <b>{{ rtkSatellitesText }}</b></span>
+            <span>RTK 固定解 <b>{{ rtkFixedText }}</b></span>
+            <span>初始化定位 <b>{{ localizationInitText }}</b></span>
           </div>
         </div>
 
@@ -892,7 +929,7 @@ onBeforeUnmount(() => {
           <div class="detail-card-head">
             <strong>视频摄像头设置</strong>
             <div class="switch-field">
-              <ToggleSwitch :model-value="cameraSettings.enabled" :disabled="cameraSaving" @update:model-value="onCameraEnabledChange" />
+              <ToggleSwitch v-model="cameraSettings.enabled" :disabled="cameraSaving" />
               <span class="switch-label">{{ cameraSaving ? '切换中' : cameraSettings.enabled ? '已启用' : '已停用' }}</span>
             </div>
           </div>
@@ -926,7 +963,7 @@ onBeforeUnmount(() => {
           <div class="detail-card-head">
             <strong>RealSense 设置</strong>
             <div class="switch-field">
-              <ToggleSwitch :model-value="realsenseSettings.enabled" :disabled="realsenseSaving" @update:model-value="onRealsenseEnabledChange" />
+              <ToggleSwitch v-model="realsenseSettings.enabled" :disabled="realsenseSaving" />
               <span class="switch-label">{{ realsenseSaving ? '切换中' : realsenseSettings.enabled ? '已启用' : '已停用' }}</span>
             </div>
           </div>
