@@ -46,11 +46,14 @@ let reconnectAttempts = 0
 let reconnectTimer = null
 let heartbeatTimer = null
 let terminalDecoder = new TextDecoder('utf-8')
-const MOUSE_REPORTING_MODES = new Set(['9', '1000', '1002', '1003', '1005', '1006', '1015'])
+// Modes that make the terminal report interaction back to the app (mouse
+// tracking, focus events). We strip them so the browser always owns text
+// selection, and focus never reaches the remote app as an Escape/Ctrl-C.
+const INPUT_REPORTING_MODES = new Set(['9', '1000', '1002', '1003', '1004', '1005', '1006', '1015'])
 
-function stripMouseReporting(text) {
+function stripInputReporting(text) {
   return text.replace(/\x1b\[\?([0-9;]*)([hl])/g, (match, modes) => (
-    modes.split(';').some(mode => MOUSE_REPORTING_MODES.has(mode)) ? '' : match
+    modes.split(';').some(mode => INPUT_REPORTING_MODES.has(mode)) ? '' : match
   ))
 }
 
@@ -68,11 +71,7 @@ function sendInput(text) {
 
 function writeTerminal(bytes) {
   const decoded = terminalDecoder.decode(bytes, { stream: true })
-  // Strip mouse-reporting mode switches (single or combined DECSET) so the
-  // browser always owns text selection: apps such as claude CLI / vim enable
-  // mouse reporting, which turns a left drag into mouse events instead of a
-  // selection, and a TUI click into an interrupt (Ctrl-C).
-  const cleaned = stripMouseReporting(decoded)
+  const cleaned = stripInputReporting(decoded)
   if (cleaned) terminal.write(new TextEncoder().encode(cleaned))
 }
 

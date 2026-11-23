@@ -267,7 +267,7 @@ test('disconnect retains a draft and prevents sending', async ({ context, page }
   expect(await page.evaluate(() => window.clipboardReads)).toBe(0)
 })
 
-test('mouse reporting is stripped so a plain drag selects and copy shortcuts work', async ({ context, page }) => {
+test('mouse and focus reporting are stripped so a plain drag selects and copy shortcuts work', async ({ context, page }) => {
   await prepare(context)
   await context.addInitScript(() => {
     window.copiedTerminalText = null
@@ -282,7 +282,7 @@ test('mouse reporting is stripped so a plain drag selects and copy shortcuts wor
       messages.push(message)
       if (message.type === 'auth') {
         socket.send(JSON.stringify({ type: 'ready' }))
-        socket.send(Buffer.from('\u001b[?1000;1006hCOPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
+        socket.send(Buffer.from('\u001b[?1004h\u001b[?1000;1006hCOPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
       }
     })
   })

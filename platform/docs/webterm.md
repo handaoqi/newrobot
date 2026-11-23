@@ -197,11 +197,12 @@ sends the normal terminal interrupt, including with a selection. Mouse selection
 and keyboard paste use xterm's native behavior. There is no persistent selection
 hint below the title.
 
-Mouse-reporting mode switches (DECSET 1000/1002/1003/1005/1006/1015) are stripped
-from the incoming stream, so a plain left drag always selects text instead of
-forwarding mouse events to a full-screen application such as claude CLI or vim.
-Those applications therefore never receive mouse input; they remain fully
-keyboard-operable.
+Mouse-reporting and focus-reporting mode switches
+(DECSET 9/1000/1002/1003/1004/1005/1006/1015) are stripped from the incoming
+stream, so a plain left drag always selects text instead of forwarding mouse
+events, and focus never reaches the remote app as an Escape/Ctrl-C. Full-screen
+applications such as claude CLI or vim therefore receive neither mouse input nor
+focus events; they remain fully keyboard-operable.
 
 Paste reads the browser clipboard and uses xterm's normal paste behavior,
 including bracketed paste when requested by the remote application. Clipboard
