@@ -11,6 +11,7 @@
 #include <sensor_msgs/msg/imu.hpp>
 
 #include "roamerx_body_imu_bridge/imu_conversion.hpp"
+#include "roamerx_body_imu_bridge/imu_window.hpp"
 
 class BodyImuBridge : public rclcpp::Node
 {
@@ -21,6 +22,8 @@ public:
     const auto output = declare_parameter<std::string>("output_topic", "/imu/body");
     frame_ = declare_parameter<std::string>("frame_id", "base_link");
     publisher_ = create_publisher<sensor_msgs::msg::Imu>(output, rclcpp::SensorDataQoS().keep_last(1000));
+    window_publisher_ = create_publisher<sensor_msgs::msg::Imu>(
+      output + "/windowed", rclcpp::SensorDataQoS().keep_last(200));
     subscriber_.Create(input);
     subscriber_.AddReceiveCallback(
       [this](const char *, const attitude_data::AttitudeData & data, long long, long long, long long) {
@@ -36,6 +39,10 @@ public:
           return;
         }
         publisher_->publish(message);
+        sensor_msgs::msg::Imu windowed;
+        if (window_.add(message, windowed)) {
+          window_publisher_->publish(windowed);
+        }
         last_timestamp_.store(data.timestamp());
         ++published_;
       });
@@ -71,6 +78,8 @@ private:
 
   std::string frame_;
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr publisher_;
+  rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr window_publisher_;
+  roamerx_body_imu_bridge::ImuWindow window_;
   eCAL::protobuf::CSubscriber<attitude_data::AttitudeData> subscriber_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::atomic<uint64_t> published_{0};

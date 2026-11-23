@@ -32,7 +32,6 @@ def generate_launch_description():
             output='screen',
             parameters=[
                 slam_params_file,
-                os.path.join(package_share, 'config', 'navigation_body_imu.yaml'),
                 {
                     'frontend.odometry_only': True,
                     'frontend.odometry_topic': '/odom/lio_odom',

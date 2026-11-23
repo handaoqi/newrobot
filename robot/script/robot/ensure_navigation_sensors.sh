@@ -42,8 +42,6 @@ else
   "${SCRIPT_DIR}/ensure_mapping_sensors.sh"
 fi
 
-bash "${SCRIPT_DIR}/ensure_body_imu.sh"
-
 # Restart an older converter instead of silently retaining its previous height
 # policy after a navigation-only restart.
 if pgrep -f 'pointcloud_to_laserscan_node.*laser_scan_raw' >/dev/null 2>&1 \
@@ -103,4 +101,4 @@ if [ "${scan_ready}" != "true" ]; then
   exit 1
 fi
 
-echo "Navigation sensors OK: /front_lidar, /imu/body (native 1 kHz), /laser_scan"
+echo "Navigation sensors OK: /front_lidar, /front_lidar/imu, /laser_scan"

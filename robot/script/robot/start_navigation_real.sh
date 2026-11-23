@@ -76,7 +76,7 @@ export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-24}"
 export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_zenoh_cpp}"
 
 usage() {
-  echo "Usage: $0 {start|prepare|activate-execution|deactivate-execution|stop|restart|restart-localization|ensure-localization-odom|stop-localization|status|load-map|full-stop}"
+  echo "Usage: $0 {start|prepare|activate-execution|deactivate-execution|stop|restart|restart-localization|ensure-localization-odom|stop-localization|status|load-map|full-stop|select-source {lio|body_imu}}"
   echo
   echo "Env:"
   echo "  PROJECT_DIR=${PROJECT_DIR}"
@@ -250,6 +250,20 @@ stop_localization() {
   kill_pattern "ros2 launch robot_slam lio_odometry.launch.py"
   kill_pattern "localization_node"
   kill_pattern "__node:=lio_odometry"
+  kill_pattern 'roamerx_body_imu_navigation/navigation_source'
+}
+
+select_navigation_source() {
+  local use_body
+  case "${1:-}" in
+    lio) use_body=false ;;
+    body_imu)
+      bash "${SCRIPT_DIR}/ensure_body_imu.sh"
+      use_body=true
+      ;;
+    *) echo "ERROR: select-source requires lio or body_imu" >&2; return 2 ;;
+  esac
+  python3 "${SCRIPT_DIR}/select_navigation_source.py" "${use_body}"
 }
 
 wait_for_localization_process() {
@@ -338,7 +352,6 @@ restart_localization_only() {
     echo "ERROR: PCD map not found: ${PCD_MAP}" >&2
     return 1
   fi
-  bash "${SCRIPT_DIR}/ensure_body_imu.sh"
   stop_localization
   echo "Restarting localization only..."
   setsid bash -lc "source /opt/ros/humble/setup.bash && source '${PROJECT_DIR}/install/setup.bash' && export ROS_DOMAIN_ID='${ROS_DOMAIN_ID}' RMW_IMPLEMENTATION='${RMW_IMPLEMENTATION}' && exec ros2 launch localization localization.launch.py" \
@@ -364,7 +377,6 @@ recover_invalid_localization() {
 
 ensure_localization_odom() {
   if ! is_localization_running; then
-    bash "${SCRIPT_DIR}/ensure_body_imu.sh"
     echo "Starting localization odometry for mapping preparation..."
     setsid bash -lc "source /opt/ros/humble/setup.bash && source '${PROJECT_DIR}/install/setup.bash' && export ROS_DOMAIN_ID='${ROS_DOMAIN_ID}' RMW_IMPLEMENTATION='${RMW_IMPLEMENTATION}' && exec ros2 launch localization localization.launch.py" \
       >"${LOG_DIR}/localization.log" 2>&1 < /dev/null &
@@ -600,6 +612,9 @@ status_stack() {
 
 MODE="${1:-start}"
 case "${MODE}" in
+  select-source)
+    select_navigation_source "${2:-}"
+    ;;
   start)
     start_stack
     ;;

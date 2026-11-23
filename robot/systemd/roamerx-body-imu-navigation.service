@@ -1,0 +1,20 @@
+[Unit]
+Description=RoamerX independent body IMU inertial odometry
+After=network-online.target roamerx-zenoh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dogrobot
+WorkingDirectory=/home/dogrobot/robot
+Environment=ROS_DOMAIN_ID=24
+Environment=RMW_IMPLEMENTATION=rmw_zenoh_cpp
+ExecStart=/bin/bash -c 'source /opt/ros/humble/setup.bash && source /home/dogrobot/robot/install/setup.bash && exec ros2 launch roamerx_body_imu_navigation inertial_odometry.launch.py'
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=10
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

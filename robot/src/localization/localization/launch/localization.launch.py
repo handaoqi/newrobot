@@ -19,7 +19,17 @@ def generate_launch_description():
             executable='localization_node',
             name='localization',
             output='screen',
-            parameters=[config_file]
+            parameters=[config_file, {
+                'odom_topic': '/odom/lio_localization',
+                'localization_info_topic': '/localization/lio_info',
+            }],
+            remappings=[('/localization/decision', '/localization/lio_decision')],
+        ),
+        Node(
+            package='roamerx_body_imu_navigation',
+            executable='navigation_source',
+            name='navigation_odometry_source',
+            output='screen',
         ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(

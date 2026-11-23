@@ -26,6 +26,7 @@ from .navigation_controllers import (
     normalize_local_controller,
 )
 from .navigation_speed import NavigationSpeedProfile, navigation_speed_profile
+from .navigation_source import body_inertial_source_ready
 from .protocol import ProtocolError, now_iso
 from .rtk_origin import RtkOriginPayloadCache
 from .safety_policy import RuntimeSafetyState
@@ -1329,6 +1330,7 @@ class RosAdapter(Node):
                 decision.get("lio_healthy") is False
                 and decision.get("ndt_healthy") is False
                 and decision.get("rtk_usable") is False
+                and not body_inertial_source_ready(decision)
             ),
         }
 
@@ -1457,6 +1459,10 @@ class RosAdapter(Node):
     def accept_startup_trusted_pose(self) -> None:
         """Persist only the fresh, verified pose produced by this task's startup."""
         decision = self._localization_decision()
+        if body_inertial_source_ready(decision):
+            # A map-aligned inertial estimate is not a new absolute seed.
+            self._trusted_pose_frozen = False
+            return
         latest = self.telemetry.latest_pose()
         if not (
             latest
@@ -1480,7 +1486,10 @@ class RosAdapter(Node):
                     return
                 stable_for = time.monotonic() - self.safety_state.localization_normal_since_monotonic
                 remaining = self.safety_config.localization_stable_seconds - stable_for
-                if remaining <= 0.0 and self._absolute_localization_stable():
+                if remaining <= 0.0 and (
+                    self._absolute_localization_stable()
+                    or body_inertial_source_ready(self._localization_decision())
+                ):
                     if self._localization_recovery_cb:
                         self._localization_recovery_cb()
                     self._localization_recovery_armed = False
@@ -1537,6 +1546,11 @@ class RosAdapter(Node):
                     "inlier_fraction": float(getattr(msg, "inlier_fraction", 0.0)),
                 })
                 scan_condition.notify_all()
+        if self._localization_decision().get("active_source") == "body_imu_ins":
+            self._ndt_failure_count = 0
+            self._ndt_failure_notified = False
+            self._record_scan_matching_performance(started)
+            return
         # Outdoor RTK-primary navigation still publishes NDT as a shadow health
         # check. Open sky often has an empty/poor scan match even when GPS pose
         # is centimetre-grade. That must not pause the task as localization loss.
@@ -1696,6 +1710,8 @@ class RosAdapter(Node):
         transient frame.
         """
         decision = decision if isinstance(decision, dict) else self._localization_decision()
+        if decision.get("active_source") == "body_imu_ins":
+            return body_inertial_source_ready(decision)
         # ``policy_source_ready`` describes whether the configured absolute
         # correction source (RTK/NDT/UKF) is currently eligible.  It is not a
         # prerequisite for FAST-LIO to resume as the continuous pose source;
@@ -1750,19 +1766,21 @@ class RosAdapter(Node):
                 )
                 source = str(decision.get("active_source") or "")
                 continuous = str(decision.get("continuous_source") or source)
-                source_ready = source == "lio_imu" and continuous == "lio_imu"
+                body_ready = body_inertial_source_ready(decision)
+                source_ready = (source == "lio_imu" and continuous == "lio_imu") or body_ready
                 handoff_ready = self._fast_lio_handoff_ready(decision)
                 lio = self.lio_readiness(
                     max_age_seconds=max_age_seconds, required_frames=required
                 )
                 last = {
-                    "accepted": bool(fresh_normal and source_ready and handoff_ready and lio["ready"]),
+                    "accepted": bool(fresh_normal and source_ready and handoff_ready and (body_ready or lio["ready"])),
                     "fresh_status_3_frames": len(samples) if fresh_normal else 0,
                     "required_status_3_frames": required,
                     "active_source": source or None,
                     "continuous_source": continuous or None,
                     "handoff_ready": handoff_ready,
                     "fast_lio": lio,
+                    "body_imu_ready": body_ready,
                     "localization_decision": decision,
                 }
                 if last["accepted"]:

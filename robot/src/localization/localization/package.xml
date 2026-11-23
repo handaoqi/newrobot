@@ -1,6 +1,7 @@
 <?xml version="1.0"?>
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
+  <exec_depend>roamerx_body_imu_navigation</exec_depend>
   <name>localization</name>
   <version>0.0.0</version>
   <description>The localization package</description>

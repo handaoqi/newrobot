@@ -11,6 +11,5 @@ export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_zenoh_cpp}"
 
 ssh -o BatchMode=yes -o ConnectTimeout=8 3588 \
   'sudo -n systemctl start roamerx-body-imu.service'
-python3 "${PROJECT_DIR}/script/robot/check_body_imu.py" \
-  --duration 1 --timeout "${WAIT_SECONDS:-15}" \
-  --reference-topic /front_lidar/imu --reference-offset 37
+sudo -n systemctl start roamerx-body-imu-navigation.service
+echo "Body IMU bridge and independent INS service started; calibration requires three stationary seconds."

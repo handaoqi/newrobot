@@ -25,6 +25,7 @@ from .localization_recovery import select_recovery_seed
 from .recovery_arbiter import RecoveryArbiter
 from .leg_profile import LegProfile
 from .navigation_speed import navigation_speed_profile, normalize_navigation_speed_level
+from .navigation_source import body_inertial_source_ready
 from .waypoint_actions import WaypointActionRegistry
 
 
@@ -5844,6 +5845,8 @@ class TaskExecutor:
         deadline = time.monotonic() + max(0.0, float(timeout_seconds))
         while time.monotonic() <= deadline:
             decision = getter() or {}
+            if decision.get("active_source") == "body_imu_ins":
+                return body_inertial_source_ready(decision)
             if bool(decision.get("lio_motion_anomaly")):
                 LOGGER.warning(
                     "waypoint settle blocked by LIO motion anomaly reason=%s",

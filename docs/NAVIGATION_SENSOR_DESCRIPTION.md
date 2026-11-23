@@ -10,11 +10,11 @@
 | 传感器 | NX 驱动与 ROS 话题 | 定位/导航用途 |
 | --- | --- | --- |
 | Livox Mid-360 激光雷达 | `livox_lidar_publisher` → `/front_lidar` | NDT 地图匹配、短时 LiDAR 里程计、障碍物感知 |
-| 3588 本体 IMU | `imu_daemon` → eCAL `attitude_data` → `body_imu_bridge` → `/imu/body` | 导航 FAST-LIO 的惯性输入，原生约 1 kHz |
-| Mid-360 雷达内置 IMU | 同一 Livox 驱动 → `/front_lidar/imu` | 正式建图的惯性输入、导航时基交叉检查 |
+| 3588 本体 IMU | `imu_daemon` → eCAL `attitude_data` → `/imu/body` → 独立 EKF → `/odom/body_imu_ins` | 独立惯导导航源，原始 IMU 约 1 kHz，惯导里程计 100 Hz |
+| Mid-360 雷达内置 IMU | 同一 Livox 驱动 → `/front_lidar/imu` | 导航和正式建图 FAST-LIO 的惯性输入 |
 | Sixents RTK（含双天线航向） | `sixents_gps_driver` → `/rtk_pvh` → `rtk_ntrip_bridge` → `/fix` | 有效 RTK 解时的位置与航向约束 |
 
-`/laser_scan` 是 `/front_lidar` 点云转换并剔除机身点后的导航扫描。导航主里程计 `/odom/lio_odom` 由 Mid-360 点云和本体 IMU 紧耦合产生；独立的 `/odom/lidar_odom` 是点云帧间匹配结果。
+`/laser_scan` 是 `/front_lidar` 点云转换并剔除机身点后的导航扫描。`/odom/lio_odom` 由 Mid-360 点云和雷达内置 IMU 紧耦合产生；本体 IMU 独立输出惯导里程计。导航默认使用 LIO，可显式切到本体惯导。独立的 `/odom/lidar_odom` 是点云帧间匹配结果。
 
 核验时，Mid-360 点云和内置 IMU 均持续发布。RTK 驱动和桥接节点已运行，但读取到 `/fix.status=-1`、卫星数为 3、双天线基线为 0，尚无有效 RTK 解；定位会按质量门限拒绝该次 RTK 修正并使用 LiDAR+IMU 工作。
 
@@ -34,11 +34,12 @@ Mid-360 点云 + 内置 IMU
 
 ## 3. 本次调整设计
 
-Nav2 的 `/odom/nav2` 与 `odom→base_link` 来自 Mid-360 点云和本体 IMU 融合结果。3588 控制器里程计仍不参与导航位姿估计。
+Nav2 的 `/odom/nav2` 与 `odom→base_link` 来自明确选择的 LIO 或本体惯导来源。3588 控制器里程计仍不参与导航位姿估计。
 
 ```text
-Mid-360 点云 + 3588 本体 IMU
-  └─ FAST-LIO → /odom/lio_odom → localization（NDT/VGICP 地图校正）
+Mid-360 点云 + 雷达内置 IMU → FAST-LIO → localization（NDT/VGICP 地图校正）
+3588 本体 IMU → 独立 EKF → /odom/body_imu_ins
+  └─ navigation_odometry_source（显式选择 LIO 或本体惯导）
        └─ /odom/localization_odom（map→base_link）
             └─ odom_to_tf_broadcaster
                  ├─ /odom/nav2（odom→base_link，ROS 当前时间戳）
@@ -102,17 +103,21 @@ colcon build --packages-select localization robot_navigo --parallel-workers 4
 
 验收时 RTK 仍无有效解，因此运行中的定位源为 `ndt_imu`；这不影响本次将 Nav2 里程计切换为 Mid-360+IMU 融合结果。
 
-## 7. 3588 本体 IMU 接入记录（2026-11-24）
+## 7. 3588 本体 IMU 发布与独立惯导（2026-11-24）
 
 - SSH 查询确认活动本体流由 `/dev/ttyS1`、921600 波特率的厂家 `imu_daemon` 产生；独立的 IIO BMI088 为 100 Hz，本次未修改它。
 - 新服务 `roamerx-body-imu.service` 安装在 3588 并启用开机启动。C++ 逐帧发布 `/imu/body`，不使用定时器补帧或限频；实测源频率约 994 Hz，NX 接收约 995 Hz。
 - 输出类型为 `sensor_msgs/msg/Imu`，frame 为 `base_link`，加速度单位 m/s²、角速度单位 rad/s，保留厂家纳秒时间戳。厂家四元数字段实际填充顺序与名称不符，桥接层已按实测修正。
-- 雷达当前使用 TAI、本体流使用 UTC，两者相差 37 秒。导航配置 `navigation_body_imu.yaml` 使用 `common.time_offset_lidar_to_imu=-37.0`，由 FAST-LIO 内部对齐；NX 与 3588 系统时间另有约 2.24 秒差，未修改两台设备的系统授时。
-- 本体流与雷达 IMU 的相对时差平均约 1.8 ms。导航启动前检查原生频率、单调时间戳及传感器相对时差；断流或不满足要求时不启动新导航。
-- LiDAR→本体外参采用现役厂家 `base_link→livox_frame` 标定，静止初始化门限改为 3000 个样本。定位保持直接 `use_imu=false`，通过 LIO 使用本体 IMU，避免重复融合。
-- 实机验证：LIO 确认订阅 `/imu/body`，3055 样本完成初始化；连续 10 秒定位状态均为 3，LIO 约 10 Hz，静止 XY 最大变化约 3.4 mm。Nav2 执行节点已恢复启用。
+- FAST-LIO 已恢复 `/front_lidar/imu`、原有雷达内置 IMU 外参、600 样本初始化及零相对时间偏移；删除上一版让 FAST-LIO 订阅本体 IMU 的覆盖配置。
+- 本体原始约 1 kHz 数据照常发布；3588 C++ 桥接另将每 5 个样本按姿态去重力后汇总为约 200 Hz 的 `/imu/body/windowed`。NX 经 3 秒静止零偏校准后，使用独立 `robot_localization` EKF 发布 100 Hz 的 `/odom/body_imu_ins`，不融合 LIO、雷达、NDT、RTK 或控制器里程计。
+- 雷达使用 TAI、本体流使用 UTC，相差 37 秒；两板系统另有约 2.24 秒差。独立滤波器内部映射到 NX 时间，输出恢复源 UTC，来源选择器再将本体导航输出对齐现役雷达时间轴，不修改 FAST-LIO 或全局授时。
+- `navigation_odometry_source` 默认选择 LIO，将所选来源发布到现有 `/odom/localization_odom`、`/localization_info` 和 `/localization/decision`。私有 LIO 输出保留在 `/odom/lio_localization` 等话题，避免多个节点争用导航输出。
+- 使用 `script/robot/start_navigation_real.sh select-source body_imu` 切换本体惯导，`select-source lio` 切回。切换需要有效数据及可信地图位姿或近期 `/initialpose`；只在切换时做一次地图对齐，之后 LIO 不再修正本体惯导。
+- 断流、重新校准或不确定度超限会将本体来源报告为失效，不自动切换或把纯惯导位姿存成新的绝对定位种子。设备充电时允许独立服务空闲等待。
+- 隔离 ROS Domain 使用真实 EKF 验证静止零偏、已知加速度位移、来源独立性、双向切换、断流失效与重新选择。未退出充电，也未发送实机运动指令。
+- 设备恢复工作后，实机确认 FAST-LIO 订阅 `/front_lidar/imu`、600 样本初始化及零时间偏移；本体原始流约 996 Hz、窗口流约 199 Hz、独立惯导里程计约 98 Hz。静止切到本体来源后连续 10 个状态样本为 3，随后切回 LIO 并恢复导航执行；没有发送导航目标或速度指令。
 - 验证后 01:55:14，自动充电流程开始，随后按现有电源策略停止导航、雷达及厂家 IMU 源；桥接服务保持等待状态。未强制退出充电或重新启动被电源策略停止的进程。
-- 原有雷达/NX 时基差仍会使 Nav2 的扫描 TF 过滤器报告时间不匹配。此次只对齐 LIO 的雷达和本体 IMU 输入，没有修改全局系统授时或完成移动导航验收。
+- 原有雷达/NX 时基差仍会使 Nav2 的扫描 TF 过滤器报告时间不匹配；本次没有修改全局系统授时或完成移动导航验收。
 - 本次仅做静止验证，没有发送运动指令或导航目标，也没有重新测量 IMU 安装杆臂。正式建图继续使用原来的雷达 IMU 配置。
 
-详细构建和运行说明见 `robot/src/tools/roamerx_body_imu_bridge/README.md`。
+详细说明见 `robot/src/tools/roamerx_body_imu_bridge/README.md` 及 `robot/src/tools/roamerx_body_imu_navigation/README.md`。
