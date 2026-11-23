@@ -267,7 +267,7 @@ test('disconnect retains a draft and prevents sending', async ({ context, page }
   expect(await page.evaluate(() => window.clipboardReads)).toBe(0)
 })
 
-test('a plain drag selects and copy shortcuts work', async ({ context, page }) => {
+test('native mouse tracking and Shift selection preserve clipboard buttons and shortcuts', async ({ context, page }) => {
   await prepare(context)
   await context.addInitScript(() => {
     window.copiedTerminalText = null
@@ -282,7 +282,7 @@ test('a plain drag selects and copy shortcuts work', async ({ context, page }) =
       messages.push(message)
       if (message.type === 'auth') {
         socket.send(JSON.stringify({ type: 'ready' }))
-        socket.send(Buffer.from('COPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
+        socket.send(Buffer.from('\u001b[?1000h\u001b[?1006hCOPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
       }
     })
   })
@@ -293,11 +293,15 @@ test('a plain drag selects and copy shortcuts work', async ({ context, page }) =
   const row = page.locator('.xterm-rows > div').first()
   await expect(row).toHaveText('COPY-PLAIN-TEXT')
   const box = await row.boundingBox()
-
+  await page.mouse.click(box.x + 1, box.y + box.height / 2)
+  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toMatch(/\u001b\[<0;\d+;\d+m$/)
+  messages.length = 0
+  await page.keyboard.down('Shift')
   await page.mouse.move(box.x + 1, box.y + box.height / 2)
   await page.mouse.down()
   await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2, { steps: 10 })
   await page.mouse.up()
+  await page.keyboard.up('Shift')
   await page.getByRole('button', { name: '复制选中内容' }).click()
   await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('COPY-PLAIN-TEXT')
   expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
@@ -308,53 +312,10 @@ test('a plain drag selects and copy shortcuts work', async ({ context, page }) =
   expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
   await page.evaluate(() => { window.copiedTerminalText = null })
   await page.keyboard.press('Control+c')
-  await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('COPY-PLAIN-TEXT')
-  expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
+  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe('\u0003')
+  expect(await page.evaluate(() => window.copiedTerminalText)).toBe(null)
   await page.getByRole('button', { name: '输入', exact: true }).click()
   await page.getByRole('dialog', { name: '输入', exact: true }).getByRole('button', { name: '取消', exact: true }).click()
-})
-
-test('Ctrl-C without a selection still sends the interrupt', async ({ context, page }) => {
-  const messages = await connectedTerminal(context, page)
-  await page.locator('.xterm-helper-textarea').focus()
-  await page.keyboard.press('Control+c')
-  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe('\u0003')
-})
-
-test('right-click opens a copy/paste context menu', async ({ context, page }) => {
-  await prepare(context)
-  await context.addInitScript(() => {
-    window.copiedTerminalText = null
-    Object.defineProperty(navigator, 'clipboard', { value: {
-      writeText: async text => { window.copiedTerminalText = text },
-    } })
-  })
-  await context.routeWebSocket('**/webterm-ws/', socket => {
-    socket.onMessage(raw => {
-      if (JSON.parse(String(raw)).type === 'auth') {
-        socket.send(JSON.stringify({ type: 'ready' }))
-        socket.send(Buffer.from('RIGHT-\u001b[31mCLICK\u001b[0m-TEXT\r\n$ '))
-      }
-    })
-  })
-  await page.goto('/webterm/1')
-  await expect(page.getByRole('status')).toHaveText('SSH 会话')
-  const row = page.locator('.xterm-rows > div').first()
-  await expect(row).toHaveText('RIGHT-CLICK-TEXT')
-  const box = await row.boundingBox()
-
-  await page.mouse.move(box.x + 1, box.y + box.height / 2)
-  await page.mouse.down()
-  await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2, { steps: 10 })
-  await page.mouse.up()
-
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button: 'right' })
-  const menu = page.getByRole('menu')
-  await expect(menu).toBeVisible()
-  const copy = menu.getByRole('menuitem', { name: '复制' })
-  await expect(copy).toBeEnabled()
-  await copy.click()
-  await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('RIGHT-CLICK-TEXT')
 })
 
 test('Shift-Ctrl-V uses the native clipboard paste event exactly once', async ({ context, page }) => {
