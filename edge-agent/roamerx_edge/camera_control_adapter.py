@@ -25,6 +25,7 @@ class CameraControlAdapter:
     def realsense_capabilities(self) -> dict:
         """Enumerate supported resolutions/fps. Needs exclusive device access,
         so the driver is briefly stopped around the enumeration."""
+        current = self._current_realsense_profile()
         self._systemctl("stop", self.config.realsense_service, "realsense")
         try:
             completed = subprocess.run(
@@ -40,7 +41,7 @@ class CameraControlAdapter:
             message = (completed.stderr or completed.stdout or "rs-enumerate-devices failed").strip()
             raise ProtocolError("REALSENSE_CAPABILITIES_FAILED", message[-1000:])
         profiles = _parse_realsense_profiles(completed.stdout)
-        profiles["current"] = self._current_realsense_profile()
+        profiles["current"] = current
         return profiles
 
     def camera_capabilities(self) -> dict:
@@ -74,9 +75,8 @@ class CameraControlAdapter:
             "current": {"width": width, "height": height, "fps": fps} if width and height else None,
         }
 
-    def _current_realsense_profile(self) -> dict:
-        """Read the driver's active color profile (WxHxFPS); fall back to the
-        auto-selected default 640x480x15 while the driver is still starting."""
+    def _current_realsense_profile(self) -> dict | None:
+        """Read the active color profile before enumeration stops the driver."""
         try:
             completed = subprocess.run(
                 ["ros2", "param", "get", "/camera", "rgb_camera.color_profile"],
@@ -86,15 +86,15 @@ class CameraControlAdapter:
                 check=False,
             )
             match = re.search(r"(\d+)x(\d+)x(\d+)", completed.stdout or "")
-            if match:
+            if completed.returncode == 0 and match and all(int(value) > 0 for value in match.groups()):
                 return {
                     "width": int(match.group(1)),
                     "height": int(match.group(2)),
                     "fps": int(match.group(3)),
                 }
-        except Exception:
-            pass
-        return {"width": 640, "height": 480, "fps": 15}
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return None
 
     def _systemctl(self, action: str, unit: str, label: str) -> dict:
         completed = subprocess.run(

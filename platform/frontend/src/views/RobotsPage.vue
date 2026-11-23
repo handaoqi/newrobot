@@ -47,7 +47,16 @@ const cameraSaving = ref(false)
 const realsenseSaving = ref(false)
 
 function normalizeSettings(defaults, value) {
-  return { ...defaults, ...(value && typeof value === 'object' ? value : {}) }
+  const settings = { ...defaults, ...(value && typeof value === 'object' ? value : {}) }
+  const current = settings.capabilities?.current
+  if (current) {
+    if (!settings.width || !settings.height) {
+      settings.width = current.width || 0
+      settings.height = current.height || 0
+    }
+    if (!settings.fps) settings.fps = current.fps || 0
+  }
+  return settings
 }
 
 const status = computed(() => liveStatus.value?.status || null)
@@ -486,8 +495,15 @@ const DEFAULT_REALSENSE_CAPABILITIES = {
 }
 
 function effectiveCapabilities(settings, defaults) {
-  const caps = settings.capabilities
-  return caps && (caps.resolutions?.length || caps.fps?.length) ? caps : defaults
+  const caps = settings.capabilities || {}
+  const resolutions = [...(caps.resolutions?.length ? caps.resolutions : defaults.resolutions)]
+  const fps = [...(caps.fps?.length ? caps.fps : defaults.fps)]
+  const current = caps.current
+  if (current?.width > 0 && current?.height > 0 && !resolutions.some(item => item.width === current.width && item.height === current.height)) {
+    resolutions.push({ width: current.width, height: current.height })
+  }
+  if (current?.fps > 0 && !fps.includes(current.fps)) fps.push(current.fps)
+  return { ...caps, resolutions, fps }
 }
 
 const cameraCapabilities = computed(() => effectiveCapabilities(cameraSettings.value, DEFAULT_CAMERA_CAPABILITIES))
@@ -554,7 +570,7 @@ async function refreshCameraCapabilities() {
       cameraSettings.value.fps = capabilities.current.fps
     }
     await saveRobotCameraSettings(robotId, cameraSettings.value)
-    cameraFeedback.value = '能力已刷新'
+    cameraFeedback.value = capabilities.current ? '能力已刷新' : '能力已刷新，未获取到当前配置'
   } catch (error) {
     cameraFeedback.value = `刷新失败：${error.message || '未知错误'}`
   }
@@ -574,7 +590,7 @@ async function refreshRealsenseCapabilities() {
       realsenseSettings.value.fps = capabilities.current.fps
     }
     await saveRobotRealsenseSettings(robotId, realsenseSettings.value)
-    realsenseFeedback.value = '能力已刷新'
+    realsenseFeedback.value = capabilities.current ? '能力已刷新' : '能力已刷新，未获取到当前配置'
   } catch (error) {
     realsenseFeedback.value = `刷新失败：${error.message || '未知错误'}`
   }
