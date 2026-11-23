@@ -37,8 +37,8 @@ let dockProgressTimer = null
 const volumeDebounceTimers = {}
 const volumeRequestVersions = { speaker_3588: 0, speaker_nx: 0 }
 
-const CAMERA_SETTINGS_DEFAULTS = { enabled: true, source_rtsp: '', width: 0, height: 0, fps: 0 }
-const REALSENSE_SETTINGS_DEFAULTS = { enabled: true, depth: true, color: true, infra: true, aligned_depth: true, pointcloud: true, width: 0, height: 0, fps: 0, emitter: true }
+const CAMERA_SETTINGS_DEFAULTS = { enabled: true, source_rtsp: '', width: 0, height: 0, fps: 0, model: '' }
+const REALSENSE_SETTINGS_DEFAULTS = { enabled: true, depth: true, color: true, infra: true, aligned_depth: true, pointcloud: true, width: 0, height: 0, fps: 0, emitter: true, model: '' }
 const cameraSettings = ref({ ...CAMERA_SETTINGS_DEFAULTS })
 const realsenseSettings = ref({ ...REALSENSE_SETTINGS_DEFAULTS })
 const cameraFeedback = ref('')
@@ -569,6 +569,8 @@ async function refreshCameraCapabilities() {
       cameraSettings.value.height = capabilities.current.height
       cameraSettings.value.fps = capabilities.current.fps
     }
+    if (capabilities.source_rtsp) cameraSettings.value.source_rtsp = capabilities.source_rtsp
+    if (capabilities.sensor_model) cameraSettings.value.model = capabilities.sensor_model
     await saveRobotCameraSettings(robotId, cameraSettings.value)
     cameraFeedback.value = capabilities.current ? '能力已刷新' : '能力已刷新，未获取到当前配置'
   } catch (error) {
@@ -589,6 +591,7 @@ async function refreshRealsenseCapabilities() {
       realsenseSettings.value.height = capabilities.current.height
       realsenseSettings.value.fps = capabilities.current.fps
     }
+    if (capabilities.model) realsenseSettings.value.model = capabilities.model
     await saveRobotRealsenseSettings(robotId, realsenseSettings.value)
     realsenseFeedback.value = capabilities.current ? '能力已刷新' : '能力已刷新，未获取到当前配置'
   } catch (error) {
@@ -964,6 +967,9 @@ onBeforeUnmount(() => {
             <span>RTSP 视频源</span>
             <input v-model="cameraSettings.source_rtsp" type="text" placeholder="rtsp://192.168.234.1:8554/test">
           </label>
+          <div class="status-facts">
+            <span>摄像头型号 <b>{{ cameraSettings.model || '未知' }}</b></span>
+          </div>
           <div class="setting-row">
             <label class="setting-field">分辨率
               <select :value="cameraSettings.width && cameraSettings.height ? `${cameraSettings.width}x${cameraSettings.height}` : ''" @change="applyResolution(cameraSettings, $event.target.value)">
@@ -1001,6 +1007,9 @@ onBeforeUnmount(() => {
             <label class="stream-switch"><ToggleSwitch v-model="realsenseSettings.aligned_depth" /><span>对齐深度</span></label>
             <label class="stream-switch"><ToggleSwitch v-model="realsenseSettings.pointcloud" /><span>点云</span></label>
             <label class="stream-switch"><ToggleSwitch v-model="realsenseSettings.emitter" /><span>红外发射器</span></label>
+          </div>
+          <div class="status-facts">
+            <span>设备型号 <b>{{ realsenseSettings.model || '未知' }}</b></span>
           </div>
           <div class="setting-row">
             <label class="setting-field">分辨率

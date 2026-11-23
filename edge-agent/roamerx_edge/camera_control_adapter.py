@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import subprocess
+from pathlib import Path
 
 from .config import CameraControlConfig
 from .protocol import ProtocolError
@@ -41,39 +43,35 @@ class CameraControlAdapter:
             message = (completed.stderr or completed.stdout or "rs-enumerate-devices failed").strip()
             raise ProtocolError("REALSENSE_CAPABILITIES_FAILED", message[-1000:])
         profiles = _parse_realsense_profiles(completed.stdout)
+        profiles["model"] = _realsense_model(completed.stdout)
         profiles["current"] = current
         return profiles
 
     def camera_capabilities(self) -> dict:
-        """Probe the configured RTSP source with ffprobe (non-disruptive)."""
+        """Read the camera and sensor on RK3588 over SSH, independently of RTSP."""
+        command = shlex.join([
+            "python3", "-", self.config.camera_device, self.config.camera_sensor_device,
+        ])
         completed = subprocess.run(
             [
-                "ffprobe", "-v", "error", "-rtsp_transport", "tcp",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=width,height,avg_frame_rate",
-                "-of", "json", self.config.video_source,
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                self.config.camera_ssh_host, command,
             ],
+            input=Path(__file__).with_name("rk3588_camera_probe.py").read_text(),
             capture_output=True,
             text=True,
             timeout=max(30, int(self.config.command_timeout_seconds)),
             check=False,
         )
         if completed.returncode != 0:
-            message = (completed.stderr or completed.stdout or "ffprobe failed").strip()
+            message = (completed.stderr or completed.stdout or "Camera SSH query failed").strip()
             raise ProtocolError("CAMERA_CAPABILITIES_FAILED", message[-1000:])
         try:
-            stream = json.loads(completed.stdout)["streams"][0]
-        except (json.JSONDecodeError, KeyError, IndexError) as exc:
-            raise ProtocolError("CAMERA_CAPABILITIES_FAILED", "ffprobe returned no video stream") from exc
-        width = int(stream.get("width") or 0)
-        height = int(stream.get("height") or 0)
-        fps = _parse_fraction(stream.get("avg_frame_rate"))
-        resolutions = [{"width": width, "height": height}] if width and height else []
-        return {
-            "resolutions": resolutions,
-            "fps": [fps] if fps else [],
-            "current": {"width": width, "height": height, "fps": fps} if width and height else None,
-        }
+            result = json.loads(completed.stdout)
+        except json.JSONDecodeError as exc:
+            raise ProtocolError("CAMERA_CAPABILITIES_FAILED", "Camera SSH query returned invalid JSON") from exc
+        result["source_rtsp"] = self.config.video_source
+        return result
 
     def _current_realsense_profile(self) -> dict | None:
         """Read the active color profile before enumeration stops the driver."""
@@ -131,15 +129,6 @@ def _parse_realsense_profiles(text: str) -> dict:
     return {"resolutions": resolutions, "fps": fps}
 
 
-def _parse_fraction(value) -> int | None:
-    if not value:
-        return None
-    parts = str(value).split("/")
-    try:
-        numerator = int(parts[0])
-        denominator = int(parts[1]) if len(parts) > 1 else 1
-    except ValueError:
-        return None
-    if denominator == 0:
-        return None
-    return round(numerator / denominator)
+def _realsense_model(text: str) -> str:
+    match = re.search(r"Device Name:\s*(\S.*)", text)
+    return match.group(1).strip() if match else "RealSense D435I"
