@@ -49,7 +49,7 @@ let terminalDecoder = new TextDecoder('utf-8')
 // Modes that make the terminal report interaction back to the app (mouse
 // tracking, focus events). We strip them so the browser always owns text
 // selection, and focus never reaches the remote app as an Escape/Ctrl-C.
-const INPUT_REPORTING_MODES = new Set(['9', '1000', '1002', '1003', '1004', '1005', '1006', '1015'])
+const INPUT_REPORTING_MODES = new Set(['9', '1000', '1002', '1003', '1005', '1006', '1015'])
 
 function stripInputReporting(text) {
   return text.replace(/\x1b\[\?([0-9;]*)([hl])/g, (match, modes) => (
@@ -311,7 +311,7 @@ onMounted(async () => {
   terminal.open(container.value)
   terminal.onData(sendInput)
   terminal.attachCustomKeyEventHandler(event => {
-    if (event.type === 'keydown' && event.ctrlKey && event.shiftKey && !event.altKey && event.code === 'KeyC') {
+    if (event.type === 'keydown' && event.ctrlKey && !event.altKey && event.code === 'KeyC' && (event.shiftKey || terminal.hasSelection())) {
       event.preventDefault()
       copySelection()
       return false

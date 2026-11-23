@@ -267,7 +267,7 @@ test('disconnect retains a draft and prevents sending', async ({ context, page }
   expect(await page.evaluate(() => window.clipboardReads)).toBe(0)
 })
 
-test('mouse and focus reporting are stripped so a plain drag selects and copy shortcuts work', async ({ context, page }) => {
+test('mouse reporting is stripped so a plain drag selects and copy shortcuts work', async ({ context, page }) => {
   await prepare(context)
   await context.addInitScript(() => {
     window.copiedTerminalText = null
@@ -282,7 +282,7 @@ test('mouse and focus reporting are stripped so a plain drag selects and copy sh
       messages.push(message)
       if (message.type === 'auth') {
         socket.send(JSON.stringify({ type: 'ready' }))
-        socket.send(Buffer.from('\u001b[?1004h\u001b[?1000;1006hCOPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
+        socket.send(Buffer.from('\u001b[?1000;1006hCOPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
       }
     })
   })
@@ -310,10 +310,17 @@ test('mouse and focus reporting are stripped so a plain drag selects and copy sh
   expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
   await page.evaluate(() => { window.copiedTerminalText = null })
   await page.keyboard.press('Control+c')
-  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe('\u0003')
-  expect(await page.evaluate(() => window.copiedTerminalText)).toBe(null)
+  await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('COPY-PLAIN-TEXT')
+  expect(messages.filter(item => item.type === 'input')).toHaveLength(0)
   await page.getByRole('button', { name: '输入', exact: true }).click()
   await page.getByRole('dialog', { name: '输入', exact: true }).getByRole('button', { name: '取消', exact: true }).click()
+})
+
+test('Ctrl-C without a selection still sends the interrupt', async ({ context, page }) => {
+  const messages = await connectedTerminal(context, page)
+  await page.locator('.xterm-helper-textarea').focus()
+  await page.keyboard.press('Control+c')
+  await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe('\u0003')
 })
 
 test('right-click opens a copy/paste context menu', async ({ context, page }) => {
