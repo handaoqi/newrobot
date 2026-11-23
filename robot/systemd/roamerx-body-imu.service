@@ -1,0 +1,21 @@
+[Unit]
+Description=RoamerX RK3588 body IMU eCAL to ROS2 bridge
+After=network-online.target robot-launch.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=firefly
+WorkingDirectory=/home/firefly/roamerx-body-imu-bridge
+Environment=ROS_DOMAIN_ID=24
+Environment=RMW_IMPLEMENTATION=rmw_zenoh_cpp
+Environment=ROS_LOG_DIR=/home/firefly/roamerx-body-imu-bridge/log/ros
+ExecStart=/bin/bash -c 'source /opt/ros/humble/setup.bash && source /home/firefly/roamerx-body-imu-bridge/install/local_setup.bash && exec ros2 run roamerx_body_imu_bridge body_imu_bridge'
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=10
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

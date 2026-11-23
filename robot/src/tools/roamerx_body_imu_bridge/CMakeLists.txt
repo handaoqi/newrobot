@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.16)
+project(roamerx_body_imu_bridge)
+
+set(CMAKE_CXX_STANDARD 17)
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(Protobuf REQUIRED)
+find_package(eCAL CONFIG REQUIRED)
+
+protobuf_generate_cpp(PROTO_SOURCES PROTO_HEADERS proto/attitude_data.proto)
+add_library(attitude_proto ${PROTO_SOURCES})
+target_link_libraries(attitude_proto PUBLIC protobuf::libprotobuf)
+target_include_directories(attitude_proto PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
+
+add_executable(body_imu_bridge src/body_imu_bridge.cpp)
+target_include_directories(body_imu_bridge PRIVATE include)
+target_link_libraries(body_imu_bridge attitude_proto eCAL::core)
+ament_target_dependencies(body_imu_bridge rclcpp sensor_msgs)
+install(TARGETS body_imu_bridge DESTINATION lib/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(imu_conversion_test test/imu_conversion_test.cpp)
+  target_include_directories(imu_conversion_test PRIVATE include)
+  target_link_libraries(imu_conversion_test attitude_proto)
+  ament_target_dependencies(imu_conversion_test sensor_msgs)
+endif()
+
+ament_package()

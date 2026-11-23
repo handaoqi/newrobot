@@ -338,6 +338,7 @@ restart_localization_only() {
     echo "ERROR: PCD map not found: ${PCD_MAP}" >&2
     return 1
   fi
+  bash "${SCRIPT_DIR}/ensure_body_imu.sh"
   stop_localization
   echo "Restarting localization only..."
   setsid bash -lc "source /opt/ros/humble/setup.bash && source '${PROJECT_DIR}/install/setup.bash' && export ROS_DOMAIN_ID='${ROS_DOMAIN_ID}' RMW_IMPLEMENTATION='${RMW_IMPLEMENTATION}' && exec ros2 launch localization localization.launch.py" \
@@ -363,6 +364,7 @@ recover_invalid_localization() {
 
 ensure_localization_odom() {
   if ! is_localization_running; then
+    bash "${SCRIPT_DIR}/ensure_body_imu.sh"
     echo "Starting localization odometry for mapping preparation..."
     setsid bash -lc "source /opt/ros/humble/setup.bash && source '${PROJECT_DIR}/install/setup.bash' && export ROS_DOMAIN_ID='${ROS_DOMAIN_ID}' RMW_IMPLEMENTATION='${RMW_IMPLEMENTATION}' && exec ros2 launch localization localization.launch.py" \
       >"${LOG_DIR}/localization.log" 2>&1 < /dev/null &
