@@ -130,5 +130,5 @@ def _parse_realsense_profiles(text: str) -> dict:
 
 
 def _realsense_model(text: str) -> str:
-    match = re.search(r"Device Name:\s*(\S.*)", text)
+    match = re.search(r"^\s*Name\s*:\s*(\S.*?)\s*$", text, re.MULTILINE)
     return match.group(1).strip() if match else "RealSense D435I"
