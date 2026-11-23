@@ -2395,6 +2395,9 @@ def _validate_camera_settings(data):
         "height": integer("height", 0),
         "fps": integer("fps", 0),
     }
+    model = data.get("model")
+    if isinstance(model, str) and model.strip():
+        settings["model"] = model.strip()
     capabilities = data.get("capabilities")
     if isinstance(capabilities, dict):
         settings["capabilities"] = capabilities
@@ -2429,6 +2432,9 @@ def _validate_realsense_settings(data):
         "fps": integer("fps", 0),
         "emitter": boolean("emitter", True),
     }
+    model = data.get("model")
+    if isinstance(model, str) and model.strip():
+        settings["model"] = model.strip()
     capabilities = data.get("capabilities")
     if isinstance(capabilities, dict):
         settings["capabilities"] = capabilities
