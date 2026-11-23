@@ -301,7 +301,7 @@ onMounted(async () => {
     return true
   })
   terminal.onSelectionChange(() => {
-    console.debug('[webterm:selection]', JSON.stringify(terminal.getSelection()))
+    console.log('[webterm:selection]', JSON.stringify(terminal.getSelection()))
   })
   container.value.addEventListener('contextmenu', openContextMenu)
   window.addEventListener('mousedown', onWindowMouseDown)
