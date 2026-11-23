@@ -12,6 +12,8 @@
     "analytics",
     "events",
     "robots",
+    "camera-view",
+    "realsense-views",
     "tasks",
     "patrol-calendar",
     "task-execution",
