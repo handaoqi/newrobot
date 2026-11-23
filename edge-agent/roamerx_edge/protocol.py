@@ -29,7 +29,7 @@ SENSOR_COMMAND_TYPES = {"sensor.restart"}
 CHARGE_COMMAND_TYPES = {"charge.start", "charge.stop"}
 MOTION_CONTROL_COMMAND_TYPES = {"motion.start", "motion.stop"}
 AUDIO_COMMAND_TYPES = {"audio.volume"}
-CAMERA_COMMAND_TYPES = {"camera.config", "realsense.config"}
+CAMERA_COMMAND_TYPES = {"camera.config", "camera.capabilities", "realsense.config", "realsense.capabilities"}
 TELEOP_COMMAND_TYPES = {
     "teleop.takeover_enter",
     "teleop.takeover_exit",

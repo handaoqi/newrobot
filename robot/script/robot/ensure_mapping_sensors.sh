@@ -59,13 +59,6 @@ wait_for_message() {
 wait_for_message /front_lidar LiDAR
 wait_for_message /front_lidar/imu IMU
 
-# RealSense depth camera is optional for mapping/navigation. Start it after
-# LiDAR+IMU are confirmed so a slow camera cannot block the critical chain, and
-# tolerate failure so a missing/defective camera never aborts startup.
-if ! "${SCRIPT_DIR}/ensure_realsense_sensors.sh"; then
-  echo "WARNING: RealSense depth camera failed to start; continuing without it" >&2
-fi
-
 # Mapping can continue on LiDAR+IMU when GNSS quality is poor, but the RTK
 # bridge must be running so every keyframe can record coordinates and quality.
 if ! pgrep -f 'rtk_ntrip_bridge.py' >/dev/null 2>&1; then

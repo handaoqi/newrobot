@@ -23,7 +23,9 @@ while true; do
       -o ServerAliveCountMax=3 \
       -o StrictHostKeyChecking=accept-new \
       -o ConnectTimeout=15 \
-      -R "$FORWARD" cloud >> "$LOG" 2>&1
+      -R "$FORWARD" \
+      -R "18765:127.0.0.1:8765" \
+      cloud >> "$LOG" 2>&1
   echo "$(date '+%F %T') tunnel exited ($?), retry in 10s" >> "$LOG"
   sleep 10
 done

@@ -22,6 +22,8 @@ const productionDefinitions = [
   { id: 'routes', title: '路径规划', path: '/dashboard/tasks/routes', parentId: 'tasks', component: () => import('../views/RoutePlannerPage.vue'), recommended: ['maps', 'zones', 'tasks'] },
   { id: 'zones', title: '禁区管理', path: '/dashboard/tasks/zones', parentId: 'tasks', component: () => import('../views/ZoneManagerPage.vue'), recommended: ['maps', 'routes'] },
   { id: 'scene-visualizer', title: '场景视角调试', path: '/dashboard/tasks/scene-visualizer', parentId: 'tasks', component: () => import('../views/SceneVisualizerPage.vue'), recommended: ['maps', 'routes'] },
+  { id: 'camera-view', title: '摄像头视图', path: '/dashboard/camera-view/:robotId', parentId: 'robots', component: () => import('../views/CameraViewPage.vue'), recommended: [] },
+  { id: 'realsense-views', title: 'RealSense 视图', path: '/dashboard/realsense-views/:robotId', parentId: 'robots', component: () => import('../views/RealsenseViewsPage.vue'), recommended: [] },
 ]
 
 const serverReplayDefinitions = [

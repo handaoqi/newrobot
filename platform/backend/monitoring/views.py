@@ -2388,13 +2388,17 @@ def _validate_camera_settings(data):
         except (TypeError, ValueError) as exc:
             raise ValueError(f"{key} 必须是整数") from exc
 
-    return {
+    settings = {
         "enabled": boolean("enabled", True),
         "source_rtsp": str(data.get("source_rtsp", "") or "").strip(),
         "width": integer("width", 0),
         "height": integer("height", 0),
         "fps": integer("fps", 0),
     }
+    capabilities = data.get("capabilities")
+    if isinstance(capabilities, dict):
+        settings["capabilities"] = capabilities
+    return settings
 
 
 def _validate_realsense_settings(data):
@@ -2413,7 +2417,7 @@ def _validate_realsense_settings(data):
         except (TypeError, ValueError) as exc:
             raise ValueError(f"{key} 必须是整数") from exc
 
-    return {
+    settings = {
         "enabled": boolean("enabled", True),
         "depth": boolean("depth", True),
         "color": boolean("color", True),
@@ -2425,6 +2429,10 @@ def _validate_realsense_settings(data):
         "fps": integer("fps", 0),
         "emitter": boolean("emitter", True),
     }
+    capabilities = data.get("capabilities")
+    if isinstance(capabilities, dict):
+        settings["capabilities"] = capabilities
+    return settings
 
 
 def _dispatch_settings_command(robot, command_type, settings, request):
@@ -2472,6 +2480,42 @@ class RobotRealsenseSettingsView(APIView):
         robot.save(update_fields=["realsense_settings", "updated_at"])
         dispatched = _dispatch_settings_command(robot, "realsense.config", settings, request)
         return Response({"robot_id": robot.id, "settings": settings, "dispatched": dispatched})
+
+
+def _dispatch_capabilities_command(robot, command_type, request):
+    if robot.effective_connection_status() != "online":
+        return None
+    return CommandService.create_robot_command(
+        robot=robot,
+        command_type=command_type,
+        payload={},
+        operator=request.user if request.user.is_authenticated else None,
+        expiry_seconds=30,
+    )
+
+
+class RobotCameraCapabilitiesView(APIView):
+    def post(self, request, robot_id):
+        robot = get_object_or_404(Robot, pk=robot_id)
+        command = _dispatch_capabilities_command(robot, "camera.capabilities", request)
+        if command is None:
+            return Response(
+                {"detail": "机器狗 Edge Agent 当前离线，无法查询能力"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        return Response({"robot_id": robot.id, "command_id": str(command.id)}, status=status.HTTP_202_ACCEPTED)
+
+
+class RobotRealsenseCapabilitiesView(APIView):
+    def post(self, request, robot_id):
+        robot = get_object_or_404(Robot, pk=robot_id)
+        command = _dispatch_capabilities_command(robot, "realsense.capabilities", request)
+        if command is None:
+            return Response(
+                {"detail": "机器狗 Edge Agent 当前离线，无法查询能力"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        return Response({"robot_id": robot.id, "command_id": str(command.id)}, status=status.HTTP_202_ACCEPTED)
 
 
 class MediaUploadView(APIView):

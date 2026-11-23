@@ -1,0 +1,20 @@
+[Unit]
+Description=RoamerX Intel RealSense D435i driver
+After=network-online.target roamerx-zenoh.service
+Wants=network-online.target roamerx-zenoh.service
+
+[Service]
+Type=simple
+User=dogrobot
+Group=robot
+Environment=ROS_DOMAIN_ID=24
+Environment=RMW_IMPLEMENTATION=rmw_zenoh_cpp
+Environment=REALSENSE_CONFIG_FILE=/home/dogrobot/robot/config/realsense.yaml
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && source /home/dogrobot/robot/install/setup.bash && exec ros2 launch realsense2_camera rs_launch.py camera_namespace:=/ config_file:=/home/dogrobot/robot/config/realsense.yaml'
+Restart=always
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

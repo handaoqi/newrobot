@@ -114,6 +114,14 @@ export async function saveRobotRealsenseSettings(robotId, settings) {
   })
 }
 
+export async function refreshRobotCameraCapabilities(robotId) {
+  return request(`/robots/${robotId}/camera-capabilities/`, { method: 'POST', body: '{}' })
+}
+
+export async function refreshRobotRealsenseCapabilities(robotId) {
+  return request(`/robots/${robotId}/realsense-capabilities/`, { method: 'POST', body: '{}' })
+}
+
 export async function sendRobotCommand(robotId, payload) {
   return request(`/robots/${robotId}/commands/`, {
     method: 'POST',

@@ -502,7 +502,10 @@ class AudioControlConfig:
 @dataclass
 class CameraControlConfig:
     camera_service: str = "roamerx-bike-bot.service"
+    realsense_service: str = "roamerx-realsense.service"
     realsense_script: str = "/home/dogrobot/robot/script/robot/ensure_realsense_sensors.sh"
+    realsense_enumerate_tool: str = "/opt/ros/humble/bin/rs-enumerate-devices"
+    video_source: str = "rtsp://192.168.234.1:8554/test"
     command_timeout_seconds: int = 30
 
 

@@ -969,6 +969,10 @@ class CommandProcessor:
             return self._execute_camera_config(envelope, started_at)
         if envelope.message_type == "realsense.config":
             return self._execute_realsense_config(envelope, started_at)
+        if envelope.message_type == "camera.capabilities":
+            return self._execute_camera_capabilities(envelope, started_at)
+        if envelope.message_type == "realsense.capabilities":
+            return self._execute_realsense_capabilities(envelope, started_at)
         if envelope.message_type.startswith("charge."):
             return self._execute_charge(envelope, started_at)
         if envelope.message_type.startswith("motion."):
@@ -1789,6 +1793,18 @@ class CommandProcessor:
         command = envelope.payload.get("command") or {}
         enabled = bool(command.get("enabled", True))
         result_payload = self.camera_control_adapter.set_realsense(enabled)
+        return build_result(envelope, status="succeeded", result=result_payload, started_at=started_at)
+
+    def _execute_camera_capabilities(self, envelope: MessageEnvelope, started_at: str) -> dict:
+        if not self.camera_control_adapter:
+            raise ProtocolError("CAMERA_CONTROL_UNAVAILABLE", "camera control adapter is not configured")
+        result_payload = self.camera_control_adapter.camera_capabilities()
+        return build_result(envelope, status="succeeded", result=result_payload, started_at=started_at)
+
+    def _execute_realsense_capabilities(self, envelope: MessageEnvelope, started_at: str) -> dict:
+        if not self.camera_control_adapter:
+            raise ProtocolError("REALSENSE_CONTROL_UNAVAILABLE", "realsense control adapter is not configured")
+        result_payload = self.camera_control_adapter.realsense_capabilities()
         return build_result(envelope, status="succeeded", result=result_payload, started_at=started_at)
 
     def _execute_charge(self, envelope: MessageEnvelope, started_at: str) -> dict:
