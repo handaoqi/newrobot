@@ -1,7 +1,8 @@
 # Intel RealSense D435i — standard realsense2_camera driver parameters.
 # Consumed by script/robot/ensure_realsense_sensors.sh via `config_file`.
-# rs_launch.py defaults the topic namespace to /camera (camera_name=camera,
-# camera_namespace=camera), so these produce:
+#
+# The launch passes camera_namespace="" so topics live under /camera/ (not the
+# default /camera/camera/):
 #   /camera/color/image_raw
 #   /camera/depth/image_rect_raw
 #   /camera/infra1/image_rect_raw
@@ -11,5 +12,7 @@ enable_color: true
 enable_depth: true
 enable_infra1: true
 align_depth.enable: true
-pointcloud.enable: true
-pointcloud.stream_filter: 2
+# realsense2_camera 4.x names the point-cloud filter "pointcloud__neon_" on
+# aarch64, so the generic "pointcloud.enable" key does not exist on this NX.
+pointcloud__neon_.enable: true
+pointcloud__neon_.stream_filter: 2

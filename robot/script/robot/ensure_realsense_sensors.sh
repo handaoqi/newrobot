@@ -18,7 +18,9 @@ WAIT_SECONDS="${REALSENSE_WAIT_SECONDS:-45}"
 LOCK_FILE="${REALSENSE_LOCK_FILE:-/tmp/roamerx-realsense.lock}"
 PID_FILE="${REALSENSE_PID_FILE:-/tmp/roamerx-realsense.pid}"
 LOG_FILE="${REALSENSE_LOG_FILE:-/tmp/realsense.log}"
-PROCESS_PATTERN='realsense2_camera_node'
+# Bracket one char so pgrep/pkill never match this script or its caller, whose
+# command lines may contain the literal pattern string.
+PROCESS_PATTERN='[r]ealsense2_camera_node'
 
 # Serialize check-and-start so concurrent callers (login, mapping, navigation)
 # cannot each spawn a driver before the other becomes visible to pgrep.
@@ -91,7 +93,10 @@ if [ ! -f "${CONFIG_FILE}" ]; then
   exit 1
 fi
 
-setsid ros2 launch realsense2_camera rs_launch.py config_file:="${CONFIG_FILE}" \
+# Root camera_namespace keeps topics under /camera/ instead of /camera/camera/.
+setsid ros2 launch realsense2_camera rs_launch.py \
+  camera_namespace:=/ \
+  config_file:="${CONFIG_FILE}" \
   >"${LOG_FILE}" 2>&1 < /dev/null &
 echo "$!" >"${PID_FILE}"
 
