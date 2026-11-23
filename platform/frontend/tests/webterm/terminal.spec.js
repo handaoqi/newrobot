@@ -318,6 +318,42 @@ test('native mouse tracking and Shift selection preserve clipboard buttons and s
   await page.getByRole('dialog', { name: '输入', exact: true }).getByRole('button', { name: '取消', exact: true }).click()
 })
 
+test('right-click opens a copy/paste context menu', async ({ context, page }) => {
+  await prepare(context)
+  await context.addInitScript(() => {
+    window.copiedTerminalText = null
+    Object.defineProperty(navigator, 'clipboard', { value: {
+      writeText: async text => { window.copiedTerminalText = text },
+    } })
+  })
+  await context.routeWebSocket('**/webterm-ws/', socket => {
+    socket.onMessage(raw => {
+      if (JSON.parse(String(raw)).type === 'auth') {
+        socket.send(JSON.stringify({ type: 'ready' }))
+        socket.send(Buffer.from('RIGHT-\u001b[31mCLICK\u001b[0m-TEXT\r\n$ '))
+      }
+    })
+  })
+  await page.goto('/webterm/1')
+  await expect(page.getByRole('status')).toHaveText('SSH 会话')
+  const row = page.locator('.xterm-rows > div').first()
+  await expect(row).toHaveText('RIGHT-CLICK-TEXT')
+  const box = await row.boundingBox()
+
+  await page.mouse.move(box.x + 1, box.y + box.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2, { steps: 10 })
+  await page.mouse.up()
+
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button: 'right' })
+  const menu = page.getByRole('menu')
+  await expect(menu).toBeVisible()
+  const copy = menu.getByRole('menuitem', { name: '复制' })
+  await expect(copy).toBeEnabled()
+  await copy.click()
+  await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('RIGHT-CLICK-TEXT')
+})
+
 test('Shift-Ctrl-V uses the native clipboard paste event exactly once', async ({ context, page }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   const messages = await connectedTerminal(context, page)

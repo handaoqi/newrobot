@@ -10,6 +10,8 @@ import { fetchDevelopmentTerminal, fetchTerminalSessions } from '../services/api
 import { sshStatusLabel, terminalInputChunks, webtermSocketUrl } from '../services/webterm.js'
 import TerminalInputDialog from '../components/TerminalInputDialog.vue'
 import TerminalSessionsDialog from '../components/TerminalSessionsDialog.vue'
+import AppToast from '../components/AppToast.vue'
+import { useToast } from '../composables/useToast'
 
 const route = useRoute()
 const container = ref(null)
@@ -21,6 +23,8 @@ const sessionsError = ref('')
 const sessionsOpen = ref(false)
 const inputOpen = ref(false)
 const keepAlive = ref(initialKeepAlive())
+const contextMenu = ref(null)
+const { toastMessage, toastVariant, visible: toastVisible, showToast } = useToast()
 const connected = computed(() => state.value === 'connected')
 const sessionCount = computed(() => sessionsError.value || sessions.value?.status !== 'available' ? '未知' : sessions.value.online_count)
 const sessionTooltip = computed(() => sessionsError.value || sshStatusLabel(sessions.value?.status) || '查看 SSH 会话详情')
@@ -209,14 +213,72 @@ async function connect() {
   }
 }
 
-async function copySelection() {
-  const text = terminal?.getSelection()
-  if (!text) return
+async function writeClipboard(text) {
   try {
     await navigator.clipboard.writeText(text)
-  } catch {
-    error.value = '无法访问剪贴板，请使用浏览器复制菜单'
+    return true
+  } catch { /* fall back to the legacy path below */ }
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.setAttribute('readonly', '')
+  textarea.style.position = 'fixed'
+  textarea.style.top = '0'
+  textarea.style.left = '0'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  const selection = document.getSelection()
+  const previous = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null
+  textarea.focus()
+  textarea.select()
+  textarea.setSelectionRange(0, text.length)
+  let copied = false
+  try { copied = document.execCommand('copy') } catch { copied = false }
+  document.body.removeChild(textarea)
+  if (previous) {
+    selection.removeAllRanges()
+    selection.addRange(previous)
   }
+  return copied
+}
+
+async function copySelection() {
+  const text = terminal?.getSelection()
+  if (!text) {
+    showToast('未选中文本，请按住 Shift 拖动选择')
+    return
+  }
+  if (await writeClipboard(text)) showToast('已复制')
+  else showToast('复制失败，请使用 Shift+Ctrl+C', { variant: 'alert' })
+}
+
+function openContextMenu(event) {
+  event.preventDefault()
+  const text = terminal?.getSelection() || ''
+  const x = Math.max(0, Math.min(event.clientX, window.innerWidth - 176))
+  const y = Math.max(0, Math.min(event.clientY, window.innerHeight - 96))
+  contextMenu.value = { x, y, hasSelection: !!text, canPaste: connected.value }
+}
+
+function closeContextMenu() {
+  contextMenu.value = null
+}
+
+function copyFromMenu() {
+  closeContextMenu()
+  copySelection()
+}
+
+function pasteFromMenu() {
+  closeContextMenu()
+  pasteClipboard()
+}
+
+function onWindowMouseDown(event) {
+  if (contextMenu.value && !event.target?.closest?.('.webterm-context-menu')) closeContextMenu()
+}
+
+function onWindowKeydown(event) {
+  if (event.key === 'Escape') closeContextMenu()
 }
 
 onMounted(async () => {
@@ -238,6 +300,11 @@ onMounted(async () => {
     }
     return true
   })
+  container.value.addEventListener('contextmenu', openContextMenu)
+  window.addEventListener('mousedown', onWindowMouseDown)
+  window.addEventListener('keydown', onWindowKeydown)
+  window.addEventListener('resize', closeContextMenu)
+  window.addEventListener('blur', closeContextMenu)
   await nextTick()
   observer = new ResizeObserver(resize)
   observer.observe(container.value)
@@ -253,6 +320,11 @@ onBeforeUnmount(() => {
   disposed = true
   disconnect()
   observer?.disconnect()
+  container.value?.removeEventListener('contextmenu', openContextMenu)
+  window.removeEventListener('mousedown', onWindowMouseDown)
+  window.removeEventListener('keydown', onWindowKeydown)
+  window.removeEventListener('resize', closeContextMenu)
+  window.removeEventListener('blur', closeContextMenu)
   clearInterval(sessionsTimer)
   clearInterval(heartbeatTimer)
   clearTimeout(reconnectTimer)
@@ -274,7 +346,7 @@ onBeforeUnmount(() => {
       <div class="webterm-actions">
         <span class="webterm-status" :class="state" role="status">{{ statusLabel }}</span>
         <button type="button" class="sessions-button" :title="sessionTooltip" aria-label="查看登录终端详情" @click="sessionsOpen = true"><Users :size="18" /><span>登录终端 {{ sessionCount }}</span></button>
-        <button type="button" title="按住 Shift 选择文本；Shift+Ctrl+C 复制选中纯文本" aria-label="复制选中内容" @click="copySelection"><Copy :size="18" /></button>
+        <button type="button" title="按住 Shift 选择文本；Shift+Ctrl+C 复制选中纯文本" aria-label="复制选中内容" @mousedown.prevent @click="copySelection"><Copy :size="18" /></button>
         <button type="button" title="Shift+Ctrl+V 粘贴纯文本" aria-label="粘贴" :disabled="!connected" @click="pasteClipboard"><ClipboardPaste :size="18" /></button>
         <button type="button" title="输入" aria-label="输入" :disabled="!connected" @click="inputOpen = true"><Keyboard :size="18" /></button>
         <button type="button" class="keepalive-button" :class="{ active: keepAlive }" :aria-pressed="keepAlive" title="保持连接：空闲时发送心跳，断线自动重连" aria-label="保持连接" @click="toggleKeepAlive"><HeartPulse :size="18" /></button>
@@ -286,6 +358,11 @@ onBeforeUnmount(() => {
     <div ref="container" class="webterm-terminal" aria-label="SSH 交互终端"></div>
     <TerminalInputDialog :open="inputOpen" :connected="connected" @close="closeInput" @send="submitInput" />
     <TerminalSessionsDialog v-if="sessionsOpen" :robot-id="route.params.robotId" @close="sessionsOpen = false" @status="updateSessions" />
+    <div v-if="contextMenu" class="webterm-context-menu" role="menu" :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }" @mousedown.stop @contextmenu.prevent>
+      <button type="button" role="menuitem" :disabled="!contextMenu.hasSelection" @click="copyFromMenu"><Copy :size="16" />复制</button>
+      <button type="button" role="menuitem" :disabled="!contextMenu.canPaste" @click="pasteFromMenu"><ClipboardPaste :size="16" />粘贴</button>
+    </div>
+    <AppToast :show="toastVisible" :message="toastMessage" :variant="toastVariant" />
   </main>
 </template>
 
@@ -309,6 +386,10 @@ onBeforeUnmount(() => {
 .webterm-error { padding: 10px 18px; color: #ffb4b4; background: #41282b; font-size: 13px; overflow-wrap: anywhere; }
 .webterm-terminal { flex: 1; min-height: 0; min-width: 0; margin: 12px; }
 .webterm-terminal :deep(.xterm) { height: 100%; }
+.webterm-context-menu { position: fixed; z-index: 10000; display: grid; min-width: 150px; padding: 4px; border: 1px solid #535b62; border-radius: 6px; background: #202326; box-shadow: 0 8px 24px #0009; }
+.webterm-context-menu button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 10px; border: 0; border-radius: 4px; color: #e5e7eb; background: transparent; font-size: 13px; text-align: left; cursor: pointer; }
+.webterm-context-menu button:hover:not(:disabled) { background: #2f363d; }
+.webterm-context-menu button:disabled { opacity: .4; cursor: default; }
 @media (max-width: 540px) {
   .webterm-header { padding: 10px 12px; }
   .webterm-actions { display: grid; width: 100%; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }

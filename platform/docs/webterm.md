@@ -188,12 +188,15 @@ direct SSH targets still work. To test source tracking, set it to the installed
 
 ## Paste and input
 
-The copy button tooltip describes Shift-selection and Shift-Ctrl-C for copying
-selected plain text. The paste tooltip describes Shift-Ctrl-V for pasting plain
-text. Ctrl-C sends the normal terminal interrupt, including with a selection.
-Mouse selection and keyboard paste use xterm's native behavior; users can hold
-Shift to select text when the remote application handles mouse events. There is
-no persistent selection hint below the title.
+Right-click opens a context menu with copy and paste. The copy button copies the
+current selection and shows a toast, falling back to a legacy clipboard write
+when the asynchronous clipboard API is unavailable or denied. The copy button
+tooltip describes Shift-selection and Shift-Ctrl-C for copying selected plain
+text. The paste tooltip describes Shift-Ctrl-V for pasting plain text. Ctrl-C
+sends the normal terminal interrupt, including with a selection. Mouse selection
+and keyboard paste use xterm's native behavior; users can hold Shift to select
+text when the remote application handles mouse events. There is no persistent
+selection hint below the title.
 
 Paste reads the browser clipboard and uses xterm's normal paste behavior,
 including bracketed paste when requested by the remote application. Clipboard
