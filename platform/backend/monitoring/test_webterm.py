@@ -146,6 +146,14 @@ class WebTerminalTransportTests(unittest.IsolatedAsyncioTestCase):
             output = await self.output_until(socket, b"INT-OK-END")
             self.assertIn(b"INT-OK-END", output)
 
+    async def test_keepalive_frames_do_not_disturb_the_shell(self):
+        async with websockets.connect(self.url) as socket:
+            await self.authenticate(socket)
+            await socket.send(json.dumps({"type": "keepalive"}))
+            await socket.send(json.dumps({"type": "input", "data": "printf 'KA-%s-END\\n' OK\r"}))
+            output = await self.output_until(socket, b"KA-OK-END")
+            self.assertIn(b"KA-OK-END", output)
+
     async def test_rejected_authentication_never_starts_ssh(self):
         self.authorize.side_effect = PermissionError("Login required")
         async with websockets.connect(self.url) as socket:

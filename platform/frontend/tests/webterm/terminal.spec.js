@@ -344,3 +344,30 @@ test('missing origin and program stay unknown rather than displaying the tunnel 
   await expect(dialog.getByText('源头 未知', { exact: true })).toBeVisible()
   await expect(dialog.getByText('未知客户端', { exact: true })).toBeVisible()
 })
+
+test('keep-alive toggle defaults on and switches off', async ({ context, page }) => {
+  await connectedTerminal(context, page)
+  const keepalive = page.getByRole('button', { name: '保持连接' })
+  await expect(keepalive).toHaveAttribute('aria-pressed', 'true')
+  await keepalive.click()
+  await expect(keepalive).toHaveAttribute('aria-pressed', 'false')
+  await keepalive.click()
+  await expect(keepalive).toHaveAttribute('aria-pressed', 'true')
+})
+
+test('keep-alive reconnects after an unexpected drop', async ({ context, page }) => {
+  await prepare(context)
+  const sockets = []
+  await context.routeWebSocket('**/webterm-ws/', socket => {
+    sockets.push(socket)
+    socket.onMessage(raw => {
+      if (JSON.parse(String(raw)).type === 'auth') socket.send(JSON.stringify({ type: 'ready' }))
+    })
+  })
+  await page.goto('/webterm/1')
+  await expect(page.getByRole('status')).toHaveText('SSH 会话')
+  await expect.poll(() => sockets.length).toBe(1)
+  sockets[0].close()
+  await expect(page.getByRole('status')).toHaveText('SSH 会话')
+  await expect.poll(() => sockets.length).toBe(2)
+})

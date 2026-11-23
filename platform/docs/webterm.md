@@ -207,6 +207,18 @@ newlines are sent unchanged and may submit commands. Cancel and disconnect
 preserve the draft; disconnected terminals cannot send. Long input is split
 at Unicode character boundaries to fit the terminal WebSocket's frame limit.
 
+## Keep-alive
+
+The header's keep-alive toggle (`保持连接`) is on by default and persists per browser.
+While on, the page sends a lightweight heartbeat frame over the terminal WebSocket every
+25 seconds and automatically reconnects if the connection drops unexpectedly, retrying a
+few times with a short backoff. This keeps an idle session alive and recovers from brief
+network blips or reverse-tunnel restarts instead of leaving a dead `已断开` screen. The
+backend ignores heartbeat frames, so they never reach the remote shell. Turning the
+toggle off stops the heartbeat and disables automatic reconnection; the manual
+`断开连接` button always disconnects immediately. Authentication and configuration
+errors are not retried automatically.
+
 ## Validation
 
 ```bash

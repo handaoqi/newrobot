@@ -80,6 +80,8 @@ async def copy_input(process: PtyProcess, websocket) -> None:
         message = json.loads(raw)
         if message.get("type") == "resize":
             process.setwinsize(*terminal_size(message))
+        elif message.get("type") == "keepalive":
+            continue
         elif message.get("type") == "input" and isinstance(message.get("data"), str):
             data = memoryview(message["data"].encode("utf-8"))
             while data:

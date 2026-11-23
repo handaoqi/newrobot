@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { ClipboardPaste, Copy, Keyboard, RotateCw, SquareTerminal, Unplug, Users } from '@lucide/vue'
+import { ClipboardPaste, Copy, HeartPulse, Keyboard, RotateCw, SquareTerminal, Unplug, Users } from '@lucide/vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -20,6 +20,7 @@ const sessions = ref(null)
 const sessionsError = ref('')
 const sessionsOpen = ref(false)
 const inputOpen = ref(false)
+const keepAlive = ref(initialKeepAlive())
 const connected = computed(() => state.value === 'connected')
 const sessionCount = computed(() => sessionsError.value || sessions.value?.status !== 'available' ? '未知' : sessions.value.online_count)
 const sessionTooltip = computed(() => sessionsError.value || sshStatusLabel(sessions.value?.status) || '查看 SSH 会话详情')
@@ -35,6 +36,11 @@ let connectionVersion = 0
 let originalTitle = ''
 let sessionsTimer
 let sessionRequestPending = false
+let manualClose = false
+let fatalError = false
+let reconnectAttempts = 0
+let reconnectTimer = null
+let heartbeatTimer = null
 
 function send(message) {
   if (socket?.readyState !== WebSocket.OPEN) return false
@@ -97,7 +103,38 @@ function resize() {
   if (state.value === 'connected') send({ type: 'resize', cols: terminal.cols, rows: terminal.rows })
 }
 
+function initialKeepAlive() {
+  try { return localStorage.getItem('webterm_keepalive') !== '0' } catch { return true }
+}
+
+function toggleKeepAlive() {
+  keepAlive.value = !keepAlive.value
+  try { localStorage.setItem('webterm_keepalive', keepAlive.value ? '1' : '0') } catch { /* ignore */ }
+  if (!keepAlive.value && reconnectTimer) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+    reconnectAttempts = 0
+  }
+}
+
+function scheduleReconnect() {
+  if (!keepAlive.value || disposed || manualClose || fatalError) return
+  if (reconnectAttempts >= 3) {
+    state.value = 'error'
+    error.value = '连接中断，无法自动恢复'
+    return
+  }
+  reconnectAttempts += 1
+  state.value = 'connecting'
+  error.value = ''
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    connect()
+  }, 1000 * reconnectAttempts)
+}
+
 function disconnect() {
+  manualClose = true
   connectionVersion += 1
   const previous = socket
   socket = null
@@ -108,6 +145,8 @@ function disconnect() {
 
 async function connect() {
   disconnect()
+  manualClose = false
+  fatalError = false
   const version = connectionVersion
   state.value = 'connecting'
   error.value = ''
@@ -138,11 +177,13 @@ async function connect() {
       const message = JSON.parse(event.data)
       if (message.type === 'ready') {
         state.value = 'connected'
+        reconnectAttempts = 0
         terminal.options.disableStdin = false
         terminal.focus()
       } else if (message.type === 'error') {
         state.value = 'error'
         error.value = message.message
+        fatalError = true
         terminal.options.disableStdin = true
       } else if (message.type === 'exit') {
         state.value = 'closed'
@@ -159,6 +200,7 @@ async function connect() {
       socket = null
       terminal.options.disableStdin = true
       if (state.value !== 'error') state.value = 'closed'
+      scheduleReconnect()
     }
   } catch (exc) {
     if (disposed || version !== connectionVersion) return
@@ -201,6 +243,9 @@ onMounted(async () => {
   observer.observe(container.value)
   refreshSessions()
   sessionsTimer = setInterval(refreshSessions, 5000)
+  heartbeatTimer = setInterval(() => {
+    if (connected.value && keepAlive.value) send({ type: 'keepalive' })
+  }, 25000)
   await connect()
 })
 
@@ -209,6 +254,8 @@ onBeforeUnmount(() => {
   disconnect()
   observer?.disconnect()
   clearInterval(sessionsTimer)
+  clearInterval(heartbeatTimer)
+  clearTimeout(reconnectTimer)
   terminal?.dispose()
   document.title = originalTitle
 })
@@ -230,6 +277,7 @@ onBeforeUnmount(() => {
         <button type="button" title="按住 Shift 选择文本；Shift+Ctrl+C 复制选中纯文本" aria-label="复制选中内容" @click="copySelection"><Copy :size="18" /></button>
         <button type="button" title="Shift+Ctrl+V 粘贴纯文本" aria-label="粘贴" :disabled="!connected" @click="pasteClipboard"><ClipboardPaste :size="18" /></button>
         <button type="button" title="输入" aria-label="输入" :disabled="!connected" @click="inputOpen = true"><Keyboard :size="18" /></button>
+        <button type="button" class="keepalive-button" :class="{ active: keepAlive }" :aria-pressed="keepAlive" title="保持连接：空闲时发送心跳，断线自动重连" aria-label="保持连接" @click="toggleKeepAlive"><HeartPulse :size="18" /></button>
         <button type="button" title="重新连接" aria-label="重新连接" :disabled="state === 'connecting'" @click="connect"><RotateCw :size="18" /></button>
         <button type="button" title="断开连接" aria-label="断开连接" :disabled="state === 'closed'" @click="disconnect"><Unplug :size="18" /></button>
       </div>
@@ -253,6 +301,7 @@ onBeforeUnmount(() => {
 .webterm-actions button:hover:not(:disabled) { border-color: #50d5a1; }
 .webterm-actions button:disabled { cursor: default; opacity: .4; }
 .webterm-actions .sessions-button { display: flex; gap: 8px; width: auto; padding: 0 10px; font-size: 12px; }
+.webterm-actions .keepalive-button.active { border-color: #50d5a1; color: #50d5a1; background: #1f3a33; }
 .sessions-button svg { flex-shrink: 0; }
 .webterm-status { margin-right: 8px; color: #c1c8ce; font-size: 12px; }
 .webterm-status.connected { color: #50d5a1; }
@@ -262,9 +311,9 @@ onBeforeUnmount(() => {
 .webterm-terminal :deep(.xterm) { height: 100%; }
 @media (max-width: 540px) {
   .webterm-header { padding: 10px 12px; }
-  .webterm-actions { display: grid; width: 100%; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+  .webterm-actions { display: grid; width: 100%; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
   .webterm-status { grid-column: 1 / 4; grid-row: 1; margin-right: 0; }
-  .webterm-actions .sessions-button { grid-column: 4 / 6; grid-row: 1; justify-content: center; width: 100%; box-sizing: border-box; }
+  .webterm-actions .sessions-button { grid-column: 4 / 7; grid-row: 1; justify-content: center; width: 100%; box-sizing: border-box; }
   .webterm-actions button:not(.sessions-button) { width: 100%; }
   .webterm-terminal { margin: 8px; }
 }
