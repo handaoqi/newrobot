@@ -46,7 +46,13 @@ let reconnectAttempts = 0
 let reconnectTimer = null
 let heartbeatTimer = null
 let terminalDecoder = new TextDecoder('utf-8')
-const MOUSE_REPORTING = /\x1b\[\?(1000|1002|1003|1005|1006|1015)[hl]/g
+const MOUSE_REPORTING_MODES = new Set(['9', '1000', '1002', '1003', '1005', '1006', '1015'])
+
+function stripMouseReporting(text) {
+  return text.replace(/\x1b\[\?([0-9;]*)([hl])/g, (match, modes) => (
+    modes.split(';').some(mode => MOUSE_REPORTING_MODES.has(mode)) ? '' : match
+  ))
+}
 
 function send(message) {
   if (socket?.readyState !== WebSocket.OPEN) return false
@@ -62,10 +68,11 @@ function sendInput(text) {
 
 function writeTerminal(bytes) {
   const decoded = terminalDecoder.decode(bytes, { stream: true })
-  // Strip mouse-reporting mode switches so the browser always owns text
-  // selection: apps such as claude CLI / vim enable mouse reporting, which turns
-  // a left drag into mouse events (interrupts in a TUI) instead of selection.
-  const cleaned = decoded.replace(MOUSE_REPORTING, '')
+  // Strip mouse-reporting mode switches (single or combined DECSET) so the
+  // browser always owns text selection: apps such as claude CLI / vim enable
+  // mouse reporting, which turns a left drag into mouse events instead of a
+  // selection, and a TUI click into an interrupt (Ctrl-C).
+  const cleaned = stripMouseReporting(decoded)
   if (cleaned) terminal.write(new TextEncoder().encode(cleaned))
 }
 

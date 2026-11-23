@@ -282,7 +282,7 @@ test('mouse reporting is stripped so a plain drag selects and copy shortcuts wor
       messages.push(message)
       if (message.type === 'auth') {
         socket.send(JSON.stringify({ type: 'ready' }))
-        socket.send(Buffer.from('\u001b[?1000h\u001b[?1006hCOPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
+        socket.send(Buffer.from('\u001b[?1000;1006hCOPY-\u001b[31mPLAIN\u001b[0m-TEXT\r\n$ '))
       }
     })
   })
