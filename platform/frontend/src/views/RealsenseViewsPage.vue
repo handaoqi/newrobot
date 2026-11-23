@@ -6,7 +6,7 @@ import { createLichtblickBridge } from '../services/lichtblickBridge'
 
 const frameRef = ref(null)
 const bridge = createLichtblickBridge(() => frameRef.value?.frame)
-const wsUrl = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/foxglove/ws`
+const wsUrl = `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/realsense/ws`
 const src = computed(() => `/foxglove/?ds=foxglove-websocket&ds.url=${encodeURIComponent(wsUrl)}`)
 </script>
 
