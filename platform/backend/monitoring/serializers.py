@@ -1517,6 +1517,7 @@ class RobotStatusSerializer(serializers.ModelSerializer):
             "localization_source_status",
             "localization_quality",
             "raw_rtk",
+            "imu_cross_check",
             "time_diagnostics",
             "sensors",
             "power_available",
