@@ -308,7 +308,7 @@ test('Codex-style alternate screen and mouse modes preserve Shift selection, cop
   await page.mouse.up()
   await page.keyboard.up('Shift')
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 5 })
-  await expect.poll(() => messages.filter(item => item.type === 'input' && item.data.startsWith('\u001b[<35;')).length).toBe(5)
+  await expect(page.locator('.xterm-selection > div')).not.toHaveCount(0)
   const mouseInput = messages.filter(item => item.type === 'input').map(item => item.data).join('')
   await page.getByRole('button', { name: '复制选中内容' }).click()
   await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('COPY-PLAIN-TEXT')
@@ -328,6 +328,40 @@ test('Codex-style alternate screen and mouse modes preserve Shift selection, cop
   await page.getByRole('button', { name: '输入', exact: true }).click()
   await page.getByRole('dialog', { name: '输入', exact: true }).getByRole('button', { name: '取消', exact: true }).click()
 })
+
+for (const shiftFirst of [false, true]) {
+  test(`releasing a copied drag selection keeps its highlight without remote input (shift first: ${shiftFirst})`, async ({ context, page }) => {
+    await context.addInitScript(() => {
+      window.copiedTerminalText = null
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copiedTerminalText = text } } })
+    })
+    const messages = await connectedTerminal(context, page, { output: `${codexModes}DRAG-RELEASE-TEXT\r\n` })
+    const row = page.locator('.xterm-rows > div').first()
+    await expect(row).toHaveText('DRAG-RELEASE-TEXT')
+    await expect.poll(() => messages.some(item => item.type === 'input' && item.data === '\u001b[I')).toBe(true)
+    messages.length = 0
+    const box = await row.boundingBox()
+    await page.keyboard.down('Shift')
+    await page.mouse.move(box.x + 1, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width - 2, box.y + box.height / 2, { steps: 10 })
+    await expect(page.locator('.xterm-selection > div')).not.toHaveCount(0)
+    await page.keyboard.down('Control')
+    await page.keyboard.press('c')
+    await page.keyboard.up('Control')
+    await expect.poll(() => page.evaluate(() => window.copiedTerminalText)).toBe('DRAG-RELEASE-TEXT')
+    if (shiftFirst) await page.keyboard.up('Shift')
+    await page.mouse.up()
+    if (!shiftFirst) await page.keyboard.up('Shift')
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 5 })
+    await expect(page.locator('.xterm-selection > div')).not.toHaveCount(0)
+    await page.getByRole('button', { name: '复制选中内容' }).click()
+    expect(messages.filter(item => item.type === 'input')).toEqual([])
+    await page.locator('.xterm-helper-textarea').press('Control+c')
+    await expect.poll(() => messages.filter(item => item.type === 'input').map(item => item.data).join('')).toBe('\u0003')
+    await expect(page.locator('.xterm-selection > div')).toHaveCount(0)
+  })
+}
 
 test('browser terminal selection copies to the real clipboard with a shortcut or button outside terminal focus', async ({ context, page }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])

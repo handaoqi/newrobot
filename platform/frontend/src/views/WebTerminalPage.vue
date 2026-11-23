@@ -249,6 +249,10 @@ function updateTerminalSelection() {
   if (text) selectedText.value = text
 }
 
+function preserveSelection(event) {
+  if (event.buttons === 0 && (event.shiftKey || terminal?.hasSelection())) event.stopPropagation()
+}
+
 function terminalKeydown(event) {
   const target = event.target instanceof Element ? event.target : null
   const inTerminal = container.value?.contains(target)
@@ -327,7 +331,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
     <div v-if="error" class="webterm-error" role="alert">{{ error }}</div>
-    <div ref="container" class="webterm-terminal" aria-label="SSH 交互终端" @pointerdown.capture.left="selectedText = ''"></div>
+    <div ref="container" class="webterm-terminal" aria-label="SSH 交互终端" @pointerdown.capture.left="selectedText = ''" @mousemove.capture="preserveSelection"></div>
     <TerminalInputDialog :open="inputOpen" :connected="connected" @close="closeInput" @send="submitInput" />
     <TerminalSessionsDialog v-if="sessionsOpen" :robot-id="route.params.robotId" @close="sessionsOpen = false" @status="updateSessions" />
   </main>

@@ -202,9 +202,14 @@ preserve terminal focus, so full-screen applications such as Codex CLI do not
 receive toolbar-induced blur/focus reports. Selections in other dialogs keep
 their normal clipboard behavior.
 
-The selected text is retained when full mouse reporting clears xterm's visual
-highlight during pointer movement. A new terminal click, keyboard input, paste,
+The selected text is retained if an application redraw clears xterm's visual
+highlight. A new terminal click, keyboard input, paste,
 or connection resets this saved selection.
+
+Pointer movement during Shift-selection and while a terminal selection is
+highlighted stays local to the browser. Releasing the mouse or Shift does not
+forward mouse reports to the CLI or dismiss the highlight; normal terminal
+mouse interaction resumes after a new click or keyboard input.
 
 Paste reads the browser clipboard and uses xterm's normal paste behavior,
 including bracketed paste when requested by the remote application. Clipboard
