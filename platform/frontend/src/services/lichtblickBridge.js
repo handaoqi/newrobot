@@ -262,15 +262,19 @@ export function createLichtblickBridge(getFrame) {
      * source is attached: the host opens its left sidebar at that point, and
      * collapseSidebars is the half of this that CSS cannot do.
      */
-    hideChrome() {
+    hideChrome({ showPanelTitles = false } = {}) {
       const d = doc()
       d.documentElement.classList.add('roamerx-embedded')
-      if (!d.getElementById(CHROME_STYLE_ID)) {
-        const style = d.createElement('style')
+      let style = d.getElementById(CHROME_STYLE_ID)
+      if (!style) {
+        style = d.createElement('style')
         style.id = CHROME_STYLE_ID
-        style.textContent = CHROME_CSS
         d.head.appendChild(style)
       }
+      const css = CHROME_CSS + (showPanelTitles
+        ? '\n[data-testid^="panel-mouseenter-container "] header { display: flex !important; }'
+        : '')
+      if (style.textContent !== css) style.textContent = css
       collapseSidebars()
     },
 

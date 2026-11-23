@@ -20,11 +20,29 @@ function containerModulesPlugin() {
   }
 }
 
+function realsenseLayoutPlugin() {
+  const source = new URL('../../docs/yuwang/realsense_5views_layout.json', import.meta.url)
+  const fileName = 'layouts/realsense-5views.json'
+  return {
+    name: 'realsense-layout',
+    configureServer(server) {
+      server.middlewares.use(`/${fileName}`, (_request, response) => {
+        response.setHeader('Content-Type', 'application/json; charset=utf-8')
+        response.setHeader('Cache-Control', 'no-store')
+        response.end(fs.readFileSync(source, 'utf8'))
+      })
+    },
+    generateBundle() {
+      this.emitFile({ type: 'asset', fileName, source: fs.readFileSync(source, 'utf8') })
+    },
+  }
+}
+
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
   const isContainerBuild = (process.env.VITE_BUILD_TARGET || '').trim() === 'container'
   return {
-    plugins: [vue(), ...(isContainerBuild ? [containerModulesPlugin()] : [])],
+    plugins: [vue(), realsenseLayoutPlugin(), ...(isContainerBuild ? [containerModulesPlugin()] : [])],
     ...(isContainerBuild ? {} : {
       build: {
         rollupOptions: {
@@ -41,6 +59,10 @@ export default defineConfig(({ mode }) => {
       host: '0.0.0.0',
       port: 5173,
       proxy: {
+        '/realsense/ws': {
+          target: 'ws://127.0.0.1:8765',
+          ws: true,
+        },
         '/webterm-ws': {
           target: 'ws://127.0.0.1:8766',
           ws: true,

@@ -23,6 +23,9 @@ const props = defineProps({
   src: { type: String, required: true },
   /** Shown over the scene while the page is busy with something of its own. */
   busyLabel: { type: String, default: '' },
+  title: { type: String, default: '三维场景' },
+  showPanelTitles: { type: Boolean, default: false },
+  showLegend: { type: Boolean, default: true },
 })
 
 const emit = defineEmits(['ready', 'attached', 'error'])
@@ -46,7 +49,7 @@ function startKeepingChromeHidden() {
   stopKeepingChromeHidden()
   keepHidden = window.setInterval(() => {
     try {
-      props.bridge.hideChrome()
+      props.bridge.hideChrome({ showPanelTitles: props.showPanelTitles })
       const waiting = props.bridge.needsSource()
       if (!waiting && phase.value !== 'ready') {
         phase.value = 'ready'
@@ -70,7 +73,7 @@ async function onLoad() {
   failure.value = ''
   try {
     await props.bridge.ready({ timeout: 120_000 })
-    props.bridge.hideChrome()
+    props.bridge.hideChrome({ showPanelTitles: props.showPanelTitles })
     phase.value = props.bridge.needsSource() ? 'waiting' : 'ready'
     if (phase.value === 'ready') emit('attached')
     startKeepingChromeHidden()
@@ -105,13 +108,13 @@ defineExpose({ frame })
       ref="frame"
       class="scene-host"
       :src="src"
-      title="三维场景"
+      :title="title"
       @load="onLoad"
     />
 
     <div v-if="failure" class="scene-overlay error">
       <p class="eyebrow">场景引擎</p>
-      <h3>三维场景未能启动</h3>
+      <h3>{{ title }}未能启动</h3>
       <p>{{ failure }}</p>
     </div>
     <div v-else-if="busyLabel" class="scene-overlay">
@@ -120,7 +123,7 @@ defineExpose({ frame })
     </div>
     <div v-else-if="phase === 'booting'" class="scene-overlay">
       <span class="spinner" />
-      <h3>正在装载三维场景…</h3>
+      <h3>正在装载{{ title }}…</h3>
       <p>首次打开需要解压约 170 MB 渲染资源</p>
     </div>
     <div v-else-if="phase === 'waiting'" class="scene-overlay">
@@ -130,7 +133,7 @@ defineExpose({ frame })
       </slot>
     </div>
 
-    <div v-if="phase === 'ready'" class="scene-legend">
+    <div v-if="phase === 'ready' && showLegend" class="scene-legend">
       <span><i style="background: #e5484d" />定位轨迹</span>
       <span><i style="background: #3b82f6" />Nav2 轨迹</span>
       <span><i style="background: #22c55e" />底盘里程计</span>
