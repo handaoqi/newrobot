@@ -39,7 +39,9 @@ class CameraControlAdapter:
         if completed.returncode != 0:
             message = (completed.stderr or completed.stdout or "rs-enumerate-devices failed").strip()
             raise ProtocolError("REALSENSE_CAPABILITIES_FAILED", message[-1000:])
-        return _parse_realsense_profiles(completed.stdout)
+        profiles = _parse_realsense_profiles(completed.stdout)
+        profiles["current"] = self._current_realsense_profile()
+        return profiles
 
     def camera_capabilities(self) -> dict:
         """Probe the configured RTSP source with ffprobe (non-disruptive)."""
@@ -66,7 +68,33 @@ class CameraControlAdapter:
         height = int(stream.get("height") or 0)
         fps = _parse_fraction(stream.get("avg_frame_rate"))
         resolutions = [{"width": width, "height": height}] if width and height else []
-        return {"resolutions": resolutions, "fps": [fps] if fps else []}
+        return {
+            "resolutions": resolutions,
+            "fps": [fps] if fps else [],
+            "current": {"width": width, "height": height, "fps": fps} if width and height else None,
+        }
+
+    def _current_realsense_profile(self) -> dict:
+        """Read the driver's active color profile (WxHxFPS); fall back to the
+        auto-selected default 640x480x15 while the driver is still starting."""
+        try:
+            completed = subprocess.run(
+                ["ros2", "param", "get", "/camera", "rgb_camera.color_profile"],
+                capture_output=True,
+                text=True,
+                timeout=max(15, int(self.config.command_timeout_seconds)),
+                check=False,
+            )
+            match = re.search(r"(\d+)x(\d+)x(\d+)", completed.stdout or "")
+            if match:
+                return {
+                    "width": int(match.group(1)),
+                    "height": int(match.group(2)),
+                    "fps": int(match.group(3)),
+                }
+        except Exception:
+            pass
+        return {"width": 640, "height": 480, "fps": 15}
 
     def _systemctl(self, action: str, unit: str, label: str) -> dict:
         completed = subprocess.run(

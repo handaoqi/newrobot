@@ -548,6 +548,11 @@ async function refreshCameraCapabilities() {
     const { command_id } = await refreshRobotCameraCapabilities(robotId)
     const capabilities = await pollCapabilities(robotId, command_id)
     cameraSettings.value.capabilities = capabilities
+    if (capabilities.current) {
+      cameraSettings.value.width = capabilities.current.width
+      cameraSettings.value.height = capabilities.current.height
+      cameraSettings.value.fps = capabilities.current.fps
+    }
     await saveRobotCameraSettings(robotId, cameraSettings.value)
     cameraFeedback.value = '能力已刷新'
   } catch (error) {
@@ -563,6 +568,11 @@ async function refreshRealsenseCapabilities() {
     const { command_id } = await refreshRobotRealsenseCapabilities(robotId)
     const capabilities = await pollCapabilities(robotId, command_id)
     realsenseSettings.value.capabilities = capabilities
+    if (capabilities.current) {
+      realsenseSettings.value.width = capabilities.current.width
+      realsenseSettings.value.height = capabilities.current.height
+      realsenseSettings.value.fps = capabilities.current.fps
+    }
     await saveRobotRealsenseSettings(robotId, realsenseSettings.value)
     realsenseFeedback.value = '能力已刷新'
   } catch (error) {
