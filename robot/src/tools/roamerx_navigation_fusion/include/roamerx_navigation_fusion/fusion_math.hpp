@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -13,6 +14,26 @@ inline double wrap(double x) { return std::atan2(std::sin(x), std::cos(x)); }
 struct PlanarObservation {
   Eigen::Vector3d value{Eigen::Vector3d::Zero()};
   Eigen::Matrix3d covariance{Eigen::Matrix3d::Identity()};
+};
+
+class InertialWindow {
+public:
+  void reset(double stamp) {
+    anchor_stamp_ = last_stamp_ = stamp;
+    distance_m_ = 0.;
+  }
+  void advance(double stamp, double planar_speed) {
+    // Integrate speed, so turns and reverse travel count without map-pose jumps.
+    if (stamp > last_stamp_) distance_m_ += std::abs(planar_speed)*(stamp-last_stamp_);
+    last_stamp_ = stamp;
+  }
+  double elapsed(double now) const { return std::max(0., now-anchor_stamp_); }
+  double distance() const { return distance_m_; }
+  bool within(double now, double max_seconds, double max_distance_m) const {
+    return elapsed(now) < max_seconds && distance_m_ < max_distance_m;
+  }
+private:
+  double anchor_stamp_{0}, last_stamp_{0}, distance_m_{0};
 };
 
 inline bool validCovariance(const Eigen::Matrix3d & p) {

@@ -38,8 +38,22 @@ only in automatic mode. Transition waits for future-stamped legacy TF to expire.
 
 An anchor handoff requests a stop and an acknowledgment tied to a handoff id;
 the estimator does not apply the new anchor while awaiting acknowledgment.
-Two seconds without an external anchor, excessive uncertainty, invalid time,
-lost body samples or conflicting sources result in safe hold. Fine arrival
+Cruise can continue without a new external correction for up to 10 seconds or
+10 metres of accumulated travel, whichever comes first. The limits are ROS
+parameters `inertial_max_seconds` and `inertial_max_distance_m`. Travel integrates
+estimated horizontal speed, so turns/reversals count and map-position corrections
+do not consume the distance budget. Only an accepted external correction renews
+the window; a waypoint change does not. Available healthy sources still provide
+low-rate corrections. The status reports elapsed time, distance and both remaining
+budgets, and the task localization panel displays the two counters.
+
+The window is an upper bound, not a demonstrated accuracy guarantee. Cruise XY
+sigma above `inertial_max_xy_sigma_m` (default 0.30 m), invalid time, lost body
+samples or conflicting sources still cause an earlier safe hold. Raising the
+cruise uncertainty limit requires an explicit operating accuracy decision; the
+window alone does not establish 10-second or 10-metre inertial accuracy.
+Approach and fine-stop phases retain the 0.30 m sigma gate and two-second external
+anchor timeout. Fine arrival
 requires fresh external observations and the full confidence bound inside
 15 cm, plus 5 degrees when `require_yaw=true`; dedicated docking stays at 8 cm.
 

@@ -13,7 +13,8 @@ pytestmark = pytest.mark.skipif(os.environ.get('ROAMERX_RUN_ROS_INTEGRATION') !=
                                 reason='requires an isolated ROS domain')
 
 
-def test_native_rate_fusion_arrival_and_anchor_timeout():
+@pytest.mark.parametrize('cruise_sigma_limit', [.3, 20.])
+def test_native_rate_fusion_arrival_and_anchor_timeout(cruise_sigma_limit):
     import rclpy
     from nav_msgs.msg import Odometry
     from std_msgs.msg import String
@@ -22,7 +23,10 @@ def test_native_rate_fusion_arrival_and_anchor_timeout():
 
     assert os.environ.get('ROS_DOMAIN_ID') == '124', 'synthetic sensors must never enter the real robot domain'
     binary = Path(__file__).resolve().parents[4]/'install/roamerx_navigation_fusion/lib/roamerx_navigation_fusion/navigation_fusion'
-    process = subprocess.Popen([str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    # The high synthetic ceiling isolates the time gate; production keeps 0.30 m.
+    process = subprocess.Popen([str(binary), '--ros-args', '-p',
+        f'inertial_max_xy_sigma_m:={cruise_sigma_limit}'],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     install=Path(__file__).resolve().parents[4]/'install'
     mux=subprocess.Popen([str(install/'roamerx_body_imu_navigation/lib/roamerx_body_imu_navigation/navigation_source')],
                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -47,7 +51,7 @@ def test_native_rate_fusion_arrival_and_anchor_timeout():
     while not selection.service_is_ready() and time.monotonic()<discovery_deadline:
         rclpy.spin_once(node, timeout_sec=.05)
 
-    def stream(seconds, anchors=True, extra_real=False, acknowledge=False):
+    def stream(seconds, anchors=True, extra_real=False, acknowledge=False, cruise=False, waypoint='0'):
         nonlocal selection_future
         start = time.monotonic()
         next_observation, next_control = start, start
@@ -64,8 +68,8 @@ def test_native_rate_fusion_arrival_and_anchor_timeout():
                 clock_pub.publish(String(data=json.dumps(dict(valid=True, updated=now, generation=0,
                     error=.0001, offsets=dict(rk_utc=0., rk_tai=-37., nx_utc=0.)))))
                 policy=dict(strategy='imu_waypoint_auto', enabled=True,
-                    map_version='test-map', task_id='test-task', waypoint_id='0', target_x=0., target_y=0.,
-                    target_yaw=0., require_yaw=True, stop=True, phase='moving', lease_seconds=1.5)
+                    map_version='test-map', task_id='test-task', waypoint_id=waypoint, target_x=0., target_y=0.,
+                    target_yaw=0., require_yaw=True, stop=not cruise, phase='moving', lease_seconds=1.5)
                 if acknowledge and statuses and statuses[-1].get('handoff_id'):
                     policy['anchor_handoff_ack']=statuses[-1]['handoff_id']
                 policy_pub.publish(String(data=json.dumps(policy)))
@@ -91,6 +95,7 @@ def test_native_rate_fusion_arrival_and_anchor_timeout():
         assert any(s.get('arrival_ready') for s in statuses), statuses[-3:]
         assert len({s['generation'] for s in statuses if s.get('ready')}) == 1, statuses[-3:]
         assert statuses[-1]['calibration_samples']>=2700
+        calibrated_generation=statuses[-1]['generation']
         assert max(s['yaw_sigma'] for s in statuses if s.get('ready'))<.05
         assert max(abs(p.pose.pose.position.x) for p in poses) < .01
         assert len(poses) > 300
@@ -98,6 +103,31 @@ def test_native_rate_fusion_arrival_and_anchor_timeout():
         assert len(public_poses)>100
         assert any(info.status==3 and info.type=='body_fused' for info in infos)
         assert all(p.header.frame_id=='odom' and abs(p.twist.twist.linear.x)<.02 for p in public_poses)
+        stream(1.2, cruise=True)
+        outage_start=len(statuses)
+        stream(3., anchors=False, cruise=True)
+        print('cruise_outage', json.dumps(statuses[-1], sort_keys=True))
+        print('cruise_ready_age', max((s['anchor_age_seconds'] for s in statuses[outage_start:] if s.get('ready')), default=0.))
+        aged=[s for s in statuses[outage_start:] if s['anchor_age_seconds']>2.]
+        assert aged
+        assert all(s.get('ready') or (s['reason']=='inertial_uncertainty_limit' and
+                   s['xy_sigma']>s['inertial_max_xy_sigma_m']) for s in aged), aged[-3:]
+        assert not any(s.get('arrival_ready') for s in statuses[outage_start:])
+        assert not any(s.get('position_ready') for s in statuses[outage_start:])
+        elapsed=statuses[-1]['inertial_elapsed_seconds']
+        stream(.5, anchors=False, cruise=True, waypoint='next-pass-through')
+        assert statuses[-1]['inertial_elapsed_seconds']>elapsed+.3
+        stream(7.2, anchors=False, cruise=True, waypoint='next-pass-through')
+        assert statuses[-1]['ready'] is False
+        assert statuses[-1]['reason']=='inertial_time_limit', statuses[-3:]
+        assert statuses[-1]['inertial_remaining_seconds']==0.
+        assert statuses[-1]['inertial_max_distance_m']==10.
+        if cruise_sigma_limit==20.:
+            assert any(s.get('ready') and s['inertial_elapsed_seconds']>9.5
+                       for s in statuses[outage_start:]), statuses[-3:]
+        stream(2., cruise=True, waypoint='next-pass-through')
+        assert statuses[-1]['ready'] is True, statuses[-3:]
+        assert statuses[-1]['inertial_elapsed_seconds']<1.3
         stream(2., extra_real=True)
         assert statuses[-1]['pending_anchor']=='real', statuses[-3:]
         assert statuses[-1]['ready'] is False
@@ -107,6 +137,7 @@ def test_native_rate_fusion_arrival_and_anchor_timeout():
         stream(2.7, anchors=False)
         assert statuses[-1]['ready'] is False, statuses[-3:]
         assert statuses[-1]['reason'] == 'external_anchor_timeout'
+        assert statuses[-1]['generation']==calibrated_generation, statuses[-3:]
     finally:
         node.destroy_node()
         rclpy.shutdown()

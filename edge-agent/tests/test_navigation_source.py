@@ -43,7 +43,8 @@ def test_automatic_phase_survives_edge_restart_without_resetting_arrival_budget(
 def test_automatic_source_requires_fresh_external_anchor_for_final_arrival():
     source=automatic_decision()
     assert automatic_source_ready(source, absolute=True)
-    source.update(absolute_stable=False, anchor_age_seconds=1.)
+    source.update(absolute_stable=False, anchor_age_seconds=8., phase='cruise',
+                  inertial_active=True, inertial_elapsed_seconds=8., inertial_distance_m=3.)
     assert automatic_source_ready(source)
     assert not automatic_source_ready(source, absolute=True)
     source['reported_at_unix']-=2

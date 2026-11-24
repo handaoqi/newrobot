@@ -36,3 +36,34 @@ TEST(Observation, RejectsIndefiniteAndNonFiniteCovariance) {
   p(0,0)=NAN;
   EXPECT_FALSE(validCovariance(p));
 }
+
+TEST(InertialWindow, StationaryTimeExpiresAtTenSeconds) {
+  InertialWindow window;
+  window.reset(100.);
+  window.advance(109.999, 0.);
+  EXPECT_TRUE(window.within(109.999, 10., 10.));
+  EXPECT_FALSE(window.within(110., 10., 10.));
+  EXPECT_DOUBLE_EQ(window.distance(), 0.);
+}
+
+TEST(InertialWindow, TravelExpiresBeforeTimeAtTenMetres) {
+  InertialWindow window;
+  window.reset(100.);
+  window.advance(102., 2.);
+  EXPECT_TRUE(window.within(102., 10., 10.));
+  window.advance(105., 2.);
+  EXPECT_DOUBLE_EQ(window.distance(), 10.);
+  EXPECT_FALSE(window.within(105., 10., 10.));
+}
+
+TEST(InertialWindow, ReverseTravelDoesNotCancelDistanceAndCorrectionRenewsBudget) {
+  InertialWindow window;
+  window.reset(100.);
+  window.advance(102., 2.);
+  window.advance(104., -2.);
+  EXPECT_DOUBLE_EQ(window.distance(), 8.);
+  window.reset(104.);
+  window.advance(105., 1.);
+  EXPECT_DOUBLE_EQ(window.distance(), 1.);
+  EXPECT_DOUBLE_EQ(window.elapsed(105.), 1.);
+}

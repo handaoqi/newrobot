@@ -72,6 +72,13 @@ public:
     p->biasAccOmegaInt = gtsam::Matrix6::Zero();
     p->biasAccOmegaInt.diagonal() << .0025, .0025, .0025, .000025, .000025, .000025;
     params_ = p;
+    inertial_max_seconds_ = declare_parameter("inertial_max_seconds", 10.);
+    inertial_max_distance_m_ = declare_parameter("inertial_max_distance_m", 10.);
+    inertial_max_xy_sigma_m_ = declare_parameter("inertial_max_xy_sigma_m", .30);
+    if (!std::isfinite(inertial_max_seconds_) || inertial_max_seconds_ <= 0 ||
+        !std::isfinite(inertial_max_distance_m_) || inertial_max_distance_m_ <= 0 ||
+        !std::isfinite(inertial_max_xy_sigma_m_) || inertial_max_xy_sigma_m_ <= 0)
+      throw std::invalid_argument("Inertial window limits must be finite and positive");
     const auto lever = declare_parameter<std::vector<double>>("gnss_lever_arm_base", {-.05, 0., .15});
     if (lever.size() != 3) throw std::invalid_argument("gnss_lever_arm_base needs XYZ");
     lever_ = gtsam::Vector3(lever[0], lever[1], lever[2]);
@@ -123,6 +130,7 @@ private:
     last_output_ = 0; fused_sources_.clear();
     pending_anchor_.clear(); handoff_ack_.clear();
     last_anchor_ = 0; last_correction_ = 0; ++generation_;
+    inertial_window_.reset(0);
   }
 
   void receiveClock(const std::string & text) {
@@ -243,7 +251,11 @@ private:
     state_ = gtsam::NavState(gtsam::Pose3(rotation, position), gtsam::Vector3::Zero());
     local_state_ = gtsam::NavState(gtsam::Pose3(rotation, gtsam::Point3::Zero()), gtsam::Vector3::Zero());
     bias_ = gtsam::imuBias::ConstantBias(acc_bias_sum_/calibration_count_, gyro_bias_sum_/calibration_count_);
-    smoother_ = std::make_unique<gtsam::IncrementalFixedLagSmoother>(5.);
+    gtsam::ISAM2Params smoothing;
+    smoothing.findUnusedFactorSlots = true;
+    // QR handles the large uncertainty contrast when absolute anchors return.
+    smoothing.factorization = gtsam::ISAM2Params::QR;
+    smoother_ = std::make_unique<gtsam::IncrementalFixedLagSmoother>(5., smoothing);
     preintegration_ = std::make_unique<gtsam::PreintegratedCombinedMeasurements>(params_, bias_);
     gtsam::NonlinearFactorGraph graph;
     graph.add(gtsam::PriorFactor<gtsam::Pose3>(X(0), state_.pose(),
@@ -256,6 +268,7 @@ private:
     values.insert(X(0), state_.pose()); values.insert(V(0), state_.velocity()); values.insert(B(0), bias_);
     smoother_->update(graph, values, {{X(0),stamp}, {V(0),stamp}, {B(0),stamp}});
     index_ = 0; key_stamp_ = stamp; last_anchor_ = stamp; last_correction_ = stamp;
+    inertial_window_.reset(stamp);
     keys_.emplace_back(stamp, 0); used_.insert(o.id); selector_.selected = best; selector_.selected_at = stamp;
     initialized_ = true; reason_.clear(); phase_ = "cruise";
     pose_cov_ = smoother_->marginalCovariance(X(0));
@@ -310,6 +323,7 @@ private:
       last_gyro_ = gyro-bias_.gyroscope();
       if (stamp-key_stamp_ >= .05) optimize(stamp);
       const auto prediction = preintegration_->predict(state_, bias_);
+      inertial_window_.advance(stamp, prediction.velocity().head<2>().norm());
       updatePhase(prediction, stamp);
       if (stamp-last_output_ >= .0099) { publish(prediction, stamp); last_output_ = stamp; }
     } catch (const std::exception & e) {
@@ -401,6 +415,7 @@ private:
           last_anchor_ = std::max(last_anchor_, o.stamp);
         }
         last_correction_ = stamp;
+        inertial_window_.reset(stamp);
       }
     }
     smoother_->update(graph, values, {{X(index_),stamp}, {V(index_),stamp}, {B(index_),stamp}});
@@ -423,7 +438,9 @@ private:
   }
   bool ready(double now) const {
     return initialized_ && prerequisites(now) && now-last_imu_ <= .2 &&
-      last_anchor_ > 0 && now-last_anchor_ <= 2. && xySigma() <= .30 && !conflict_ && pending_anchor_.empty();
+      last_anchor_ > 0 && inertial_window_.within(now, inertial_max_seconds_, inertial_max_distance_m_) &&
+      (phase_ == "cruise" || now-last_anchor_ <= 2.) &&
+      xySigma() <= (phase_=="cruise" ? inertial_max_xy_sigma_m_ : .30) && !conflict_ && pending_anchor_.empty();
   }
 
   void updatePhase(const gtsam::NavState & prediction, double stamp) {
@@ -431,7 +448,11 @@ private:
       stable_since_=0; stable_ids_.clear(); position_since_=0; position_ids_.clear();
       position_ready_=false; position_within_=false; return;
     }
-    if (!stop_) { phase_="cruise"; return; }
+    if (!stop_) {
+      phase_="cruise";
+      stable_since_=0; stable_ids_.clear(); position_since_=0; position_ids_.clear();
+      position_ready_=false; position_within_=false; return;
+    }
     const double distance = std::hypot(prediction.position().x()-goal_x_, prediction.position().y()-goal_y_);
     const double speed = prediction.velocity().head<2>().norm();
     if (phase_ == "cruise" && distance <= std::max(2., speed*speed/(2*.3)+3*xySigma())) phase_="approach";
@@ -503,6 +524,15 @@ private:
     status["imu_age_seconds"]=imu_age_;
     status["imu_interval_seconds"]=imu_interval_;
     status["max_optimization_seconds"]=max_optimization_seconds_;
+    const double inertial_elapsed=initialized_ ? inertial_window_.elapsed(now) : 0.;
+    status["inertial_active"]=ready(now)&&phase_=="cruise"&&now-last_anchor_>.5;
+    status["inertial_elapsed_seconds"]=inertial_elapsed;
+    status["inertial_distance_m"]=inertial_window_.distance();
+    status["inertial_max_seconds"]=inertial_max_seconds_;
+    status["inertial_max_distance_m"]=inertial_max_distance_m_;
+    status["inertial_max_xy_sigma_m"]=inertial_max_xy_sigma_m_;
+    status["inertial_remaining_seconds"]=std::max(0., inertial_max_seconds_-inertial_elapsed);
+    status["inertial_remaining_distance_m"]=std::max(0., inertial_max_distance_m_-inertial_window_.distance());
     status["position_within_bound"]=ready(now)&&position_within_;
     status["position_ready"]=ready(now)&&position_ready_;
     status["pending_anchor"]=pending_anchor_;
@@ -521,9 +551,11 @@ private:
       }
     }
     if (!prerequisites(now)) status["reason"]="policy_or_clock_unavailable";
-    else if (initialized_ && now-last_anchor_>2) status["reason"]="external_anchor_timeout";
+    else if (initialized_ && inertial_window_.elapsed(now)>=inertial_max_seconds_) status["reason"]="inertial_time_limit";
+    else if (initialized_ && inertial_window_.distance()>=inertial_max_distance_m_) status["reason"]="inertial_distance_limit";
+    else if (initialized_ && phase_!="cruise" && now-last_anchor_>2) status["reason"]="external_anchor_timeout";
     else if (initialized_ && now-last_imu_>.2) status["reason"]="imu_timeout";
-    else if (initialized_ && xySigma()>.3) status["reason"]="inertial_uncertainty_limit";
+    else if (initialized_ && xySigma()>(phase_=="cruise" ? inertial_max_xy_sigma_m_ : .30)) status["reason"]="inertial_uncertainty_limit";
     if (!pending_anchor_.empty()) status["reason"]="anchor_handoff_requires_stop";
     std_msgs::msg::String message; message.data=status.dump(); status_pub_->publish(message);
   }
@@ -537,6 +569,8 @@ private:
   gtsam::Vector3 acc_m2_, gyro_m2_;
   gtsam::Matrix6 pose_cov_{gtsam::Matrix6::Identity()};
   roamerx_navigation_fusion::AnchorSelector selector_;
+  roamerx_navigation_fusion::InertialWindow inertial_window_;
+  double inertial_max_seconds_, inertial_max_distance_m_, inertial_max_xy_sigma_m_;
   std::map<std::string,Observation> latest_;
   std::deque<Observation> observations_;
   std::deque<std::pair<double,size_t>> keys_;

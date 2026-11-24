@@ -18,4 +18,7 @@ navigation_fusion:
   ros__parameters:
     acceleration_noise: 0.05
     gyro_noise: 0.005
+    inertial_max_seconds: 10.0
+    inertial_max_distance_m: 10.0
+    inertial_max_xy_sigma_m: 0.30
     gnss_lever_arm_base: [-0.05, 0.0, 0.15]

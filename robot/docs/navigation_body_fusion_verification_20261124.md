@@ -60,6 +60,36 @@ The 15 cm / optional 5-degree target and 8 cm charging dock tolerance still need
 physical acceptance through the cloud command path in a confirmed clear area.
 No navigation goals or nonzero velocity commands were sent by this work.
 
+## Cruise Window Update
+
+Cruise now has configurable independent-inertial limits of 10 seconds and
+10 metres, with the first exhausted budget causing hold. Accumulated estimated
+horizontal travel includes reversals and excludes map-position jumps. Only a
+successfully applied external correction renews the budget; changing waypoints
+does not. Approach/fine stopping retain their external-anchor freshness gates.
+Elapsed time and travel are visible in the task localization panel.
+
+`inertial_max_xy_sigma_m` remains 0.30 m in production. In the isolated stationary
+fixture this model uncertainty threshold is reached at about 1.8 seconds without
+external constraints. That is a covariance result, not a measurement of real
+hardware drift. The new 10-second/10-metre budget does not establish that the
+robot can complete either interval within 0.30 m uncertainty. A larger cruising
+accuracy allowance requires a separate operating decision and physical validation.
+
+Runtime regression includes the default uncertainty guard and a test-only large
+uncertainty ceiling that isolates the full 10-second time limit. The latter is
+restricted to ROS domain 124 and does not change production tolerances. Coverage
+includes reacquisition after an outage, retained budgets across waypoints,
+fresh arrival evidence, and acknowledged anchor handoff. The estimator uses QR
+factorization to handle the uncertainty contrast when absolute constraints return.
+
+The updated native integration passed both uncertainty configurations without
+resetting the estimator. Seven C++ math cases, 18 Edge source-readiness tests,
+the production frontend build and the task-window Playwright check passed.
+Desktop (1280x900) and mobile (390x844) screenshots were checked. The new frontend
+is deployed; the ROS binary/config are installed for the next navigation start.
+Charging standby remains active, and no physical walking test was performed.
+
 ## Backups
 
 - Edge SQLite: `runtime/nx-edge/data/edge-agent/edge-before-navigation-20261124-1034.db`.

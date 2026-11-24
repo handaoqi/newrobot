@@ -524,6 +524,8 @@ function localizationDebugItems() {
       ['导航阶段', ({ initializing: '初始化', cruise: 'IMU 巡航', approach: '选源', coarse_approach: '粗靠近', fine_stop: '融合精停', reached: '已到点', safe_hold: '停车等待' })[decision.phase] || decision.phase || '—', decision.ready ? 'ok' : 'warn'],
       ['最佳定位源', String(decision.selected_anchor || '—').toUpperCase(), 'idle'],
       ['融合定位源', (decision.fused_sources || []).map(source => source.toUpperCase()).join(' + ') || '—', 'idle'],
+      ['惯导时间窗口', `${Number(decision.inertial_elapsed_seconds || 0).toFixed(1)} / ${Number(decision.inertial_max_seconds || 10).toFixed(1)} s`, decision.inertial_active ? 'warn' : 'idle'],
+      ['惯导行驶窗口', `${Number(decision.inertial_distance_m || 0).toFixed(2)} / ${Number(decision.inertial_max_distance_m || 10).toFixed(1)} m`, decision.inertial_active ? 'warn' : 'idle'],
       ...['rtk', 'lio', 'real'].map(source => {
         const health = decision.source_health?.[source] || {}
         return [source.toUpperCase(), health.ready ? '可用' : (health.reason || '无数据'), health.ready ? 'ok' : 'warn']
