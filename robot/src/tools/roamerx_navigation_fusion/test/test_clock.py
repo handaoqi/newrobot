@@ -1,4 +1,6 @@
 import struct
+import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,3 +37,17 @@ def test_ntp_uses_root_dispersion_not_reference_id(monkeypatch):
     assert offset==pytest.approx(-2.24, abs=1e-6)
     assert .001 <= error < .002
     assert measured==100.002
+
+
+def test_clock_mapping_uses_recent_probe_before_next_poll(monkeypatch):
+    published = []
+    node = SimpleNamespace(host='rk3588', generation=0, last_offset=-2.,
+        samples=[(-2., .0001, 97.), (-2., .001, 98.), (-2., .002, 99.)],
+        publisher=SimpleNamespace(publish=lambda message: published.append(json.loads(message.data))))
+    monkeypatch.setattr(clock.time, 'time', lambda: 100.)
+    monkeypatch.setattr(clock, 'ntp_probe', lambda host: (-2., .003, 100.))
+    monkeypatch.setattr(clock, 'tai_utc', lambda now: 37)
+    clock.NavigationClock.poll(node)
+    assert published[-1]['valid'] is True
+    assert published[-1]['updated'] >= 99.
+    assert 101.1-published[-1]['updated'] < 5.

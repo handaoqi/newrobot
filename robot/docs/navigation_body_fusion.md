@@ -92,3 +92,6 @@ after camera/map prerequisites are satisfied as needed. Physical acceptance must
 use the cloud command path, a confirmed clear test area and independent position
 measurement. A covariance estimate alone does not prove 15 cm physical accuracy.
 Rollback by selecting `legacy`; do not restart Webterm or interrupt its sessions.
+
+Deployment checks and remaining acceptance items are recorded in
+`navigation_body_fusion_verification_20261124.md`.

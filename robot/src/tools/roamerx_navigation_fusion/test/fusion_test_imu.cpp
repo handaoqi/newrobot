@@ -1,5 +1,6 @@
 #include <chrono>
 #include <cstdlib>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <rclcpp/rclcpp.hpp>
@@ -18,7 +19,10 @@ public:
         sample.header.stamp = rclcpp::Time(stamp_);
         sample.header.frame_id = "base_link";
         sample.orientation.w = 1.;
-        sample.linear_acceleration.z = 9.80665;
+        // Match the real sensor's gravity bias and stationary vibration.
+        const double phase=2*M_PI*20*(stamp_%1000000000)/1e9;
+        sample.linear_acceleration.z = 9.80665+.17+.2*std::sin(phase);
+        sample.angular_velocity.z = .003;
         publisher_->publish(sample);
         stamp_ += 1000000;
       }

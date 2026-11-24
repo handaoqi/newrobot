@@ -1,4 +1,6 @@
 from pathlib import Path
+import shlex
+import subprocess
 
 
 SCRIPT = Path(__file__).with_name("start_navigation_real.sh")
@@ -50,3 +52,14 @@ def test_navigation_stack_does_not_start_a_permanent_diagnostics_bag():
     assert source.count("ros2 bag record") == 1
     assert "start_navigation_diagnostics" not in source
     assert 'kill_pattern "ros2 bag record.*roamerx_nav_logs/diagnostics"' in source
+
+
+def test_stop_localization_matches_runtime_executable_without_killing_compiler():
+    body = _function_body(SCRIPT.read_text(encoding="utf-8"), "stop_localization")
+    pattern = next(shlex.split(line)[1] for line in body.splitlines()
+                   if line.strip().startswith('kill_pattern') and 'localization_node' in line)
+    runtime = '/home/dogrobot/robot/install/localization/lib/localization/localization_node --ros-args'
+    compiler = '/usr/lib/gcc/cc1plus /home/dogrobot/robot/src/localization/localization/apps/localization_nodelet.cpp'
+    for command, expected in ((runtime, 0), (compiler, 1)):
+        result = subprocess.run(['bash', '-c', '[[ "$1" =~ $2 ]]', '_', command, pattern])
+        assert result.returncode == expected

@@ -248,9 +248,13 @@ stop_localization() {
   echo "Stopping localization..."
   kill_pattern "ros2 launch localization localization.launch.py"
   kill_pattern "ros2 launch robot_slam lio_odometry.launch.py"
-  kill_pattern "localization_node"
+  kill_pattern '/localization/lib/localization/localization_node([[:space:]]|$)'
   kill_pattern "__node:=lio_odometry"
   kill_pattern 'roamerx_body_imu_navigation/navigation_source'
+  kill_pattern 'roamerx_navigation_fusion/navigation_clock'
+  kill_pattern 'roamerx_navigation_fusion/navigation_observations'
+  kill_pattern 'roamerx_navigation_fusion/visual_companion'
+  kill_pattern 'roamerx_navigation_fusion/navigation_fusion'
 }
 
 select_navigation_source() {

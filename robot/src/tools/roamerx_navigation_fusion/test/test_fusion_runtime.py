@@ -90,6 +90,8 @@ def test_native_rate_fusion_arrival_and_anchor_timeout():
         assert poses, statuses[-3:]
         assert any(s.get('arrival_ready') for s in statuses), statuses[-3:]
         assert len({s['generation'] for s in statuses if s.get('ready')}) == 1, statuses[-3:]
+        assert statuses[-1]['calibration_samples']>=2700
+        assert max(s['yaw_sigma'] for s in statuses if s.get('ready'))<.05
         assert max(abs(p.pose.pose.position.x) for p in poses) < .01
         assert len(poses) > 300
         assert selection_future is not None and selection_future.done() and selection_future.result().success

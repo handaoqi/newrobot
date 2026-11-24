@@ -69,6 +69,8 @@ public:
     p->integrationCovariance = gtsam::I_3x3*1e-8;
     p->biasAccCovariance = gtsam::I_3x3*1e-6;
     p->biasOmegaCovariance = gtsam::I_3x3*1e-8;
+    p->biasAccOmegaInt = gtsam::Matrix6::Zero();
+    p->biasAccOmegaInt.diagonal() << .0025, .0025, .0025, .000025, .000025, .000025;
     params_ = p;
     const auto lever = declare_parameter<std::vector<double>>("gnss_lever_arm_base", {-.05, 0., .15});
     if (lever.size() != 3) throw std::invalid_argument("gnss_lever_arm_base needs XYZ");
@@ -102,12 +104,19 @@ public:
 
 private:
   double nowSeconds() { return get_clock()->now().seconds(); }
+  void resetCalibration() {
+    calibration_count_=0; calibration_start_=0;
+    acc_bias_sum_.setZero(); gyro_bias_sum_.setZero();
+    acc_m2_.setZero(); gyro_m2_.setZero();
+  }
   void reset(const std::string & reason) {
+    if (initialized_) RCLCPP_WARN(get_logger(), "Resetting navigation fusion: %s (IMU age %.6fs, interval %.6fs, max optimization %.6fs)",
+      reason.c_str(), imu_age_, imu_interval_, max_optimization_seconds_);
+    last_reset_reason_=reason;
     initialized_ = false;
     smoother_.reset(); preintegration_.reset();
     observations_.clear(); latest_.clear(); used_.clear(); keys_.clear();
-    calibration_count_ = 0; calibration_start_ = 0; last_imu_ = 0;
-    acc_bias_sum_.setZero(); gyro_bias_sum_.setZero();
+    resetCalibration(); last_imu_ = 0;
     selector_ = {}; phase_ = "initializing"; reason_ = reason;
     conflict_ = false; stable_since_ = 0; stable_ids_.clear(); last_observation_id_.clear();
     position_since_=0; position_ids_.clear(); position_ready_=false; position_within_=false;
@@ -254,9 +263,11 @@ private:
 
   void receiveImu(const sensor_msgs::msg::Imu & m) {
     const double now = nowSeconds();
+    ++imu_received_;
     if (!prerequisites(now)) { reason_ = "policy_or_clock_unavailable"; return; }
     const double stamp = rclcpp::Time(m.header.stamp).seconds()+offset_;
     const double dt = stamp-last_imu_;
+    imu_age_=now-stamp; imu_interval_=dt;
     if (!std::isfinite(stamp) || now-stamp < -.005 || now-stamp > .2) {
       if (initialized_) reset("imu_stale_or_future"); return;
     }
@@ -272,15 +283,24 @@ private:
     }
     try {
       if (!initialized_) {
-        if (gyro.norm() > .05 || std::abs(acc.norm()-9.80665) > .3) {
-          calibration_count_ = 0; calibration_start_ = 0; acc_bias_sum_.setZero(); gyro_bias_sum_.setZero();
+        if (gyro.norm() > .05 || std::abs(acc.norm()-9.80665) > .5) {
+          resetCalibration();
           reason_ = "stationary_calibration_required"; return;
         }
         if (!calibration_start_) calibration_start_ = stamp;
         auto orientation = gtsam::Rot3::Quaternion(m.orientation.w, m.orientation.x, m.orientation.y, m.orientation.z);
-        acc_bias_sum_ += acc-orientation.unrotate(gtsam::Vector3(0,0,9.80665));
-        gyro_bias_sum_ += gyro; ++calibration_count_;
-        if (stamp-calibration_start_ >= 3 && calibration_count_ >= 2700) initialize(m, stamp);
+        const gtsam::Vector3 linear=acc-orientation.unrotate(gtsam::Vector3(0,0,9.80665));
+        const gtsam::Vector3 acc_mean=calibration_count_ ? (acc_bias_sum_/calibration_count_).eval() : gtsam::Vector3::Zero();
+        const gtsam::Vector3 gyro_mean=calibration_count_ ? (gyro_bias_sum_/calibration_count_).eval() : gtsam::Vector3::Zero();
+        acc_bias_sum_+=linear; gyro_bias_sum_+=gyro; ++calibration_count_;
+        acc_m2_+=(linear-acc_mean).cwiseProduct(linear-acc_bias_sum_/calibration_count_);
+        gyro_m2_+=(gyro-gyro_mean).cwiseProduct(gyro-gyro_bias_sum_/calibration_count_);
+        if (stamp-calibration_start_ >= 3 && calibration_count_ >= 2700) {
+          if ((acc_m2_/(calibration_count_-1)).maxCoeff()>.05 ||
+              (gyro_m2_/(calibration_count_-1)).maxCoeff()>.0004) {
+            resetCalibration(); reason_="stationary_calibration_variance_exceeded";
+          } else initialize(m, stamp);
+        }
         return;
       }
       preintegration_->integrateMeasurement(acc, gyro, dt);
@@ -299,6 +319,7 @@ private:
   }
 
   void optimize(double stamp) {
+    const auto optimization_start=std::chrono::steady_clock::now();
     const size_t previous = index_++;
     const auto prediction = preintegration_->predict(state_, bias_);
     gtsam::NonlinearFactorGraph graph;
@@ -391,6 +412,8 @@ private:
     key_stamp_ = stamp;
     // Observation ids are timestamped; retain only a bounded deduplication set.
     if (used_.size() > 2000) used_.clear();
+    max_optimization_seconds_=std::max(max_optimization_seconds_,
+      std::chrono::duration<double>(std::chrono::steady_clock::now()-optimization_start).count());
   }
 
   double xySigma() const {
@@ -474,6 +497,12 @@ private:
       {"last_observation_id",last_observation_id_},{"anchor_age_seconds",last_anchor_>0?now-last_anchor_:1e9},
       {"xy_sigma",initialized_?xySigma():1e9},{"yaw_sigma",initialized_?std::sqrt(pose_cov_(2,2)):1e9},
       {"arrival_ready",ready(now)&&phase_=="reached"}};
+    status["calibration_samples"]=calibration_count_;
+    status["last_reset_reason"]=last_reset_reason_;
+    status["imu_samples_received"]=imu_received_;
+    status["imu_age_seconds"]=imu_age_;
+    status["imu_interval_seconds"]=imu_interval_;
+    status["max_optimization_seconds"]=max_optimization_seconds_;
     status["position_within_bound"]=ready(now)&&position_within_;
     status["position_ready"]=ready(now)&&position_ready_;
     status["pending_anchor"]=pending_anchor_;
@@ -486,6 +515,9 @@ private:
       if (latest_.count(name)) {
         health["age_seconds"]=now-latest_[name].stamp;
         health["xy_sigma"]=std::sqrt(latest_[name].covariance.topLeftCorner<2,2>().eigenvalues().real().maxCoeff());
+        if (now-latest_[name].stamp > (name=="rtk" ? .5 : .3)) {
+          health["ready"]=false; health["reason"]="measurement_stale";
+        }
       }
     }
     if (!prerequisites(now)) status["reason"]="policy_or_clock_unavailable";
@@ -502,6 +534,7 @@ private:
   gtsam::NavState state_, local_state_;
   gtsam::imuBias::ConstantBias bias_;
   gtsam::Vector3 lever_, acc_bias_sum_, gyro_bias_sum_, last_gyro_{gtsam::Vector3::Zero()};
+  gtsam::Vector3 acc_m2_, gyro_m2_;
   gtsam::Matrix6 pose_cov_{gtsam::Matrix6::Identity()};
   roamerx_navigation_fusion::AnchorSelector selector_;
   std::map<std::string,Observation> latest_;
@@ -511,6 +544,7 @@ private:
   std::set<std::string> position_ids_;
   std::vector<std::string> fused_sources_;
   std::string map_version_, task_, goal_, phase_, reason_, last_observation_id_;
+  std::string last_reset_reason_;
   std::string pending_anchor_, handoff_id_, handoff_ack_;
   int handoff_generation_{0};
   bool policy_valid_{false}, clock_valid_{false}, initialized_{false}, conflict_{false};
@@ -518,6 +552,8 @@ private:
   bool position_ready_{false}, position_within_{false};
   int clock_generation_{0}, generation_{0}, calibration_count_{0};
   size_t index_{0};
+  uint64_t imu_received_{0};
+  double imu_age_{0}, imu_interval_{0}, max_optimization_seconds_{0};
   double offset_{0}, clock_updated_{0}, lease_{0}, last_imu_{0}, calibration_start_{0};
   double key_stamp_{0}, last_output_{0}, last_anchor_{0}, last_correction_{0}, stable_since_{0};
   double goal_x_{0}, goal_y_{0}, goal_yaw_{0}, tolerance_{.15};

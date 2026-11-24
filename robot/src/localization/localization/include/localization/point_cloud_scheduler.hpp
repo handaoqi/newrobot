@@ -23,6 +23,7 @@ struct PointCloudScheduleInput {
   bool lidar_odometry_required = false;
   bool lio_primary_enabled = false;
   bool lio_stable = false;
+  bool automatic_navigation_active = false;
   bool correction_suppressed = false;
   // A stopped waypoint transaction needs one fresh registration result. This
   // must not be delayed by normal NDT rate limiting or correction cooldown.
@@ -76,7 +77,7 @@ inline PointCloudWorkDecision decidePointCloudWork(
 
   decision.stride_due =
     input.frame_index % static_cast<std::uint64_t>(decision.stride) == 0;
-  const double max_rate_hz = input.lio_primary_enabled
+  const double max_rate_hz = input.automatic_navigation_active ? 5.0 : input.lio_primary_enabled
     ? (input.lio_stable ? config.stable_max_rate_hz : config.recovery_max_rate_hz)
     : 0.0;
   decision.rate_due = rateLimitDue(input.now_ns, input.last_ndt_start_ns, max_rate_hz);
@@ -86,11 +87,11 @@ inline PointCloudWorkDecision decidePointCloudWork(
   // Requiring stride_due and rate_due on the same cloud makes small 10 Hz
   // LiDAR timing jitter miss a 500 ms deadline and wait another five frames,
   // reducing a configured 2 Hz cadence to roughly 1.3 Hz in practice.
-  const bool clock_cadence_active = input.lio_primary_enabled && max_rate_hz > 0.0 &&
+  const bool clock_cadence_active = (input.lio_primary_enabled || input.automatic_navigation_active) && max_rate_hz > 0.0 &&
     input.last_ndt_start_ns > 0 && input.now_ns > 0;
   const bool cadence_due = clock_cadence_active ? decision.rate_due : decision.stride_due;
   const bool stable_correction_suppressed = input.lio_primary_enabled && input.lio_stable &&
-    input.correction_suppressed;
+    input.correction_suppressed && !input.automatic_navigation_active;
   const bool force_ndt_match = input.force_ndt_match &&
     !input.lidar_matching_paused;
   decision.run_ndt = force_ndt_match || (!input.lidar_matching_paused &&

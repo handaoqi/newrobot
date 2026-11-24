@@ -4550,6 +4550,7 @@ private:
     schedule_config.stable_max_rate_hz = stable_ndt_max_rate_hz_;
     schedule_config.recovery_max_rate_hz = recovery_ndt_max_rate_hz_;
     PointCloudScheduleInput schedule_input;
+    schedule_input.automatic_navigation_active = automatic_navigation_active_.load();
     schedule_input.initialized = is_init_success_;
     schedule_input.lidar_matching_paused = false;
     schedule_input.rtk_primary = rtk_auto_primary_latched_;
@@ -4902,8 +4903,7 @@ private:
     // LiDAR frame while stationary or during initialization.
     // NDT remains the low-rate map-consistency observation even when RTK is
     // fixed. RTK never pauses FAST-LIO or suppresses this independent check.
-    const bool run_ndt = work_decision.run_ndt || (automatic_navigation_active_.load() &&
-      (rclcpp::Time(stamp)-last_ndt_update_time_).seconds() >= .19);
+    const bool run_ndt = work_decision.run_ndt;
     perf.run_ndt = run_ndt;
     pcl::PointCloud<PointT>::Ptr aligned(new pcl::PointCloud<PointT>());
     std::optional<PoseEstimator::MatchResult> current_match_result;

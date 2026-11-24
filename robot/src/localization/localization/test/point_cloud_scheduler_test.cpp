@@ -224,6 +224,26 @@ TEST(PointCloudScheduler, CorrectionSuppressionKeepsStableFrameLight) {
   EXPECT_EQ(decision.reason, "correction_suppressed");
 }
 
+TEST(PointCloudScheduler, AutomaticAnchorsSchedulePreprocessingWithRegistration) {
+  PointCloudScheduleConfig config;
+  PointCloudScheduleInput input;
+  input.initialized = true;
+  input.lio_primary_enabled = true;
+  input.lio_stable = true;
+  input.correction_suppressed = true;
+  input.automatic_navigation_active = true;
+  input.frame_index = 13;
+  input.last_ndt_start_ns = 1000000000LL;
+  input.now_ns = 1190000000LL;
+  auto decision = decidePointCloudWork(config, input);
+  EXPECT_FALSE(decision.run_ndt);
+  EXPECT_FALSE(decision.needs_heavy_cloud);
+  input.now_ns = 1200000000LL;
+  decision = decidePointCloudWork(config, input);
+  EXPECT_TRUE(decision.run_ndt);
+  EXPECT_TRUE(decision.needs_heavy_cloud);
+}
+
 TEST(CorrectionCooldownGate, EnforcesStartIntervalAndPostCompletionSuppression) {
   CorrectionCooldownGate gate;
   gate.configure(3.0, 3.0);

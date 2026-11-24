@@ -76,7 +76,8 @@ class NavigationClock(Node):
             self.samples = [s for s in self.samples if now-s[2] < 4]+[(offset, error, measured)]
             if len(self.samples) < 3:
                 raise ValueError('clock_mapping_warming_up')
-            offset, error, measured = min(self.samples, key=lambda s: s[1])
+            recent = [s for s in self.samples if now-s[2] < 1.5]
+            offset, error, measured = min(recent, key=lambda s: s[1])
             # Uncertainty also includes disagreement among recent measurements.
             error += max(abs(s[0]-offset) for s in self.samples)
             if not math.isfinite(error) or error > .005:
