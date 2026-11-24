@@ -2,6 +2,27 @@ import { expect, test } from '@playwright/test'
 
 import { installTabletMocks } from './mock-api.js'
 
+test('automatic navigation strategy is opt in and included in route saves', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'tablet-2000-landscape-chromium', 'Run once in Chromium')
+  await installTabletMocks(page, { authenticated: true })
+  await page.goto('/dashboard/tasks/routes')
+  const strategy = page.locator('label').filter({ hasText: '导航策略' }).locator('select')
+  await expect(strategy).toHaveValue('legacy')
+  await strategy.selectOption('imu_waypoint_auto')
+  for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport)
+    await strategy.scrollIntoViewIfNeeded()
+    await expect(strategy).toBeVisible()
+    const box = await strategy.boundingBox()
+    expect(box.width).toBeGreaterThan(120)
+    await page.screenshot({ path: testInfo.outputPath(`navigation-strategy-${viewport.width}.png`) })
+  }
+  page.on('dialog', dialog => dialog.accept())
+  const request = page.waitForRequest(req => req.method() === 'PUT' && new URL(req.url()).pathname === '/api/routes/10/')
+  await page.getByRole('button', { name: '保存路线', exact: true }).click()
+  expect((await request).postDataJSON().navigation_strategy).toBe('imu_waypoint_auto')
+})
+
 test('saved route hydrates waypoint details and keeps per-waypoint global controllers independent', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'tablet-2000-landscape-chromium', 'Run the route planner regression once in Chromium')
   await installTabletMocks(page, { authenticated: true })

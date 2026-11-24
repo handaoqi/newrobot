@@ -40,6 +40,7 @@
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/bool.hpp>
 
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/ModelCoefficients.h>
@@ -839,6 +840,11 @@ public:
     lidar_odom_pub_ = create_publisher<nav_msgs::msg::Odometry>(lidar_odom_topic_, 5);
     aligned_pub = create_publisher<sensor_msgs::msg::PointCloud2>(aligned_points_topic, 5);
     status_pub  = create_publisher<localization::msg::ScanMatchingStatus>(status_topic, 5);
+    automatic_navigation_sub_ = create_subscription<std_msgs::msg::Bool>(
+      "/navigation/automatic_active", rclcpp::QoS(1).transient_local(),
+      [this](std_msgs::msg::Bool::ConstSharedPtr msg) { automatic_navigation_active_.store(msg->data); });
+    independent_lio_pub_ = create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
+      "/localization/lio_observation", 10);
     scan_match_pose_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(scan_match_pose_topic, 5);
 
     localization_state_srv_ = this->create_service<robots_dog_msgs::srv::LocalizationState>(
@@ -4896,7 +4902,8 @@ private:
     // LiDAR frame while stationary or during initialization.
     // NDT remains the low-rate map-consistency observation even when RTK is
     // fixed. RTK never pauses FAST-LIO or suppresses this independent check.
-    const bool run_ndt = work_decision.run_ndt;
+    const bool run_ndt = work_decision.run_ndt || (automatic_navigation_active_.load() &&
+      (rclcpp::Time(stamp)-last_ndt_update_time_).seconds() >= .19);
     perf.run_ndt = run_ndt;
     pcl::PointCloud<PointT>::Ptr aligned(new pcl::PointCloud<PointT>());
     std::optional<PoseEstimator::MatchResult> current_match_result;
@@ -4925,6 +4932,19 @@ private:
         match_result.fitness_score_ < ndt_max_fitness_score_ && last_ndt_status_healthy_;
       current_match_result = match_result;
       current_ndt_sample_healthy = ndt_sample_healthy;
+      if (ndt_sample_healthy && is_init_success_ && match_result.transform_.allFinite()) {
+        // Publish the registration measurement before any RTK/UKF correction.
+        geometry_msgs::msg::PoseWithCovarianceStamped observation;
+        observation.header = points_msg->header;
+        observation.header.frame_id = "map";
+        observation.pose.pose = tf2::toMsg(Eigen::Isometry3d(match_result.transform_.cast<double>()));
+        const auto noise = scanMatchCorrectionNoise(match_result);
+        observation.pose.covariance[0] = observation.pose.covariance[7] = noise.horizontal_variance;
+        observation.pose.covariance[14] = noise.vertical_variance;
+        observation.pose.covariance[21] = observation.pose.covariance[28] = noise.orientation_variance;
+        observation.pose.covariance[35] = noise.orientation_variance;
+        independent_lio_pub_->publish(observation);
+      }
       if (ndt_sample_healthy) {
         ndt_unhealthy_frame_count_ = 0;
         last_ndt_healthy_ = true;
@@ -6891,10 +6911,13 @@ private:
   rclcpp::CallbackGroup::SharedPtr                                    lio_callback_group_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr         aligned_pub;
   rclcpp::Publisher<localization::msg::ScanMatchingStatus>::SharedPtr status_pub;
+  rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr independent_lio_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr scan_match_pose_pub_;
   rclcpp::Publisher<robots_dog_msgs::msg::Localization>::SharedPtr    localization_info_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr         global_map_pub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr              localization_policy_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr automatic_navigation_sub_;
+  std::atomic<bool> automatic_navigation_active_{false};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr                 localization_decision_pub_;
 
   std::unique_ptr<tf2_ros::Buffer>               tf_buffer;

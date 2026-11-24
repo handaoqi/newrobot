@@ -26,7 +26,7 @@ from .navigation_controllers import (
     normalize_local_controller,
 )
 from .navigation_speed import NavigationSpeedProfile, navigation_speed_profile
-from .navigation_source import body_inertial_source_ready
+from .navigation_source import automatic_source_ready, body_inertial_source_ready
 from .protocol import ProtocolError, now_iso
 from .rtk_origin import RtkOriginPayloadCache
 from .safety_policy import RuntimeSafetyState
@@ -136,7 +136,7 @@ try:
     from sensor_msgs.msg import Imu, LaserScan, NavSatFix
     from robots_dog_msgs.msg import Localization, UniRtkPvh
     from std_msgs.msg import Bool, String
-    from std_srvs.srv import Trigger
+    from std_srvs.srv import SetBool, Trigger
     from rcl_interfaces.msg import Parameter as ParameterMessage, ParameterType, ParameterValue
     from rcl_interfaces.srv import GetParameters, SetParameters
 
@@ -556,6 +556,22 @@ class RosAdapter(Node):
         self._teleop_action_pub = self.create_publisher(String, "/teleop_action", 10)
         self._remote_teleop_action_pub = self.create_publisher(String, "/remote_teleop_action", 10)
         self._localization_policy_pub = self.create_publisher(String, "/localization/policy", 10)
+        self._automatic_policy = None
+        self._automatic_status = {}
+        self._automatic_selected = False
+        self._automatic_tf_ready_at = 0.
+        self._automatic_handoff_busy = False
+        self._automatic_local_motion = None
+        self._automatic_policy_pub = self.create_publisher(String, "/navigation/automatic_policy", 10)
+        self._automatic_select_client = self.create_client(SetBool, "/navigation/select_automatic")
+        self.create_subscription(String, "/navigation/automatic_status", self._on_automatic_status, 10)
+        self.create_subscription(Odometry, '/odom/navigation_local',
+            lambda message: setattr(self, '_automatic_local_motion', (
+                time.monotonic(), message.twist.twist.linear.x, message.twist.twist.linear.y,
+                message.twist.twist.angular.z)), 20)
+        self.create_subscription(Bool, '/navigation/automatic_tf_ready',
+            lambda message: setattr(self, '_automatic_tf_ready_at', time.monotonic() if message.data else 0.), 10)
+        self.create_timer(.4, self._publish_automatic_policy)
         goal_yaw_qos = QoSProfile(
             depth=1,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -678,6 +694,15 @@ class RosAdapter(Node):
                     getattr(self, "_localization_decision_sequence", 0)
                 ) + 1
                 decision_condition.notify_all()
+        if payload.get('active_source') == 'body_fused':
+            if (not automatic_source_ready(payload)
+                    and not getattr(self, '_localization_failure_notified', False)
+                    and self._localization_failure_cb):
+                self._localization_failure_notified = True
+                self._localization_recovery_armed = True
+                threading.Thread(target=self._localization_failure_cb, args=('automatic_navigation_unavailable',),
+                                 daemon=True, name='automatic-localization-fault').start()
+            return
         anomaly = bool(payload.get("lio_motion_anomaly"))
         disagreement = bool(payload.get("lio_large_absolute_disagreement"))
         if not anomaly and not disagreement:
@@ -1042,6 +1067,76 @@ class RosAdapter(Node):
             message_time_valid=bool(stamp_seconds > 0 and offset is not None and abs(offset) <= 5.0),
         )
 
+    def _on_automatic_status(self, message):
+        try:
+            status = json.loads(message.data)
+            if isinstance(status, dict):
+                self._automatic_status = status
+                if (status.get('pending_anchor') and self._automatic_selected
+                        and not self._automatic_handoff_busy):
+                    self._automatic_handoff_busy = True
+                    threading.Thread(target=self._confirm_automatic_handoff, args=(dict(status),),
+                                     daemon=True, name='automatic-anchor-handoff').start()
+        except (ValueError, TypeError):
+            pass
+
+    def _confirm_automatic_handoff(self, status):
+        try:
+            if self._localization_failure_cb:
+                self._localization_failure_cb('automatic_source_handoff')
+            self.stop_motion()
+            if not self.is_robot_stopped(timeout_seconds=3.):
+                return
+            current = self._automatic_status
+            policy = self._automatic_policy or {}
+            if (current.get('handoff_id') != status.get('handoff_id')
+                    or current.get('task_id') != policy.get('task_id') or not policy.get('enabled')):
+                return
+            self._automatic_policy = {**policy, 'anchor_handoff_ack': status['handoff_id']}
+            self._publish_automatic_policy()
+        finally:
+            self._automatic_handoff_busy = False
+
+    def _publish_automatic_policy(self):
+        if self._automatic_policy is not None:
+            self._automatic_policy_pub.publish(String(data=json.dumps(self._automatic_policy, allow_nan=False)))
+
+    def set_automatic_navigation_policy(self, policy: dict) -> None:
+        previous = self._automatic_policy
+        self._automatic_policy = dict(policy)
+        self._publish_automatic_policy()
+        if not policy.get('enabled') and previous and previous.get('enabled') and self._automatic_selected:
+            self._automatic_select_client.call_async(SetBool.Request(data=False))
+            self._automatic_selected = False
+
+    def prepare_automatic_navigation(self, timeout_seconds: float = 20.) -> dict:
+        deadline = time.monotonic()+timeout_seconds
+        while time.monotonic() < deadline:
+            status = self._automatic_status
+            policy = self._automatic_policy or {}
+            if (status.get('ready') is True and status.get('task_id') == policy.get('task_id')
+                    and status.get('map_version') == policy.get('map_version')
+                    and 0 <= time.time()-float(status.get('reported_at_unix', 0)) <= .3):
+                client = self._automatic_select_client
+                if not client.wait_for_service(timeout_sec=.5):
+                    break
+                future = client.call_async(SetBool.Request(data=True))
+                event = threading.Event()
+                future.add_done_callback(lambda _: event.set())
+                if event.wait(2.) and future.exception() is None and future.result().success:
+                    self._automatic_selected = True
+                    # Legacy TF can be ahead of NX time. Wait until its last
+                    # stamp has elapsed before admitting normalized TF/goals.
+                    tf_deadline = time.monotonic()+45.
+                    while time.monotonic() < tf_deadline:
+                        if time.monotonic()-self._automatic_tf_ready_at <= .3:
+                            return {'accepted': True, 'automatic_navigation': self._automatic_status}
+                        time.sleep(.1)
+                    return {'accepted': False, 'reason': 'automatic_tf_not_ready',
+                            'automatic_navigation': self._automatic_status}
+            time.sleep(.1)
+        return {'accepted': False, 'automatic_navigation': self._automatic_status}
+
     def set_localization_policy(
         self,
         source: str,
@@ -1226,7 +1321,8 @@ class RosAdapter(Node):
             )
             self._localization_sample_condition.notify_all()
         if status != 3:
-            if (
+            automatic = (getattr(self, '_automatic_policy', None) or {}).get('enabled', False)
+            if not automatic and (
                 self._rtk_is_good_for_navigation()
                 or self._rtk_fixed_solution_available()
                 or self._rtk_usable_for_recovery()
@@ -1331,6 +1427,7 @@ class RosAdapter(Node):
                 and decision.get("ndt_healthy") is False
                 and decision.get("rtk_usable") is False
                 and not body_inertial_source_ready(decision)
+                and not automatic_source_ready(decision)
             ),
         }
 
@@ -1546,7 +1643,7 @@ class RosAdapter(Node):
                     "inlier_fraction": float(getattr(msg, "inlier_fraction", 0.0)),
                 })
                 scan_condition.notify_all()
-        if self._localization_decision().get("active_source") == "body_imu_ins":
+        if self._localization_decision().get("active_source") in {"body_imu_ins", "body_fused"}:
             self._ndt_failure_count = 0
             self._ndt_failure_notified = False
             self._record_scan_matching_performance(started)
@@ -1690,6 +1787,8 @@ class RosAdapter(Node):
 
     def _absolute_localization_stable(self) -> bool:
         decision = self._localization_decision()
+        if decision.get('active_source') == 'body_fused':
+            return automatic_source_ready(decision, absolute=True)
         source = decision.get("active_source")
         policy_source_ready = decision.get("policy_source_ready")
         if source == "rtk_imu" and self._rtk_is_good_for_navigation():
@@ -1710,6 +1809,8 @@ class RosAdapter(Node):
         transient frame.
         """
         decision = decision if isinstance(decision, dict) else self._localization_decision()
+        if decision.get('active_source') == 'body_fused':
+            return automatic_source_ready(decision)
         if decision.get("active_source") == "body_imu_ins":
             return body_inertial_source_ready(decision)
         # ``policy_source_ready`` describes whether the configured absolute
@@ -1767,13 +1868,14 @@ class RosAdapter(Node):
                 source = str(decision.get("active_source") or "")
                 continuous = str(decision.get("continuous_source") or source)
                 body_ready = body_inertial_source_ready(decision)
-                source_ready = (source == "lio_imu" and continuous == "lio_imu") or body_ready
+                auto_ready = automatic_source_ready(decision)
+                source_ready = (source == "lio_imu" and continuous == "lio_imu") or body_ready or auto_ready
                 handoff_ready = self._fast_lio_handoff_ready(decision)
                 lio = self.lio_readiness(
                     max_age_seconds=max_age_seconds, required_frames=required
                 )
                 last = {
-                    "accepted": bool(fresh_normal and source_ready and handoff_ready and (body_ready or lio["ready"])),
+                    "accepted": bool(fresh_normal and source_ready and handoff_ready and (body_ready or auto_ready or lio["ready"])),
                     "fresh_status_3_frames": len(samples) if fresh_normal else 0,
                     "required_status_3_frames": required,
                     "active_source": source or None,
@@ -6796,6 +6898,10 @@ class RosAdapter(Node):
             self._standstill_started_monotonic = None
             return False
         odom_received = float(getattr(self, "_odom_received_monotonic", 0.0) or 0.0)
+        automatic_motion = getattr(self, '_automatic_local_motion', None)
+        use_automatic = bool(getattr(self, '_automatic_selected', False) and automatic_motion)
+        if use_automatic:
+            odom_received = automatic_motion[0]
         if odom_received <= 0.0 or now - odom_received > 0.30:
             self._standstill_started_monotonic = None
             return False
@@ -6805,8 +6911,10 @@ class RosAdapter(Node):
         angular_threshold = float(getattr(
             self.safety_config, "standstill_angular_speed_threshold", 0.025
         ))
-        odom_planar = math.hypot(self._odom_linear_x, self._odom_linear_y)
-        odom_still = odom_planar <= linear_threshold and abs(self._odom_angular_z) <= angular_threshold
+        vx, vy, wz = (automatic_motion[1:] if use_automatic else
+                      (self._odom_linear_x, self._odom_linear_y, self._odom_angular_z))
+        odom_planar = math.hypot(vx, vy)
+        odom_still = odom_planar <= linear_threshold and abs(wz) <= angular_threshold
         if not odom_still:
             self._standstill_started_monotonic = None
             return False

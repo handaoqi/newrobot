@@ -1,0 +1,21 @@
+navigation_clock:
+  ros__parameters:
+    rk_ntp_host: 192.168.234.1
+navigation_rtk_observation:
+  ros__parameters:
+    clock_domain: rk_utc
+navigation_lio_observation:
+  ros__parameters:
+    clock_domain: rk_tai
+navigation_real_observation:
+  ros__parameters:
+    clock_domain: nx_utc
+    camera_serial: ''
+navigation_visual_manager:
+  ros__parameters:
+    camera_serial: ''
+navigation_fusion:
+  ros__parameters:
+    acceleration_noise: 0.05
+    gyro_noise: 0.005
+    gnss_lever_arm_base: [-0.05, 0.0, 0.15]

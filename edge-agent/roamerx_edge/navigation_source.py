@@ -4,6 +4,19 @@ import math
 import time
 
 
+def automatic_source_ready(decision: dict, *, absolute: bool = False) -> bool:
+    try:
+        fresh = 0 <= time.time()-float(decision['reported_at_unix']) <= .5
+        pose_fresh = 0 <= float(decision['sample_age_seconds']) <= .2
+        anchored = not absolute or (decision.get('absolute_stable') is True
+                                    and 0 <= float(decision['anchor_age_seconds']) <= .5)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return bool(decision.get('active_source') == 'body_fused'
+                and decision.get('navigation_strategy') == 'imu_waypoint_auto'
+                and decision.get('ready') is True and fresh and pose_fresh and anchored)
+
+
 def body_inertial_source_ready(decision: dict) -> bool:
     if not (
         decision.get('active_source') == 'body_imu_ins'

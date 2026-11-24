@@ -61,6 +61,7 @@ class LocalStore:
                     arrival_micro_adjust_total_m REAL NOT NULL DEFAULT 0,
                     arrival_micro_adjust_steps INTEGER NOT NULL DEFAULT 0,
                     arrival_micro_adjust_started_at REAL,
+                    navigation_status_json TEXT,
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
                 CREATE TABLE IF NOT EXISTS outbox (
@@ -130,6 +131,8 @@ class LocalStore:
             task_columns = {
                 row[1] for row in self._connection.execute("PRAGMA table_info(task_context)").fetchall()
             }
+            if 'navigation_status_json' not in task_columns:
+                self._connection.execute('ALTER TABLE task_context ADD COLUMN navigation_status_json TEXT')
             if "record_rosbag" not in task_columns:
                 self._connection.execute(
                     "ALTER TABLE task_context ADD COLUMN record_rosbag INTEGER NOT NULL DEFAULT 0"
@@ -272,8 +275,8 @@ class LocalStore:
                     arrival_side_effects_started, arrival_coarse_fallback_accepted,
                     arrival_reapproach_waypoint_index, arrival_reapproach_attempts,
                     arrival_micro_adjust_total_m, arrival_micro_adjust_steps,
-                    arrival_micro_adjust_started_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    arrival_micro_adjust_started_at, navigation_status_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_execution_id) DO UPDATE SET
                     state=excluded.state,
                     state_version=excluded.state_version,
@@ -293,6 +296,7 @@ class LocalStore:
                     arrival_micro_adjust_total_m=excluded.arrival_micro_adjust_total_m,
                     arrival_micro_adjust_steps=excluded.arrival_micro_adjust_steps,
                     arrival_micro_adjust_started_at=excluded.arrival_micro_adjust_started_at,
+                    navigation_status_json=excluded.navigation_status_json,
                     updated_at=CURRENT_TIMESTAMP
                 """,
                 (
@@ -315,6 +319,7 @@ class LocalStore:
                     max(0.0, float(context.get("arrival_micro_adjust_total_m") or 0.0)),
                     max(0, int(context.get("arrival_micro_adjust_steps") or 0)),
                     context.get("arrival_micro_adjust_started_at"),
+                    json.dumps(context.get('navigation_status')),
                 ),
             )
 
@@ -348,6 +353,7 @@ class LocalStore:
             "arrival_micro_adjust_total_m": float(row["arrival_micro_adjust_total_m"] or 0.0),
             "arrival_micro_adjust_steps": int(row["arrival_micro_adjust_steps"] or 0),
             "arrival_micro_adjust_started_at": row["arrival_micro_adjust_started_at"],
+            "navigation_status": json.loads(row['navigation_status_json'] or 'null'),
         }
 
     def clear_task_context(self, task_execution_id: str, final_state: str) -> None:

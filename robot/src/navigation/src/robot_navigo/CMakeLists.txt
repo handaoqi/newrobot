@@ -97,6 +97,7 @@ ament_target_dependencies(odom_to_tf_broadcaster
         rclcpp
         tf2_ros
         nav_msgs
+        std_msgs
 )
 
 #==========================>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>

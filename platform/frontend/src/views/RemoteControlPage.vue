@@ -192,6 +192,8 @@ const expectedSpeedText = computed(() => {
 })
 const taskId = computed(() => status.value?.task_execution_id || liveStatus.value?.task_execution_id || '')
 const localizationSourceLabels = {
+  body_fused: '本体 IMU 多源融合',
+  body_imu_ins: '本体独立惯导',
   ndt_imu: 'NDT + IMU',
   rtk_imu: 'RTK + IMU',
   imu_odom_bridge: 'IMU + 里程计兜底',

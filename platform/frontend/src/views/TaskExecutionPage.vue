@@ -74,6 +74,8 @@ const obstacleStageInfo = computed(() => {
   if (!payload || ['CLEAR_CONFIRMED', 'RESUMED'].includes(payload.stage)) return null
   const attempt = Number(payload.recovery_attempt || 0)
   const labels = {
+    body_fused: '本体 IMU 多源融合',
+    body_imu_ins: '本体独立惯导',
     DETECTED_STOP: ['发现障碍物，已停车', '正在等待局部规划绕行'],
     WAITING_PROGRESS: ['发现障碍物，已停车', '连续无进展后将进行受限恢复'],
     RECOVERY_ATTEMPT: [`正在进行第 ${attempt}/3 次后退绕行`, payload.action_result?.success === true ? '动作完成，正在重新规划当前航点' : (payload.action_result?.reason || '动作执行中')],
@@ -436,6 +438,9 @@ function localizationSourceLabel(source) {
 function localizationDecisionBasis(quality = {}) {
   const decision = quality.decision || {}
   const source = decision.active_source || ''
+  if (source === 'body_fused') {
+    return `${decision.phase || '等待'} · ${String(decision.selected_anchor || '无定位源').toUpperCase()} · ${decision.reason || '正常'}`
+  }
   const preferred = String(decision.preferred_source || 'ndt').toLowerCase()
   const correctionPolicy = String(decision.correction_policy || preferred).toUpperCase()
   const rtkUsable = decision.rtk_usable === true
@@ -492,6 +497,7 @@ function localizationDecisionBasis(quality = {}) {
 
 function localizationDecisionTone(decision = {}) {
   const source = decision.active_source || ''
+  if (source === 'body_fused') return decision.ready ? 'ok' : 'bad'
   if (['ndt_imu', 'rtk_imu'].includes(source)) return 'ok'
   if (source === 'lio_imu') {
     return decision.lio_healthy === true
@@ -514,6 +520,15 @@ function localizationDebugItems() {
     ['地图一致', mapMatch ? '是' : `否：页面 ${mapData.value?.id || '—'} / 机器人 ${status.map_id || '—'}`, mapMatch ? 'ok' : 'bad'],
     ['定位状态', status.localization_status || 'unknown', status.localization_status === 'normal' ? 'ok' : 'bad'],
     ['当前定位决策', localizationSourceLabel(decision.active_source), localizationDecisionTone(decision)],
+    ...(decision.navigation_strategy === 'imu_waypoint_auto' ? [
+      ['导航阶段', ({ initializing: '初始化', cruise: 'IMU 巡航', approach: '选源', coarse_approach: '粗靠近', fine_stop: '融合精停', reached: '已到点', safe_hold: '停车等待' })[decision.phase] || decision.phase || '—', decision.ready ? 'ok' : 'warn'],
+      ['最佳定位源', String(decision.selected_anchor || '—').toUpperCase(), 'idle'],
+      ['融合定位源', (decision.fused_sources || []).map(source => source.toUpperCase()).join(' + ') || '—', 'idle'],
+      ...['rtk', 'lio', 'real'].map(source => {
+        const health = decision.source_health?.[source] || {}
+        return [source.toUpperCase(), health.ready ? '可用' : (health.reason || '无数据'), health.ready ? 'ok' : 'warn']
+      }),
+    ] : []),
     ['当前决策依据', localizationDecisionBasis(quality), localizationDecisionTone(decision)],
     ['绝对定位确认', decision.absolute_stable ? `稳定（${Number(decision.absolute_stable_samples || 0)}帧）` : `等待（${Number(decision.absolute_stable_samples || 0)}帧）`, decision.absolute_stable ? 'ok' : 'warn'],
     ['航点定位校正方式', String(decision.correction_policy || decision.preferred_source || 'ndt').toUpperCase(), 'idle'],

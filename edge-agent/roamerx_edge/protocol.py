@@ -233,6 +233,8 @@ def validate_command(envelope: MessageEnvelope) -> None:
                 if isinstance(dwell_seconds, bool) or not isinstance(dwell_seconds, (int, float)) or not 0 <= dwell_seconds <= 3600:
                     raise ProtocolError("INVALID_MESSAGE", "waypoint dwell_seconds must be between 0 and 3600")
         route_global_controller = str(route.get("global_controller") or "theta_star").lower()
+        if route.get("navigation_strategy", "legacy") not in {"legacy", "imu_waypoint_auto"}:
+            raise ProtocolError("INVALID_MESSAGE", "unsupported route navigation_strategy")
         if route_global_controller not in {"theta_star", "navfn", "smac_hybrid"}:
             raise ProtocolError(
                 "INVALID_MESSAGE",

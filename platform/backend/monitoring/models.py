@@ -862,6 +862,10 @@ class PatrolRoute(BaseTimestampModel):
         verbose_name="全局控制器",
     )
     record_rosbag = models.BooleanField(default=False, verbose_name="录制导航调试包")
+    navigation_strategy = models.CharField(
+        max_length=32, default="legacy",
+        choices=[("legacy", "现有策略"), ("imu_waypoint_auto", "IMU 航点多源定位")],
+    )
 
     class Meta:
         verbose_name = "巡逻路线"

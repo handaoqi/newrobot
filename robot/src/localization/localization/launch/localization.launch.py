@@ -32,6 +32,10 @@ def generate_launch_description():
             output='screen',
         ),
         IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(
+                get_package_share_directory('roamerx_navigation_fusion'), 'launch', 'navigation_fusion.launch.py')),
+        ),
+        IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
                 os.path.join(slam_dir, 'launch', 'lio_odometry.launch.py')),
         ),

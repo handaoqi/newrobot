@@ -66,6 +66,22 @@ class TaskExecutionTests(TestCase):
         execution.refresh_from_db()
         self.assertEqual(execution.route_snapshot["waypoints"][0]["x"], 1.0)
 
+    def test_route_navigation_strategy_is_opt_in_and_snapshotted(self):
+        self.assertEqual(self.route.navigation_strategy, 'legacy')
+        self.route.navigation_strategy = 'imu_waypoint_auto'
+        self.route.save(update_fields=['navigation_strategy'])
+        execution = TaskExecutionService.create_execution(self.task, self.user)
+        self.assertEqual(execution.route_snapshot['navigation_strategy'], 'imu_waypoint_auto')
+        self.route.navigation_strategy = 'legacy'
+        self.route.save(update_fields=['navigation_strategy'])
+        execution.refresh_from_db()
+        self.assertEqual(execution.route_snapshot['navigation_strategy'], 'imu_waypoint_auto')
+
+    def test_route_serializer_rejects_unknown_navigation_strategy(self):
+        serializer = PatrolRouteSerializer(self.route, data={'navigation_strategy': 'rtk_with_lio'}, partial=True)
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('navigation_strategy', serializer.errors)
+
     def test_route_snapshot_preserves_waypoint_speech_template(self):
         category, _ = SpeechCategory.objects.get_or_create(name="巡检智能播报")
         template = SpeechTemplate.objects.create(name="到点提醒", text="已到达巡检点", category=category)

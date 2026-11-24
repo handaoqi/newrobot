@@ -249,6 +249,7 @@ def build_route_snapshot(route: PatrolRoute) -> dict[str, Any]:
         # turn an outdoor RTK map into an indoor/local-only startup.
         "scene_scope": map_data.scene_scope or getattr(route, "scene_scope", "") or "indoor",
         "global_controller": _normalize_global_controller(getattr(route, "global_controller", "")),
+        "navigation_strategy": getattr(route, "navigation_strategy", "legacy"),
         "waypoints": normalize_waypoints(route),
     }
     try:

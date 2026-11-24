@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
+from .visual_companion import VisualMappingCompanion
 
 LOGGER = logging.getLogger(__name__)
 
@@ -176,6 +177,7 @@ class MappingAdapter:
         self.config = config
         self.media_client = media_client
         self.map_dir = Path(config.map_dir).expanduser()
+        self._visual_companion = VisualMappingCompanion(self.map_dir)
         self.session: MappingSession | None = None
         self._slam_process: subprocess.Popen | None = None
         self._slam_log_handle = None
@@ -1239,6 +1241,7 @@ class MappingAdapter:
                 "state": recovered_state,
                 "map_dir": str(self.map_dir),
                 "active_map_dir": str(latest_session_dir or self.map_dir),
+                "visual_localization": self._visual_companion.status(),
                 "latest_session_dir": str(latest_session_dir) if latest_session_dir else None,
                 "process_alive": process_alive,
                 "slam_pids": self._find_slam_process_pids(),
@@ -1292,6 +1295,7 @@ class MappingAdapter:
             "updated_at": self.session.updated_at,
             "map_dir": str(self.map_dir),
             "active_map_dir": str(latest_session_dir or self.map_dir),
+            "visual_localization": self._visual_companion.status(),
             "latest_session_dir": str(latest_session_dir) if latest_session_dir else None,
             "process_alive": process_alive,
             "slam_process_alive": process_alive,
@@ -1431,6 +1435,7 @@ class MappingAdapter:
 
     def _cleanup(self) -> None:
         """Kill orphaned SLAM process and reset session state."""
+        self._visual_companion.stop()
         self._stop_rosbag()
         self._stop_slam_process()
         # ``stop`` leaves a valid ENU origin on disk.  That is useful only
@@ -2738,10 +2743,13 @@ class MappingAdapter:
         trace_path = self._generate_mapping_trace(base, filtered_base)
         preview_path = self._generate_map_preview(filtered_base)
         version = time.strftime("%Y%m%d-%H%M%S")
+        self._visual_companion.attach(base, version)
         package_path = self.map_dir / f"map_package_{version}.zip"
         # Keep the ENU-to-map transform with the map package. Without this
         # file, an uploaded map cannot use RTK for initialization or fusion.
         upload_files = [
+            "visual/manifest.json",
+            "visual/rtabmap.db",
             "map.yaml",
             "map.pgm",
             "map.pcd",
@@ -3042,6 +3050,10 @@ class MappingAdapter:
     def _set_state(self, state: str) -> None:
         if not self.session:
             return
+        if state == 'mapping':
+            self._visual_companion.start(self.session.session_id)
+        elif state in {'saving', 'cancelled', 'exited', 'failed'}:
+            self._visual_companion.stop()
         with self._state_lock:
             self.session.state = state
             self.session.updated_at = now_iso()

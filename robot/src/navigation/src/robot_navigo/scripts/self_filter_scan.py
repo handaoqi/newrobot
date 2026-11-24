@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import math
+import json
 import time
 
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
+from std_msgs.msg import Bool, String
+from rclpy.qos import DurabilityPolicy, QoSProfile
 
 
 def scan_end_stamp(
@@ -57,15 +60,29 @@ class SelfFilterScan(Node):
             LaserScan, "scan_in", self._on_scan, qos_profile_sensor_data
         )
         self._warned_frame = False
+        self._automatic = False
+        self._clock_mapping = {}
+        self.create_subscription(Bool, '/navigation/automatic_active',
+            lambda message: setattr(self, '_automatic', message.data),
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_subscription(String, '/navigation/clock_mapping', self._on_clock_mapping, 10)
         self.get_logger().info(
             f"self filter active: {self._x_min:.2f}<=x<={self._x_max:.2f}, "
             f"{self._y_min:.2f}<=y<={self._y_max:.2f} in base_link, "
             f"stamp_at_scan_end={self._stamp_at_scan_end}"
         )
 
+    def _on_clock_mapping(self, message):
+        try:
+            self._clock_mapping = json.loads(message.data)
+        except (ValueError, TypeError):
+            self._clock_mapping = {}
+
     def _on_scan(self, scan: LaserScan) -> None:
         processing_started_at = time.perf_counter()
         if scan.header.frame_id != "base_link":
+            if self._automatic:
+                return
             if not self._warned_frame:
                 self.get_logger().warning(
                     "expected base_link scan, received %s; self filtering disabled",
@@ -90,10 +107,22 @@ class SelfFilterScan(Node):
         filtered = LaserScan()
         filtered.header.frame_id = scan.header.frame_id
         filtered.header.stamp = scan.header.stamp
+        if self._automatic:
+            mapping = self._clock_mapping
+            try:
+                if (mapping.get('valid') is not True or not 0 <= mapping['error'] <= .005
+                        or not 0 <= time.time()-mapping['updated'] <= 5):
+                    return
+                stamp = scan.header.stamp.sec+scan.header.stamp.nanosec*1e-9+mapping['offsets']['rk_tai']
+                if not -.005 <= time.time()-stamp <= .3:
+                    return
+                filtered.header.stamp.sec, filtered.header.stamp.nanosec = divmod(round(stamp*1e9), 10**9)
+            except (KeyError, TypeError, ValueError):
+                return
         if self._stamp_at_scan_end and scan.scan_time > 0.0:
             seconds, nanoseconds = scan_end_stamp(
-                scan.header.stamp.sec,
-                scan.header.stamp.nanosec,
+                filtered.header.stamp.sec,
+                filtered.header.stamp.nanosec,
                 scan.scan_time,
             )
             filtered.header.stamp.sec = seconds

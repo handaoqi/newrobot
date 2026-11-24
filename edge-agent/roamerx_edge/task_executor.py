@@ -25,7 +25,7 @@ from .localization_recovery import select_recovery_seed
 from .recovery_arbiter import RecoveryArbiter
 from .leg_profile import LegProfile
 from .navigation_speed import navigation_speed_profile, normalize_navigation_speed_level
-from .navigation_source import body_inertial_source_ready
+from .navigation_source import automatic_source_ready, body_inertial_source_ready
 from .waypoint_actions import WaypointActionRegistry
 
 
@@ -122,7 +122,7 @@ CRUISE_WATCH_FAULT_FRAMES = 2
 # Live Nav2 goals keep one continuous pose source. A source change mid-goal
 # must stop, check the jump, reset the controller, then replan. Jumps beyond
 # the existing 1 m / 30° absolute gates are treated as localization loss.
-CONTINUOUS_NAV_SOURCES = frozenset({"lio_imu", "rtk_imu", "ndt_imu"})
+CONTINUOUS_NAV_SOURCES = frozenset({"lio_imu", "rtk_imu", "ndt_imu", "body_fused"})
 SOURCE_HANDOFF_REPLAN_MAX_YAW_RAD = 30.0 * pi / 180.0
 # Outdoor reverse-start skip also requires LIO and fixed RTK to agree this close.
 REVERSE_SKIP_LIO_RTK_DRIFT_M = 0.50
@@ -336,6 +336,7 @@ class TaskContext:
     loop_total: int = 1
     loop_base_waypoints: list[dict] | None = None
     trace_id: str = ""
+    navigation_status: dict | None = None
     post_arrival_waypoint_index: int | None = None
     post_arrival_stage: str = ""
     arrival_side_effects_started: bool = False
@@ -915,7 +916,9 @@ class TaskExecutor:
     def _arm_live_goal_source(self) -> None:
         decision = self._localization_decision()
         source = str(decision.get("active_source") or "")
-        self._cruise_active_source = source if source in CONTINUOUS_NAV_SOURCES else None
+        self._cruise_active_source = (
+            f"body_fused:{decision.get('selected_anchor', '')}" if source == 'body_fused' else
+            source if source in CONTINUOUS_NAV_SOURCES else None)
         pose = self.navigation.latest_pose() if self.navigation else None
         self._cruise_last_pose_xyyaw = self._pose_xy_yaw(pose)
 
@@ -928,13 +931,15 @@ class TaskExecutor:
     def _live_goal_source_switch_reason(self) -> str | None:
         decision = self._localization_decision()
         source = str(decision.get("active_source") or "")
+        if source == 'body_fused':
+            source = f"body_fused:{decision.get('selected_anchor', '')}"
         if self._cruise_active_source is None:
-            if source in CONTINUOUS_NAV_SOURCES:
+            if source.split(':')[0] in CONTINUOUS_NAV_SOURCES:
                 self._cruise_active_source = source
             return None
         if source == self._cruise_active_source:
             return None
-        if source not in CONTINUOUS_NAV_SOURCES:
+        if source.split(':')[0] not in CONTINUOUS_NAV_SOURCES:
             return None
         return f"source_{self._cruise_active_source}_to_{source}"
 
@@ -1007,6 +1012,8 @@ class TaskExecutor:
         must park the dog for relocalization.
         """
         decision = self._localization_decision()
+        if self._automatic_navigation_enabled():
+            return None if automatic_source_ready(decision) else 'automatic_navigation_unavailable'
         if bool(decision.get("lio_motion_anomaly")):
             return "lio_motion_anomaly"
         if bool(decision.get("lio_large_absolute_disagreement")):
@@ -1034,6 +1041,13 @@ class TaskExecutor:
         with self._lock:
             if not self._cruise_watch_should_run_locked():
                 return
+            if self._automatic_navigation_enabled():
+                decision=self._localization_decision()
+                status={key: decision.get(key) for key in (
+                    'phase', 'selected_anchor', 'fused_sources', 'reason', 'generation', 'map_version')}
+                if status != self.context.navigation_status:
+                    self.context.navigation_status=status
+                    self._persist()
             source_switch = self._live_goal_source_switch_reason()
             if source_switch:
                 pass
@@ -2362,6 +2376,8 @@ class TaskExecutor:
         )
 
     def initialize_before_navigation(self) -> dict:
+        if self._automatic_navigation_enabled():
+            return self._initialize_automatic_navigation()
         readiness_started_at = now_iso()
         self._report_startup_localization_progress({
             "state": "running",
@@ -2760,6 +2776,8 @@ class TaskExecutor:
 
     def _initialize_before_navigation(self) -> dict:
         """Require a verified absolute pose before the first Nav2 goal."""
+        if self._automatic_navigation_enabled():
+            return self._initialize_automatic_navigation()
         self._startup_localization_reused_stable = False
         if not self.context or self.context.state not in {"accepted", "running"}:
             raise ProtocolError("TASK_CONTEXT_MISMATCH", "task context is missing")
@@ -3603,6 +3621,10 @@ class TaskExecutor:
         2. Face the next node.
         3. Cruise to that next node. Never send Nav2 back to an occupied click.
         """
+        if self._automatic_navigation_enabled():
+            points=self.context.route_snapshot.get('waypoints') or []
+            if 0 <= index < len(points):
+                self._update_automatic_policy(points[index], waypoint_index=index)
         if (
             self.context
             and getattr(self.context, "arrival_reapproach_waypoint_index", None)
@@ -3948,7 +3970,60 @@ class TaskExecutor:
             return float(waypoint.get("yaw") or 0.0)
         return atan2(dy, dx)
 
+    def _automatic_navigation_enabled(self) -> bool:
+        context = getattr(self, 'context', None)
+        return bool(context and (getattr(context, 'route_snapshot', None) or {}).get('navigation_strategy') == 'imu_waypoint_auto')
+
+    def _update_automatic_policy(self, waypoint: dict | None = None, phase: str = 'moving',
+                                 waypoint_index: int | None = None) -> None:
+        setter = getattr(self.navigation, 'set_automatic_navigation_policy', None)
+        if not callable(setter):
+            return
+        if not self._automatic_navigation_enabled():
+            setter({'strategy': 'legacy', 'enabled': False})
+            return
+        context = self.context
+        index = context.current_waypoint_index if waypoint_index is None else waypoint_index
+        points = context.route_snapshot.get('waypoints') or []
+        waypoint = waypoint or (points[index] if 0 <= index < len(points) else {})
+        if waypoint_index is None and waypoint in points:
+            index = points.index(waypoint)
+        map_info = context.route_snapshot.get('map') or {}
+        if self._segments and 0 <= context.current_segment_index < len(self._segments):
+            map_info = self._segments[context.current_segment_index].submap
+        directory = Path(map_info.get('local_map_dir') or '/home/dogrobot/runtime/nx-edge/data/jszr/map')
+        if (directory/'map.pcd').exists():
+            directory = (directory/'map.pcd').resolve().parent
+        setter(dict(strategy='imu_waypoint_auto',
+                    enabled=context.state in {'accepted', 'running', 'paused', 'resuming', 'interrupted'},
+                    task_id=context.task_execution_id, map_version=str(map_info.get('map_version') or ''),
+                    map_dir=str(directory), waypoint_id=str(waypoint.get('waypoint_id') or index),
+                    target_x=float(waypoint.get('x', 0)), target_y=float(waypoint.get('y', 0)),
+                    target_yaw=float(waypoint.get('yaw') or 0), require_yaw=bool(waypoint.get('require_yaw', False)),
+                    stop=str(waypoint.get('arrival_policy') or '') != 'pass_through',
+                    docking=self._is_docking_task() and waypoint.get('arrival_policy') == 'dock',
+                    phase=phase, lease_seconds=1.5))
+
+    def _initialize_automatic_navigation(self) -> dict:
+        self._prepare_map_set_for_current_waypoint()
+        self._update_automatic_policy()
+        prepare = getattr(self.navigation, 'prepare_automatic_navigation', None)
+        if not callable(prepare):
+            raise ProtocolError('AUTO_NAVIGATION_UNAVAILABLE', 'automatic navigation adapter is unavailable')
+        result = prepare(timeout_seconds=10.)
+        if not result.get('accepted'):
+            status = result.get('automatic_navigation') or {}
+            if status.get('reason') == 'waiting_map_anchor_with_heading':
+                self._progressive_startup_relocalize(self.context.route_snapshot.get('waypoints') or [])
+                result = prepare(timeout_seconds=15.)
+        if not result.get('accepted'):
+            raise ProtocolError('AUTO_NAVIGATION_NOT_READY', json.dumps(result, ensure_ascii=False))
+        return result
+
     def _set_localization_policy(self, waypoint: dict, phase: str) -> None:
+        if self._automatic_navigation_enabled():
+            self._update_automatic_policy(waypoint, phase)
+            return
         setter = getattr(self.navigation, "set_localization_policy", None)
         if not callable(setter):
             return
@@ -4009,6 +4084,11 @@ class TaskExecutor:
     def _start_waypoint_localization_correction(
         self, waypoint: dict, reached_index: int
     ) -> bool:
+        if self._automatic_navigation_enabled():
+            self._active_correction_transaction_id = None
+            self._active_correction_mode = None
+            self._update_automatic_policy(waypoint, 'stationary')
+            return True
         requester = getattr(self.navigation, "control_localization_correction", None)
         if not callable(requester):
             # Keep non-ROS test and simulation adapters compatible. Production
@@ -4379,6 +4459,14 @@ class TaskExecutor:
         Indoor stop policies also require a post-correction click check; only
         docking contact legs keep their dedicated final-pose gate.
         """
+        if self._automatic_navigation_enabled():
+            if self._arrival_policy(waypoint, reached_index) == 'pass_through':
+                return True
+            decision = self._localization_decision()
+            return bool(automatic_source_ready(decision, absolute=True)
+                        and decision.get('position_within_bound') is True
+                        and decision.get('task_id') == self.context.task_execution_id
+                        and decision.get('waypoint_id') == str(waypoint.get('waypoint_id') or reached_index))
         policy = self._arrival_policy(waypoint, reached_index)
         if policy == "pass_through":
             return True
@@ -4477,6 +4565,8 @@ class TaskExecutor:
 
     @staticmethod
     def _arrival_sample_marker(pose, decision: dict) -> str | None:
+        if decision.get('active_source') == 'body_fused':
+            return decision.get('last_observation_id')
         marker = getattr(pose, "sampled_at", None) if pose is not None else None
         if marker is None and isinstance(decision.get("localization"), dict):
             marker = decision["localization"].get("sampled_at")
@@ -4487,6 +4577,9 @@ class TaskExecutor:
     def _wait_for_arrival_pose_update(
         self, after_sampled_at: str | None, timeout_seconds: float
     ):
+        if self._automatic_navigation_enabled():
+            time.sleep(min(.05, max(0., timeout_seconds)))
+            return self.navigation.latest_pose() if self.navigation else None
         waiter = getattr(self.navigation, "wait_for_pose_update", None)
         if callable(waiter):
             try:
@@ -4523,6 +4616,8 @@ class TaskExecutor:
             if wait_for_update
             else max(0.5, required * ARRIVAL_CONFIRMATION_INTERVAL_SECONDS * 4)
         )
+        if self._automatic_navigation_enabled():
+            timeout=max(4., timeout)
         deadline = time.monotonic() + timeout
         initial_pose = self.navigation.latest_pose() if self.navigation else None
         initial_decision = self._localization_decision()
@@ -4550,6 +4645,8 @@ class TaskExecutor:
                 if xy_only
                 else self._arrival_pose_within_combined_tolerance(waypoint, reached_index)
             )
+            if self._automatic_navigation_enabled():
+                valid=bool(valid and decision.get('position_ready' if xy_only else 'arrival_ready'))
             if fresh:
                 fresh_frames += 1
             if fresh and valid:
@@ -4603,6 +4700,13 @@ class TaskExecutor:
         self, waypoint: dict, reached_index: int
     ) -> tuple[float, float | None]:
         policy = self._arrival_policy(waypoint, reached_index)
+        if self._automatic_navigation_enabled() and policy != 'pass_through':
+            decision=self._localization_decision()
+            xy_margin=2.448*float(decision.get('xy_sigma', 1e9))
+            yaw_margin=1.96*float(decision.get('yaw_sigma', 1e9))
+            tolerance=self.docking_goal_tolerance_m if policy == 'dock' else .15
+            return max(.01, tolerance-xy_margin), (
+                max(.01, 5*pi/180-yaw_margin) if waypoint.get('require_yaw') else None)
         if self._is_docking_task() and policy != "dock":
             # Staging points in a docking task are owned by the dedicated
             # docking sequence; only its final dock point gets the tight gate.
@@ -5412,6 +5516,10 @@ class TaskExecutor:
 
     def _outdoor_arrival_confirmed(self, index: int) -> bool:
         """True when this outdoor waypoint may be marked complete."""
+        if self._automatic_navigation_enabled():
+            decision = self._localization_decision()
+            return bool(automatic_source_ready(decision, absolute=True)
+                        and decision.get('arrival_ready') is True)
         if not self._outdoor_navigation_profile() or self._is_docking_task():
             return True
         if not self.context:
@@ -5845,6 +5953,19 @@ class TaskExecutor:
         deadline = time.monotonic() + max(0.0, float(timeout_seconds))
         while time.monotonic() <= deadline:
             decision = getter() or {}
+            if self._automatic_navigation_enabled():
+                if not automatic_source_ready(decision, absolute=True):
+                    return False
+                try:
+                    points=self.context.route_snapshot.get('waypoints') or []
+                    index=self.context.current_waypoint_index
+                    waypoint=points[index] if 0 <= index < len(points) else {}
+                    tolerance=.08 if self._is_docking_task() and waypoint.get('arrival_policy')=='dock' else .15
+                    return bool(0 <= float(decision['xy_sigma']) < tolerance/2.448
+                        and (not waypoint.get('require_yaw')
+                             or 0 <= float(decision['yaw_sigma']) < (5*pi/180)/1.96))
+                except (KeyError, TypeError, ValueError):
+                    return False
             if decision.get("active_source") == "body_imu_ins":
                 return body_inertial_source_ready(decision)
             if bool(decision.get("lio_motion_anomaly")):
@@ -7254,6 +7375,9 @@ class TaskExecutor:
                     reached_waypoint, reached_index
                 )
                 if not arrival_heading_completed and use_arrival_heading:
+                    arrival_heading_tolerance = (
+                        self._arrival_pose_tolerances(reached_waypoint, reached_index)[1]
+                        if self._automatic_navigation_enabled() else ARRIVAL_HEADING_ALIGN_RAD)
                     pose = self.navigation.latest_pose() if self.navigation else None
                     error = None
                     if pose is not None:
@@ -7264,7 +7388,7 @@ class TaskExecutor:
                             )
                         except (AttributeError, KeyError, TypeError, ValueError):
                             error = None
-                    if error is None or abs(error) > ARRIVAL_HEADING_ALIGN_RAD:
+                    if error is None or abs(error) > arrival_heading_tolerance:
                         attempts = int(self._arrival_convergence_attempts.get(reached_index, 0))
                         if attempts >= ARRIVAL_CONVERGENCE_MAX_ATTEMPTS:
                             self._emit_safe_hold(
@@ -7293,7 +7417,7 @@ class TaskExecutor:
                             profile_waypoint=reached_waypoint,
                             error_rad=error,
                             arrival_heading=True,
-                            tolerance_rad=ARRIVAL_HEADING_ALIGN_RAD,
+                            tolerance_rad=arrival_heading_tolerance,
                         ):
                             return
                     else:
@@ -7980,6 +8104,8 @@ class TaskExecutor:
         """Return explicit arrival semantics, with a safe legacy default."""
         waypoint = waypoint or {}
         value = str(waypoint.get("arrival_policy") or "").strip().lower()
+        if self._automatic_navigation_enabled() and value not in {'pass_through', 'dock'}:
+            return 'precision'
         if value in {"pass_through", "stop_and_confirm", "precision", "dock"}:
             return value
         if index is not None and self._is_last_route_waypoint(index):
@@ -8815,6 +8941,14 @@ class TaskExecutor:
     def _persist(self) -> None:
         if not self.context:
             return
+        if self._automatic_navigation_enabled():
+            decision = self._localization_decision()
+            if decision.get('active_source') == 'body_fused':
+                self.context.navigation_status = {key: decision.get(key) for key in (
+                    'phase', 'selected_anchor', 'fused_sources', 'reason', 'generation', 'map_version')}
+            self._update_automatic_policy(phase='stationary' if self.context.post_arrival_stage else 'moving')
+        else:
+            self._update_automatic_policy()
         try:
             self.store.save_task_context(self.context.__dict__)
         except sqlite3.ProgrammingError:

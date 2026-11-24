@@ -390,6 +390,11 @@ start_recording() {
     read -r -a extra_topics <<<"${ROSBAG_EXTRA_TOPICS}"
     topics+=("${extra_topics[@]}")
   fi
+  if [ -f "${ROAMERX_CAMERA_CALIBRATION:-/home/dogrobot/runtime/nx-edge/conf/camera-extrinsic.json}" ]; then
+    topics+=(/camera/color/image_raw /camera/color/camera_info
+      /camera/aligned_depth_to_color/image_raw /camera/aligned_depth_to_color/camera_info
+      /real/odom /real/odom_info /real/info /imu/body /navigation/clock_mapping)
+  fi
 
   # Only mcap reads this file; passing it with -s sqlite3 makes rosbag2 abort.
   local -a storage_args=(-s "${ROSBAG_STORAGE}")

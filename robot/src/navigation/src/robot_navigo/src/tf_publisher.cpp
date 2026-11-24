@@ -4,6 +4,7 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <string>
+#include <std_msgs/msg/bool.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 
 class OdomToTFBroadcaster : public rclcpp::Node
@@ -24,6 +25,22 @@ public:
         odom_subscription_ = this->create_subscription<nav_msgs::msg::Odometry>(
             input_odom_topic_, 10, std::bind(&OdomToTFBroadcaster::odom_callback, this, std::placeholders::_1));
         odom_publisher_ = this->create_publisher<nav_msgs::msg::Odometry>(output_odom_topic_, 10);
+        automatic_ready_pub_ = create_publisher<std_msgs::msg::Bool>("/navigation/automatic_tf_ready", 10);
+        automatic_subscription_ = create_subscription<std_msgs::msg::Bool>(
+            "/navigation/automatic_active", rclcpp::QoS(1).transient_local(),
+            [this](std_msgs::msg::Bool::ConstSharedPtr mode) {
+                if (automatic_ != mode->data) {
+                    transition_after_ = have_last_tf_ ? last_tf_stamp_ : get_clock()->now();
+                    have_last_pose_ = false;
+                    automatic_ = mode->data;
+                    pending_global_.reset();
+                }
+            });
+        local_subscription_ = create_subscription<nav_msgs::msg::Odometry>(
+            "/odom/navigation_local", 20, [this](nav_msgs::msg::Odometry::ConstSharedPtr local) {
+                local_ = local;
+                publishAutomaticPair();
+            });
 
         RCLCPP_INFO(this->get_logger(),
                     "Odom to TF Broadcaster started, input=%s, output=%s, frames=%s->%s, publish_map_to_odom=%s, use_current_time=%s",
@@ -120,6 +137,11 @@ private:
 
     void odom_callback(const nav_msgs::msg::Odometry::SharedPtr msg)
     {
+        if (automatic_) {
+            pending_global_ = msg;
+            publishAutomaticPair();
+            return;
+        }
         const auto msg_stamp = rclcpp::Time(msg->header.stamp, this->get_clock()->get_clock_type());
         const auto now_stamp = this->get_clock()->now();
         const bool have_msg_stamp = msg_stamp.nanoseconds() > 0;
@@ -144,8 +166,56 @@ private:
         }
     }
 
+    void publishAutomaticPair()
+    {
+        if (!automatic_ || !local_ || !pending_global_) return;
+        if (rclcpp::Time(local_->header.stamp) != rclcpp::Time(pending_global_->header.stamp)) return;
+        const auto stamp = rclcpp::Time(local_->header.stamp, get_clock()->get_clock_type());
+        if ((get_clock()->now()-stamp).seconds() > .2) return;
+        if (stamp < transition_after_) {
+            std_msgs::msg::Bool ready;
+            ready.data = false;
+            automatic_ready_pub_->publish(ready);
+            return;
+        }
+        auto odom = *local_;
+        odom.header.frame_id = output_odom_frame_;
+        odom.child_frame_id = output_base_frame_;
+        odom.pose.pose.position.z = 0;
+        odom.pose.pose.orientation = yawOnly(odom.pose.pose.orientation);
+        // Preserve the estimator's physical velocity through map corrections.
+        odom.twist = pending_global_->twist;
+        odom_publisher_->publish(odom);
+        const bool legacy_map = publish_map_to_odom_;
+        publish_map_to_odom_ = false;
+        sendPlanarTransforms(stamp, odom);
+        publish_map_to_odom_ = legacy_map;
+        const double angle = yawFromQuat(pending_global_->pose.pose.orientation)-yawFromQuat(odom.pose.pose.orientation);
+        geometry_msgs::msg::TransformStamped transform;
+        transform.header.stamp = stamp;
+        transform.header.frame_id = "map";
+        transform.child_frame_id = output_odom_frame_;
+        transform.transform.translation.x = pending_global_->pose.pose.position.x-
+            std::cos(angle)*odom.pose.pose.position.x+std::sin(angle)*odom.pose.pose.position.y;
+        transform.transform.translation.y = pending_global_->pose.pose.position.y-
+            std::sin(angle)*odom.pose.pose.position.x-std::cos(angle)*odom.pose.pose.position.y;
+        transform.transform.rotation.z = std::sin(angle/2);
+        transform.transform.rotation.w = std::cos(angle/2);
+        tf_broadcaster_->sendTransform(transform);
+        std_msgs::msg::Bool ready;
+        ready.data = true;
+        automatic_ready_pub_->publish(ready);
+        pending_global_.reset();
+    }
+
     std::shared_ptr<tf2_ros::TransformBroadcaster>           tf_broadcaster_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_subscription_;
+    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr local_subscription_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr automatic_subscription_;
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr automatic_ready_pub_;
+    nav_msgs::msg::Odometry::ConstSharedPtr local_, pending_global_;
+    bool automatic_ = false;
+    rclcpp::Time transition_after_{0, 0, RCL_ROS_TIME};
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_publisher_;
     std::string input_odom_topic_;
     std::string output_odom_topic_;

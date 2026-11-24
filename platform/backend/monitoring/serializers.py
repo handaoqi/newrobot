@@ -1093,6 +1093,7 @@ class PatrolRouteSerializer(serializers.ModelSerializer):
             "scene_scope",
             "global_controller",
             "record_rosbag",
+            "navigation_strategy",
             "created_at",
             "updated_at",
         ]
@@ -1292,7 +1293,7 @@ class PatrolRouteSummarySerializer(PatrolRouteSerializer):
         fields = [
             "id", "name", "map_data", "map_name", "map_set", "map_set_name", "robot",
             "robot_name", "robot_code", "waypoint_count", "description", "scene_scope", "global_controller",
-            "record_rosbag", "latest_execution", "created_at", "updated_at",
+            "record_rosbag", "navigation_strategy", "latest_execution", "created_at", "updated_at",
         ]
 
     def get_waypoint_count(self, obj):

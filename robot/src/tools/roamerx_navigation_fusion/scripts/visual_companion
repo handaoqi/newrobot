@@ -1,0 +1,3 @@
+#!/usr/bin/env python3
+from roamerx_navigation_fusion.visual_companion import main
+main()

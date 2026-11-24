@@ -4,9 +4,10 @@ import threading
 
 import pytest
 
-from roamerx_edge.navigation_source import body_inertial_source_ready
+from roamerx_edge.navigation_source import automatic_source_ready, body_inertial_source_ready
 from roamerx_edge.ros_adapter import RosAdapter
 from roamerx_edge.task_executor import TaskExecutor
+from roamerx_edge.local_store import LocalStore
 
 
 def decision():
@@ -15,6 +16,75 @@ def decision():
             'body_imu_sample_age_seconds': 0.01, 'sample_age_seconds': 0.01,
             'body_imu_reported_at_unix': time.time(),
             'absolute_stable': False}
+
+
+def automatic_decision():
+    return dict(active_source='body_fused', navigation_strategy='imu_waypoint_auto', ready=True,
+                reported_at_unix=time.time(), sample_age_seconds=.01, anchor_age_seconds=.1,
+                absolute_stable=True, arrival_ready=True, position_ready=True, position_within_bound=True,
+                task_id='t1', waypoint_id='0', last_observation_id='rtk:1')
+
+
+def test_automatic_phase_survives_edge_restart_without_resetting_arrival_budget(tmp_path):
+    path=str(tmp_path/'edge.db')
+    store=LocalStore(path)
+    context=dict(task_execution_id='t1', state='paused', state_version=3,
+        route_snapshot={'navigation_strategy':'imu_waypoint_auto'},
+        navigation_status={'phase':'fine_stop','selected_anchor':'rtk'}, arrival_reapproach_attempts=1)
+    store.save_task_context(context)
+    store.close()
+    restored=LocalStore(path)
+    snapshot=restored.load_active_task_context()
+    assert snapshot['navigation_status']==context['navigation_status']
+    assert snapshot['arrival_reapproach_attempts']==1
+    restored.close()
+
+
+def test_automatic_source_requires_fresh_external_anchor_for_final_arrival():
+    source=automatic_decision()
+    assert automatic_source_ready(source, absolute=True)
+    source.update(absolute_stable=False, anchor_age_seconds=1.)
+    assert automatic_source_ready(source)
+    assert not automatic_source_ready(source, absolute=True)
+    source['reported_at_unix']-=2
+    assert not automatic_source_ready(source)
+
+
+def test_automatic_route_preserves_pass_through_and_docking():
+    executor=object.__new__(TaskExecutor)
+    executor.context=SimpleNamespace(route_snapshot={'navigation_strategy':'imu_waypoint_auto'}, task_execution_id='t1')
+    assert executor._arrival_policy({'arrival_policy':'pass_through'}) == 'pass_through'
+    assert executor._arrival_policy({'arrival_policy':'dock'}) == 'dock'
+    assert executor._arrival_policy({'arrival_policy':'stop_and_confirm'}) == 'precision'
+
+
+def test_automatic_arrival_cannot_use_a_body_only_prediction():
+    executor=object.__new__(TaskExecutor)
+    executor.context=SimpleNamespace(route_snapshot={'navigation_strategy':'imu_waypoint_auto'}, task_execution_id='t1')
+    source=automatic_decision()
+    executor.navigation=SimpleNamespace(localization_decision=lambda:source)
+    assert executor._arrival_within_tolerance({},0)
+    source['anchor_age_seconds']=1
+    source['absolute_stable']=False
+    assert not executor._arrival_within_tolerance({},0)
+
+
+def test_automatic_position_and_heading_confirmations_are_separate():
+    executor=object.__new__(TaskExecutor)
+    executor.context=SimpleNamespace(route_snapshot={'navigation_strategy':'imu_waypoint_auto'}, task_execution_id='t1')
+    source=automatic_decision()
+    source['arrival_ready']=False
+    executor.navigation=SimpleNamespace(localization_decision=lambda: source)
+    assert executor._arrival_within_tolerance({},0)
+    source['waypoint_id']='previous-point'
+    assert not executor._arrival_within_tolerance({},0)
+
+
+def test_fresh_body_predictions_do_not_count_as_new_external_observations():
+    source=automatic_decision()
+    first=TaskExecutor._arrival_sample_marker(SimpleNamespace(sampled_at='body-1'), source)
+    second=TaskExecutor._arrival_sample_marker(SimpleNamespace(sampled_at='body-2'), source)
+    assert first==second=='rtk:1'
 
 
 @pytest.mark.parametrize('patch', [

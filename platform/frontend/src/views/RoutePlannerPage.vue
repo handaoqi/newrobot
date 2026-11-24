@@ -279,6 +279,7 @@ const routeForm = ref({
   description: '',
   scene_scope: 'indoor',
   record_rosbag: false,
+  navigation_strategy: 'legacy',
 })
 const allWaypointsExpanded = computed(() => (
   waypoints.value.length > 0
@@ -690,6 +691,7 @@ async function handleMapSelect(map) {
     description: '',
     scene_scope: map?.scene_scope || 'indoor',
     record_rosbag: false,
+    navigation_strategy: 'legacy',
   }
   refreshImageGeometry()
   refreshNavigationStatus()
@@ -1474,6 +1476,7 @@ function buildRoutePayload() {
     scene_scope: mapIsLocalOnly.value ? 'indoor' : (selectedMap.value.scene_scope || routeForm.value.scene_scope || 'indoor'),
     global_controller: DEFAULT_GLOBAL_CONTROLLER,
     record_rosbag: Boolean(routeForm.value.record_rosbag),
+    navigation_strategy: routeForm.value.navigation_strategy || 'legacy',
   }
 }
 
@@ -1646,6 +1649,7 @@ async function handleLoadRoute(route) {
   routeForm.value.map_set = hydratedRoute.map_set || null
   routeForm.value.scene_scope = hydratedRoute.scene_scope || routeMap?.scene_scope || 'indoor'
   routeForm.value.record_rosbag = Boolean(hydratedRoute.record_rosbag)
+  routeForm.value.navigation_strategy = hydratedRoute.navigation_strategy || 'legacy'
   if (mapChanged) clearInspectedMapPoints()
   await nextTick()
   const [, detailedMap] = await Promise.all([
@@ -2883,6 +2887,8 @@ function localizationQuality() {
 
 function localizationSourceLabel(source) {
   const labels = {
+    body_fused: '本体 IMU 多源融合',
+    body_imu_ins: '本体独立惯导',
     lio_imu: 'LIO + IMU',
     ndt_imu: 'NDT + IMU',
     rtk_imu: 'RTK + IMU',
@@ -3053,6 +3059,7 @@ function localizationDecisionBasis(quality = localizationQuality()) {
 
 function localizationDecisionTone(decision = {}) {
   const source = decision.active_source || ''
+  if (source === 'body_fused') return decision.ready ? 'ok' : 'bad'
   if (['ndt_imu', 'rtk_imu'].includes(source)) return 'ok'
   if (source === 'lio_imu') {
     return decision.lio_healthy === true
@@ -3711,6 +3718,13 @@ async function handleDeleteRoute(route) {
                     </div>
                   </div>
                 </div>
+                <label class="route-description-under-waypoints">
+                  <span>导航策略</span>
+                  <select v-model="routeForm.navigation_strategy" :disabled="drillRunning">
+                    <option value="legacy">现有策略</option>
+                    <option value="imu_waypoint_auto">IMU 航点多源定位</option>
+                  </select>
+                </label>
                 <label class="route-description-under-waypoints">
                   <span>描述</span>
                   <textarea v-model="routeForm.description" rows="2" placeholder="输入路线描述"></textarea>
@@ -4608,7 +4622,8 @@ async function handleDeleteRoute(route) {
   font-weight: 700;
 }
 
-.route-description-under-waypoints textarea {
+.route-description-under-waypoints textarea,
+.route-description-under-waypoints select {
   width: 100%;
   min-width: 0;
   max-width: 100%;
@@ -4621,6 +4636,12 @@ async function handleDeleteRoute(route) {
   font: inherit;
   font-weight: 400;
   resize: vertical;
+}
+
+.route-description-under-waypoints select {
+  min-height: 38px;
+  height: 38px;
+  resize: none;
 }
 
 .route-config-panel .empty-hint {
@@ -6963,6 +6984,7 @@ async function handleDeleteRoute(route) {
   .route-step-3 { grid-row: 5; }
   .route-keyframe-stack { grid-row: 6; }
   .route-timeline-column { grid-row: 7; }
+  .drill-timeline-panel.route-timeline-column { grid-column: 1; grid-row: 7; }
   .route-step-5 { grid-row: 8; }
 
   .route-step-3 {

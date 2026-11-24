@@ -11,7 +11,7 @@ from rclpy.qos import QoSProfile, DurabilityPolicy
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from nav_msgs.msg import Odometry
 from robots_dog_msgs.msg import Localization
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool
 
 from .source_alignment import apply_alignment, map_alignment, rotate_covariance
@@ -21,6 +21,9 @@ class NavigationSource(Node):
     def __init__(self):
         super().__init__('navigation_odometry_source')
         self.source = 'lio'
+        self.fused_pose = None
+        self.fused_time = self.automatic_status_time = 0.0
+        self.automatic_status = {}
         self.alignment = None
         self.lio_pose = self.body_pose = self.lio_info = self.manual_pose = None
         self.lio_time = self.body_time = self.info_time = self.manual_time = 0.0
@@ -37,6 +40,9 @@ class NavigationSource(Node):
         self.decision_pub = self.create_publisher(String, '/localization/decision', 10)
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.status_pub = self.create_publisher(String, '/navigation/odometry_source', qos)
+        self.automatic_active_pub = self.create_publisher(Bool, '/navigation/automatic_active', qos)
+        self.create_subscription(Odometry, '/odom/navigation_fused', self.receive_fused, 20)
+        self.create_subscription(String, '/navigation/automatic_status', self.receive_automatic_status, 10)
         self.create_subscription(Odometry, '/odom/lio_localization', self.receive_lio, 20)
         self.create_subscription(Localization, '/localization/lio_info', self.receive_info, 20)
         self.create_subscription(String, '/localization/lio_decision', self.receive_decision, 10)
@@ -44,6 +50,7 @@ class NavigationSource(Node):
         self.create_subscription(String, '/body_imu_navigation/status', self.receive_body_status, 10)
         self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.receive_initial_pose, 10)
         self.create_service(SetBool, '/navigation/select_body_imu', self.select_source)
+        self.create_service(SetBool, '/navigation/select_automatic', self.select_automatic)
         self.create_timer(0.1, self.watchdog)
         self.publish_status()
 
@@ -51,6 +58,52 @@ class NavigationSource(Node):
         self.lio_pose, self.lio_time = message, time.monotonic()
         if self.source == 'lio':
             self.odom_pub.publish(message)
+
+    def automatic_ready(self):
+        now = time.monotonic()
+        return bool(self.automatic_status.get('ready') is True
+                    and now-self.automatic_status_time <= .3
+                    and self.fused_pose is not None and now-self.fused_time <= .2)
+
+    def receive_automatic_status(self, message):
+        try:
+            status = json.loads(message.data)
+            if not isinstance(status, dict):
+                return
+            self.automatic_status = status
+            self.automatic_status_time = time.monotonic()
+        except (ValueError, TypeError):
+            return
+
+    def receive_fused(self, message):
+        self.fused_pose, self.fused_time = message, time.monotonic()
+        if self.source != 'automatic' or not self.automatic_ready():
+            return
+        self.odom_pub.publish(message)
+        info = Localization()
+        info.header = message.header
+        info.type, info.status, info.coord_type = 'body_fused', 3, 0
+        info.pos.x = message.pose.pose.position.x
+        info.pos.y = message.pose.pose.position.y
+        info.pos.z = message.pose.pose.position.z
+        q = message.pose.pose.orientation
+        info.rpy.z = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
+        info.vel, info.gyro = message.twist.twist.linear, message.twist.twist.angular
+        info.speed = math.hypot(info.vel.x, info.vel.y)
+        self.info_pub.publish(info)
+
+    def select_automatic(self, request, response):
+        if request.data:
+            if not self.automatic_ready():
+                response.message = 'Automatic navigation is not calibrated, synchronized or anchored'
+                return response
+            self.source = 'automatic'
+        else:
+            self.source = 'lio'
+        response.success = True
+        response.message = f'Navigation odometry source: {self.source}'
+        self.publish_status()
+        return response
 
     def receive_info(self, message):
         self.lio_info, self.info_time = message, time.monotonic()
@@ -170,11 +223,20 @@ class NavigationSource(Node):
             self.last_info = now
 
     def publish_status(self):
-        ready = self.selected_body_ready() if self.source == 'body_imu' else self.lio_ready()
+        ready = (self.automatic_ready() if self.source == 'automatic' else
+                 self.selected_body_ready() if self.source == 'body_imu' else self.lio_ready())
+        self.automatic_active_pub.publish(Bool(data=self.source == 'automatic'))
         self.status_pub.publish(String(data=json.dumps(
             {'source': self.source, 'ready': ready,
              'odometry_topic': '/odom/localization_odom',
              'body_imu_topic': '/odom/body_imu_ins', 'automatic_fallback': False})))
+        if self.source == 'automatic':
+            decision = dict(self.automatic_status)
+            decision.update(active_source='body_fused', continuous_source='body_fused',
+                            navigation_strategy='imu_waypoint_auto', policy_source_ready=ready,
+                            sample_age_seconds=time.monotonic()-self.fused_time,
+                            lio_motion_anomaly=False, correction_smoothing_active=False)
+            self.decision_pub.publish(String(data=json.dumps(decision)))
         if self.source == 'body_imu':
             # Inertial dead reckoning is not a new absolute map observation.
             decision = dict(self.lio_decision)
@@ -190,6 +252,12 @@ class NavigationSource(Node):
             self.decision_pub.publish(String(data=json.dumps(decision)))
 
     def watchdog(self):
+        if self.source == 'automatic' and not self.automatic_ready():
+            info = Localization()
+            info.header.frame_id = 'map'
+            info.header.stamp = self.get_clock().now().to_msg()
+            info.type, info.status = 'body_fused', 2
+            self.info_pub.publish(info)
         if self.source == 'body_imu' and not self.selected_body_ready():
             if time.monotonic()-self.body_time > 0.2:
                 self.selected_generation = None
