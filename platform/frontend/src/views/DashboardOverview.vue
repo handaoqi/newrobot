@@ -1157,7 +1157,7 @@ function handleVisibilityChange() {
           <div class="alert-skill-heading">
             <div>
               <strong>告警技能</strong>
-              <span>双音响同步播报，并应用高增益硬削波告警音效</span>
+              <span>双音响同步播报；NX扩音不可用时使用3588告警对讲音响</span>
             </div>
             <div class="alert-skill-badges">
               <span class="panel-badge">双音响</span>
@@ -1169,11 +1169,11 @@ function handleVisibilityChange() {
             <span><small>削波效果</small><strong>硬削波 55%</strong></span>
             <span><small>峰值保护</small><strong>98%</strong></span>
             <span :class="{ offline: !speaker3588Status?.online }">
-              <small>3588 音响</small>
+              <small>3588告警对讲音响</small>
               <strong>{{ speaker3588Status?.online ? `${speaker3588Status.volume_percent}%` : '离线' }}</strong>
             </span>
             <span :class="{ offline: !speakerNxStatus?.online }">
-              <small>NX 音响</small>
+              <small>NX扩音扬声器</small>
               <strong>{{ speakerNxStatus?.online ? `${speakerNxStatus.volume_percent}%` : '离线' }}</strong>
             </span>
           </div>
@@ -1203,7 +1203,7 @@ function handleVisibilityChange() {
                 <button
                   type="button"
                   class="primary-btn"
-                  :title="alertSkillHasUnsavedChanges(skill) ? '请先保存当前模板配置' : '在当前机器人上使用两个音响试播'"
+                  :title="alertSkillHasUnsavedChanges(skill) ? '请先保存当前模板配置' : '使用可用音响试播，NX扩音不可用时使用3588告警对讲音响'"
                   :disabled="!skill.template_id || !latestRobot?.id || Boolean(alertSkillSaving) || Boolean(alertSkillPreviewing) || alertSkillHasUnsavedChanges(skill)"
                   @click="previewBoundAlertSkill(skill)"
                 >

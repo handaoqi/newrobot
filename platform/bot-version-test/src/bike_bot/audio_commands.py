@@ -595,8 +595,9 @@ class AudioCommandClient:
             self._register_processes(cancel_event, [local_process])
 
             pidfile = shlex.quote(self._remote_pidfile())
+            # Keep the SSH channel open if setsid forks a new session leader.
             remote_command = (
-                f"setsid sh -c {shlex.quote(f'echo $$ > {pidfile}; exec python3 {shlex.quote(remote_helper)} --device {shlex.quote(remote_device)} --file {shlex.quote(remote_path)}')}"
+                f"setsid --wait sh -c {shlex.quote(f'echo $$ > {pidfile}; exec python3 {shlex.quote(remote_helper)} --device {shlex.quote(remote_device)} --file {shlex.quote(remote_path)}')}"
             )
             remote_stdin, remote_stdout, remote_stderr = client.exec_command(remote_command, timeout=130)
 
@@ -763,13 +764,12 @@ class AudioCommandClient:
     def _remote_audio_endpoints(self, client) -> tuple[str, str]:
         _, cards_stdout, _ = client.exec_command("cat /proc/asound/cards", timeout=5)
         cards = cards_stdout.read().decode("utf-8", errors="replace")
-        match = re.search(r"^\s*\d+\s+\[([^\]]+)\].*USB-Audio", cards, flags=re.MULTILINE)
         configured_device = self.config.audio_playback.remote_alsa_device
-        device = configured_device or (f"hw:CARD={match.group(1).strip()},DEV=0" if match else "")
+        device = configured_device if self._alsa_device_is_usb(configured_device, cards) else self._detect_usb_audio_device(cards)
         if not device:
             raise RuntimeError("3588 USB ALSA device is unavailable")
-        if configured_device and not self._alsa_device_is_usb(configured_device, cards):
-            raise RuntimeError(f"3588 configured USB ALSA device is unavailable: {configured_device}")
+        if configured_device and device != configured_device:
+            LOGGER.warning("3588 USB audio device changed from %s to %s", configured_device, device)
         _, sinks_stdout, _ = client.exec_command(self._pulse_command("pactl list short sinks"), timeout=5)
         sinks = [
             fields[1]
@@ -788,13 +788,13 @@ class AudioCommandClient:
         except Exception as exc:
             raise RuntimeError(f"NX ALSA device list is unavailable: {exc}") from exc
         configured_device = self.config.audio_playback.local_alsa_device
-        if configured_device:
-            if not self._alsa_device_is_usb(configured_device, cards):
-                raise RuntimeError(f"NX configured USB ALSA device is unavailable: {configured_device}")
+        if configured_device and self._alsa_device_is_usb(configured_device, cards):
             return configured_device
-        detected = self._detect_usb_audio_device()
+        detected = self._detect_usb_audio_device(cards)
         if not detected:
             raise RuntimeError("NX USB audio device is unavailable")
+        if configured_device:
+            LOGGER.warning("NX USB audio device changed from %s to %s", configured_device, detected)
         return detected
 
     @staticmethod
@@ -862,7 +862,7 @@ class AudioCommandClient:
         alert_mode: bool = False,
     ) -> str:
 
-        usb_device = self.config.audio_playback.local_alsa_device or self._detect_usb_audio_device()
+        usb_device = self._local_audio_endpoint()
         system_ffplay = Path("/usr/bin/ffplay")
         try:
             ffmpeg_executable = self._ffmpeg_executable()
@@ -1169,11 +1169,12 @@ class AudioCommandClient:
             client.close()
 
     @staticmethod
-    def _detect_usb_audio_device() -> str:
-        try:
-            cards = Path("/proc/asound/cards").read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            return ""
+    def _detect_usb_audio_device(cards: str | None = None) -> str:
+        if cards is None:
+            try:
+                cards = Path("/proc/asound/cards").read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                return ""
 
         match = re.search(r"^\s*\d+\s+\[([^\]]+)\].*USB-Audio", cards, flags=re.MULTILINE)
         if match:

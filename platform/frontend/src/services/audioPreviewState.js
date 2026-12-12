@@ -8,8 +8,8 @@ export function audioPreviewResultLabel(command) {
     )
   }
   const mode = command.response_payload?.playback_mode
-  if (mode === 'single_nx') return 'NX 单音响试播完成（3588不可用）'
-  if (mode === 'single_3588') return '3588 单音响试播完成（NX不可用）'
+  if (mode === 'single_nx') return 'NX扩音扬声器试播完成（3588不可用）'
+  if (mode === 'single_3588') return '3588告警对讲音响试播完成（NX扩音不可用）'
   return '双音响试播完成'
 }
 

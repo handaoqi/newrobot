@@ -16,14 +16,14 @@ test('polls until an NX-only preview finishes', async () => {
   })
 
   assert.deepEqual(calls, [[7, 20]])
-  assert.equal(audioPreviewResultLabel(result), 'NX 单音响试播完成（3588不可用）')
+  assert.equal(audioPreviewResultLabel(result), 'NX扩音扬声器试播完成（3588不可用）')
 })
 
 test('labels a 3588-only preview', () => {
   assert.equal(audioPreviewResultLabel({
     status: 'finished',
     response_payload: { playback_mode: 'single_3588' },
-  }), '3588 单音响试播完成（NX不可用）')
+  }), '3588告警对讲音响试播完成（NX扩音不可用）')
 })
 
 test('surfaces the device failure reason', () => {

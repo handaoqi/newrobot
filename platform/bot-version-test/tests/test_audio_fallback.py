@@ -25,6 +25,71 @@ class FakeRemoteClient:
         return None
 
 
+class AudioEndpointTests(unittest.TestCase):
+    cards = (
+        " 0 [rockchipdp0 ]: rockchip-dp0 - rockchip-dp0\n"
+        " 2 [Device     ]: USB-Audio - Audio Device\n"
+        "                  SD Audio Device at usb-fc880000.usb-1, high speed\n"
+    )
+
+    def make_client(self):
+        client = AudioCommandClient.__new__(AudioCommandClient)
+        client.config = SimpleNamespace(audio_playback=SimpleNamespace(
+            remote_host="3588", remote_temp_dir="/tmp", sync_enabled=True,
+            remote_alsa_device="hw:CARD=Audio,DEV=0", local_alsa_device="hw:CARD=OldDevice,DEV=0",
+            pulse_sink="alsa_output.usb-SD_Audio_Device_2502171729-00.analog-stereo", pulse_server="",
+        ))
+        remote = Mock()
+
+        def execute(command, **_kwargs):
+            output = self.cards if command == "cat /proc/asound/cards" else (
+                "9\talsa_output.usb-SD_Audio_Device_2502171729-00.analog-stereo\tmodule-alsa-card.c\n"
+            )
+            return None, Mock(read=Mock(return_value=output.encode())), None
+
+        remote.exec_command.side_effect = execute
+        client._connect_remote = Mock(return_value=remote)
+        return client, remote
+
+    def test_3588_renamed_card_is_detected_from_live_usb_devices(self):
+        client, remote = self.make_client()
+
+        device, sink = client._remote_audio_endpoints(remote)
+
+        self.assertEqual(device, "hw:CARD=Device,DEV=0")
+        self.assertEqual(sink, client.config.audio_playback.pulse_sink)
+
+    def test_nx_offline_does_not_block_3588_with_a_renamed_card(self):
+        client, _remote = self.make_client()
+        client._play_audio_remote = Mock(return_value="3588-player")
+        with patch("bike_bot.audio_commands.Path.read_text", return_value=" 0 [HDA ]: HDA - onboard\n"):
+            result = client._play_audio(Path("alert.wav"), threading.Event(), dual_output=True)
+
+        self.assertEqual(result.playback_mode, "single_3588")
+        self.assertEqual(result.active_outputs, ("3588",))
+        self.assertIn("nx", result.unavailable_outputs)
+        client._play_audio_remote.assert_called_once()
+
+    def test_nx_renamed_card_is_detected_from_live_usb_devices(self):
+        client, _remote = self.make_client()
+        with patch("bike_bot.audio_commands.Path.read_text", return_value=self.cards):
+            self.assertEqual(client._local_audio_endpoint(), "hw:CARD=Device,DEV=0")
+
+    def test_available_configured_usb_card_takes_precedence(self):
+        client, _remote = self.make_client()
+        client.config.audio_playback.local_alsa_device = "hw:CARD=Preferred,DEV=0"
+        cards = self.cards + " 3 [Preferred ]: USB-Audio - Preferred speaker\n"
+        with patch("bike_bot.audio_commands.Path.read_text", return_value=cards):
+            self.assertEqual(client._local_audio_endpoint(), "hw:CARD=Preferred,DEV=0")
+
+    def test_missing_usb_audio_never_selects_an_onboard_card(self):
+        client, _remote = self.make_client()
+        client.config.audio_playback.local_alsa_device = "hw:CARD=HDA,DEV=0"
+        with patch("bike_bot.audio_commands.Path.read_text", return_value=" 0 [HDA ]: HDA - onboard\n"):
+            with self.assertRaisesRegex(RuntimeError, "NX USB audio device is unavailable"):
+                client._local_audio_endpoint()
+
+
 class AudioFallbackTests(unittest.TestCase):
     def make_client(self) -> AudioCommandClient:
         client = AudioCommandClient.__new__(AudioCommandClient)
