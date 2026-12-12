@@ -1,0 +1,7 @@
+{
+  mode: "client",
+  connect: { endpoints: ["tcp/192.168.234.234:7447"] },
+  listen: { endpoints: ["tcp/localhost:0"] },
+  scouting: { multicast: { enabled: false } },
+  transport: { shared_memory: { enabled: false } },
+}

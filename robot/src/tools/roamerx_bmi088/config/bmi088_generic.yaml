@@ -1,0 +1,46 @@
+bmi088_publisher:
+  ros__parameters:
+    topic: /imu/bmi088
+    frame_id: bmi088_link
+    accel_device: iio:device0
+    gyro_device: iio:device2
+    # Hardware setup: accelerometer 6g/800 Hz, gyro 500 dps/1000 Hz.
+    publish_rate: 800.0
+
+    calibration:
+      source: generic_defaults
+      intrinsics_calibrated: false
+      temperature_calibrated: false
+      # SI units, before the correction matrix: m/s^2 and rad/s.
+      accel_bias: [0.0, 0.0, 0.0]
+      gyro_bias: [0.0, 0.0, 0.0]
+      # Row-major: output = matrix * (SI input - bias).
+      accel_matrix: [1.0, 0.0, 0.0,
+                     0.0, 1.0, 0.0,
+                     0.0, 0.0, 1.0]
+      gyro_matrix: [1.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0]
+
+    covariance:
+      # Initial tuning values, not measured noise or calibration accuracy.
+      accel_stddev: [0.1, 0.1, 0.1]      # m/s^2; variances = 0.01
+      gyro_stddev: [0.01, 0.01, 0.01]    # rad/s; variances = 0.0001
+
+    reference:
+      # Bosch datasheet rev. 1.9, typical at 25 C. Metadata only.
+      # Accelerometer noise density is specified at 3g in normal mode.
+      temperature_c: 25.0
+      accel_noise_density_ug_sqrt_hz: [160.0, 160.0, 190.0]
+      gyro_noise_density_dps_sqrt_hz: 0.014
+      accel_zero_offset_mg: 20.0
+      gyro_zero_offset_dps: 1.0
+      accel_offset_temp_drift_mg_per_k: 0.2
+      gyro_offset_temp_drift_dps_per_k: 0.015
+
+    mounting:
+      calibrated: false
+      parent_frame: base_link
+      # Placeholders only. Not applied to samples or broadcast as TF.
+      translation_m: [0.0, 0.0, 0.0]
+      rotation_rpy_rad: [0.0, 0.0, 0.0]

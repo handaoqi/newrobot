@@ -1,0 +1,23 @@
+[Unit]
+Description=RoamerX RK3588 BMI088 IIO to ROS2 publisher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=firefly
+WorkingDirectory=/home/firefly/dogrobot-runtime/install/bmi088-ros
+Environment=ROS_DOMAIN_ID=24
+Environment=RMW_IMPLEMENTATION=rmw_zenoh_cpp
+Environment=ROS_LOG_DIR=/home/firefly/dogrobot-runtime/install/bmi088-ros/log/ros
+Environment=ZENOH_SESSION_CONFIG_URI=/home/firefly/dogrobot-runtime/install/bmi088-ros/bmi088_zenoh.json5
+ExecStartPre=+/bin/bash /home/firefly/dogrobot-runtime/install/bmi088-ros/configure_bmi088.sh
+ExecStart=/bin/bash -c 'source /opt/ros/humble/setup.bash && source install/local_setup.bash && exec ros2 run roamerx_bmi088 bmi088_publisher --ros-args --params-file /home/firefly/dogrobot-runtime/conf/bmi088.yaml'
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=10
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target
