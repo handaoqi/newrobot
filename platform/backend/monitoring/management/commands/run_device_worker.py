@@ -10,6 +10,7 @@ from django.utils import timezone
 from monitoring.models import RemoteCommand, Robot, RobotSession
 from monitoring.mqtt_client import PlatformMqttClient
 from monitoring.services.command_service import CommandService
+from monitoring.services.alert_satellite_service import run_satellite_worker
 
 LOGGER = logging.getLogger(__name__)
 
@@ -38,6 +39,10 @@ class Command(BaseCommand):
 
         thread = threading.Thread(target=housekeeping, daemon=True, name="device-housekeeping")
         thread.start()
+        satellite_thread = threading.Thread(
+            target=run_satellite_worker, args=(stop_event,), daemon=True, name="alert-satellite",
+        )
+        satellite_thread.start()
         try:
             client.connect()
             client.loop_forever()

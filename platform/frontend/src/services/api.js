@@ -58,6 +58,10 @@ export async function fetchEvents({
   return request(`/events/${query}`)
 }
 
+export async function fetchEventDetail(eventId) {
+  return request(`/events/${eventId}/`)
+}
+
 export async function createBicycleDetectionTest(robotId, files) {
   const formData = new FormData()
   formData.append('robot_id', String(robotId))

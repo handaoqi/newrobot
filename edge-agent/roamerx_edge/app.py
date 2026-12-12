@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 from .alert_bridge import AlertBridge
+from .alert_location import capture_alert_location
 from .audio_control_adapter import AudioControlAdapter
 from .charge_control_adapter import ChargeControlAdapter
 from .command_processor import CommandProcessor
@@ -727,6 +728,7 @@ class EdgeAgentApplication:
                 # cache for a confirmed stop after an Edge restart.
                 snapshot["navigation"] = navigation_status_observation(navigation)
                 snapshot["power_mode"] = self.power_mode_controller.snapshot()
+                snapshot["alert_location"] = capture_alert_location(self.telemetry, self.task_executor)
                 self.mqtt.publish_status(snapshot)
                 pose = self.telemetry.latest_pose()
                 pose_payload = {"x": pose.x, "y": pose.y, "yaw": pose.yaw} if pose else None
@@ -1057,6 +1059,8 @@ class EdgeAgentApplication:
     def _handle_low_battery_alert(self, episode_id: str, battery_percent: int) -> None:
         """Stop patrol motion and report low battery without requesting docking."""
         context = self.task_executor.context
+        navigation_context = capture_alert_location(getattr(self, "telemetry", None), self.task_executor)
+        occurred_at = now_iso()
         execution_id = context.task_execution_id if context else ""
         continuous_loop_session_id = (
             str(getattr(context, "loop_session_id", "") or "")
@@ -1116,8 +1120,9 @@ class EdgeAgentApplication:
             {
                 "event_id": episode_id,
                 "event_type": "low_battery_alert",
+                "navigation_context": navigation_context,
                 "severity": "high",
-                "occurred_at": now_iso(),
+                "occurred_at": occurred_at,
                 "task_execution_id": execution_id or None,
                 "map_id": self.safety_state.current_map_id,
                 "map_version": self.safety_state.current_map_version,
@@ -1169,6 +1174,10 @@ class EdgeAgentApplication:
         context = self.task_executor.context
         trace_id = str(trace_id or payload.get("trace_id") or (context.trace_id if context else ""))
         event_payload = dict(payload or {})
+        if event_type in {"task.obstacle_stage", "navigation.obstacle_recovery"}:
+            event_payload["navigation_context"] = capture_alert_location(
+                getattr(self, "telemetry", None), self.task_executor,
+            )
         if trace_id:
             event_payload.setdefault("trace_id", trace_id)
         if event_type in {

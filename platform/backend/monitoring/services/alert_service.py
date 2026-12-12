@@ -8,6 +8,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from ..models import InspectionEvent, MediaAsset, Robot, TaskExecution, TrajectoryPoint
+from .event_location_service import freeze_location, telemetry_event_location
 
 
 def is_bicycle_detection(detection: dict) -> bool:
@@ -145,6 +146,7 @@ class AlertService:
                     "current_stage": stage,
                     "highest_user_stage": stage if stage_rank else "",
                     "highest_user_stage_rank": stage_rank,
+                    "navigation_context": freeze_location(payload.get("navigation_context"), occurred_at),
                 },
                 map_id=str(getattr(execution.map_data, "map_id", "") or ""),
                 map_version=str(getattr(execution.map_data, "version", "") or ""),
@@ -230,11 +232,13 @@ class AlertService:
     def _merge_bicycle_event(event: InspectionEvent, detection: dict) -> InspectionEvent:
         """Keep one operator-facing record while retaining merge diagnostics."""
         raw_detection = dict(event.raw_detection or {})
+        initial_location = raw_detection.get("navigation_context", {})
         aggregation = dict(raw_detection.get("alert_aggregation") or {})
         aggregation["merged_reports"] = max(1, int(aggregation.get("merged_reports") or 1)) + 1
         aggregation["cooldown_seconds"] = _bicycle_alert_cooldown_seconds()
         aggregation["last_merged_at"] = timezone.now().isoformat()
         raw_detection.update(detection)
+        raw_detection["navigation_context"] = initial_location
         raw_detection["alert_aggregation"] = aggregation
 
         bbox = detection.get("bbox") or {}
@@ -299,6 +303,7 @@ class AlertService:
             frame_height=frame_height,
             raw_detection={
                 **detection,
+                "navigation_context": telemetry_event_location(robot, detection.get("event_time") or reported_at),
                 "alert_aggregation": {
                     "confirmed_frames": 3,
                     "merged_reports": 1,
@@ -373,7 +378,11 @@ class AlertService:
             bbox_height=bbox.get("height"),
             frame_width=detection.get("frame_width"),
             frame_height=detection.get("frame_height"),
-            raw_detection=detection,
+            raw_detection={
+                **detection,
+                "attributes": payload.get("attributes") or {},
+                "navigation_context": freeze_location(payload.get("navigation_context"), payload["occurred_at"]),
+            },
             description=f"Edge Agent 上报: {payload['event_type']}",
         )
         locked_robot.today_alerts += 1

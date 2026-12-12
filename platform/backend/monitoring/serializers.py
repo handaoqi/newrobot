@@ -248,6 +248,9 @@ class EventSerializer(serializers.ModelSerializer):
     status_label = serializers.CharField(source="get_status_display", read_only=True)
     review_result_label = serializers.CharField(source="get_review_result_display", read_only=True)
     annotated_snapshot_url = serializers.SerializerMethodField()
+    navigation_context = serializers.SerializerMethodField()
+    location_description = serializers.SerializerMethodField()
+    satellite_map_url = serializers.SerializerMethodField()
 
     class Meta:
         model = InspectionEvent
@@ -266,6 +269,9 @@ class EventSerializer(serializers.ModelSerializer):
             "review_result_label",
             "snapshot_url",
             "annotated_snapshot_url",
+            "navigation_context",
+            "location_description",
+            "satellite_map_url",
             "description",
             "handling_notes",
             "robot_code",
@@ -297,8 +303,23 @@ class EventSerializer(serializers.ModelSerializer):
             "handled_at",
         ]
 
+    def get_navigation_context(self, obj):
+        context = (obj.raw_detection or {}).get("navigation_context")
+        return context if isinstance(context, dict) else {}
+
+    def get_location_description(self, obj):
+        return str(self.get_navigation_context(obj).get("location_description") or "")
+
+    def get_satellite_map_url(self, obj):
+        satellite = self.get_navigation_context(obj).get("satellite_map") or {}
+        if satellite.get("status") != "ready" or not satellite.get("url"):
+            return ""
+        return _absolute_media_url(satellite["url"])
+
     def get_annotated_snapshot_url(self, obj):
         annotated_url = build_annotated_snapshot(obj)
+        if not annotated_url:
+            return ""
         request = self.context.get("request")
         if annotated_url.startswith("http"):
             parsed = urlparse(annotated_url)

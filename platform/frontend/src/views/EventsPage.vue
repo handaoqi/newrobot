@@ -1,8 +1,9 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { Expand } from '@lucide/vue'
 
-import { createBicycleDetectionTest, fetchBicycleDetectionTest, fetchEvents, fetchRobots, handleEvent } from '../services/api'
+import { createBicycleDetectionTest, fetchBicycleDetectionTest, fetchEventDetail, fetchEvents, fetchRobots, handleEvent } from '../services/api'
 
 const route = useRoute()
 
@@ -48,6 +49,7 @@ const detectedTo = ref('')
 const timeFilterError = ref('')
 const calendarMonth = ref(new Date(new Date().getFullYear(), new Date().getMonth(), 1))
 const fullscreenImage = ref(null)
+const failedSatelliteUrls = ref(new Set())
 const testRobots = ref([])
 const testRobotId = ref('')
 const testFiles = ref([])
@@ -55,8 +57,10 @@ const testRun = ref(null)
 const testSubmitting = ref(false)
 const testError = ref('')
 let testPollTimer = null
+let satellitePollTimer = null
+let refreshingSatellites = false
+let disposed = false
 const pageSize = 8
-const eventImages = ['/images/event-1.jpg', '/images/event-2.jpg', '/images/event-3.jpg']
 let previousBodyOverflow = ''
 
 const activeFilterIndex = computed(() => {
@@ -131,13 +135,21 @@ const calendarDays = computed(() => {
 function getEventImage(event) {
   if (event?.annotated_snapshot_url) return event.annotated_snapshot_url
   if (event?.snapshot_url) return event.snapshot_url
-  const index = events.value.findIndex((item) => item.id === event?.id)
-  return eventImages[(index === -1 ? 0 : index) % eventImages.length]
+  return ''
+}
+
+function getSatelliteImage(event) {
+  const url = event?.satellite_map_url || ''
+  return failedSatelliteUrls.value.has(url) ? '' : url
+}
+
+function satelliteImageFailed(event) {
+  failedSatelliteUrls.value.add(event.satellite_map_url)
 }
 
 function eventThumbStyle(event) {
   return {
-    backgroundImage: `linear-gradient(rgba(6, 16, 28, 0.08), rgba(6, 16, 28, 0.18)), url(${getEventImage(event)})`,
+    backgroundImage: getEventImage(event) ? `url(${getEventImage(event)})` : 'none',
   }
 }
 
@@ -300,13 +312,38 @@ function selectEvent(event) {
   reviewResult.value = event.review_result || 'confirmed'
 }
 
-function openFullscreenImage(event) {
+function openFullscreenImage(event, satellite = false) {
+  const src = satellite ? getSatelliteImage(event) : getEventImage(event)
+  if (!src) return
   fullscreenImage.value = {
-    src: getEventImage(event),
-    alt: event?.title || '事件图片',
+    src,
+    alt: `${event?.title || '事件'}${satellite ? '卫星地图' : '图片'}`,
   }
   previousBodyOverflow = document.body.style.overflow
   document.body.style.overflow = 'hidden'
+}
+
+async function refreshPendingSatellites() {
+  if (refreshingSatellites || loading.value || document.hidden) return
+  const pending = events.value.filter(event => event.navigation_context?.satellite_map?.status === 'pending')
+  if (!pending.length) return
+  refreshingSatellites = true
+  try {
+    const updates = await Promise.allSettled(pending.map(event => fetchEventDetail(event.id)))
+    if (disposed) return
+    for (const update of updates) {
+      if (update.status !== 'fulfilled') continue
+      const index = events.value.findIndex(event => event.id === update.value.id)
+      if (index !== -1) {
+        // Refresh the attachment while preserving operator input.
+        const attachment = { navigation_context: update.value.navigation_context, satellite_map_url: update.value.satellite_map_url }
+        events.value[index] = { ...events.value[index], ...attachment }
+        if (selectedEvent.value?.id === update.value.id) selectedEvent.value = { ...selectedEvent.value, ...attachment }
+      }
+    }
+  } finally {
+    refreshingSatellites = false
+  }
 }
 
 function closeFullscreenImage() {
@@ -428,6 +465,7 @@ watch(() => route.query.status, (value) => {
 onMounted(() => {
   document.addEventListener('keydown', handleFullscreenKeydown)
   loadEvents()
+  satellitePollTimer = window.setInterval(refreshPendingSatellites, 5000)
   fetchRobots().then((robots) => {
     testRobots.value = robots || []
     testRobotId.value = String(testRobots.value.find((robot) => robot.status === 'online')?.id || testRobots.value[0]?.id || '')
@@ -435,6 +473,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  window.clearInterval(satellitePollTimer)
   document.removeEventListener('keydown', handleFullscreenKeydown)
   stopDiagnosticPolling()
   if (fullscreenImage.value) document.body.style.overflow = previousBodyOverflow
@@ -590,20 +630,37 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="event-thumb table-thumb event-image-trigger"
+              v-if="getEventImage(event)"
               :style="eventThumbStyle(event)"
               :aria-label="`全屏查看 ${event.title} 图片`"
               title="点击全屏查看"
               @click.stop="openFullscreenImage(event)"
             ></button>
+            <div v-else class="event-thumb table-thumb event-camera-empty"></div>
             <div class="table-main">
               <strong>{{ event.title }}</strong>
-              <span>{{ event.location }}</span>
+              <span>{{ event.robot_name }}</span>
             </div>
             <div class="table-side">
               <span :class="['risk-chip', event.status === 'pending' ? event.status : 'review-chip']">
                 {{ event.status === 'pending' ? event.status_label : event.review_result_label || '确认违规' }}
               </span>
               <small>{{ formatEventTime(event.detected_at) }}</small>
+            </div>
+            <div class="event-location-summary">
+              <div>
+                <small>位置说明</small>
+                <p :data-testid="`event-location-${event.id}`">{{ event.location_description || '' }}</p>
+              </div>
+              <button
+                v-if="getSatelliteImage(event)"
+                type="button"
+                class="event-satellite-thumb"
+                :aria-label="`全屏查看 ${event.title} 卫星地图`"
+                title="查看卫星地图"
+                @click.stop="openFullscreenImage(event, true)"
+              ><img :src="getSatelliteImage(event)" alt="卫星地图" @error="satelliteImageFailed(event)" /></button>
+              <div v-else class="event-satellite-thumb event-satellite-empty" :data-testid="`event-satellite-empty-${event.id}`"></div>
             </div>
           </article>
           <button v-if="hasNextPage" class="load-more-btn" type="button" :disabled="loadingMore" @click="loadMoreEvents">
@@ -618,14 +675,37 @@ onBeforeUnmount(() => {
         <div class="panel-head">
           <div>
             <h3>{{ selectedEvent.title }}</h3>
-            <p>{{ selectedEvent.robot_name }} / {{ selectedEvent.location }}</p>
+            <p>{{ selectedEvent.robot_name }}</p>
           </div>
           <span class="panel-badge">{{ selectedEvent.risk_label }}风险</span>
         </div>
         <div class="detail-stack">
+          <div class="event-location-detail" data-testid="event-location-detail">
+            <strong>位置说明</strong>
+            <p>{{ selectedEvent.location_description || '' }}</p>
+          </div>
+          <div class="event-satellite-detail" data-testid="event-satellite-detail">
+            <strong>卫星地图</strong>
+            <button
+              v-if="getSatelliteImage(selectedEvent)"
+              type="button"
+              class="event-satellite-image event-image-trigger"
+              aria-label="全屏查看卫星地图"
+              title="查看卫星地图"
+              @click="openFullscreenImage(selectedEvent, true)"
+            >
+              <img :src="getSatelliteImage(selectedEvent)" alt="事件发生位置的卫星地图" @error="satelliteImageFailed(selectedEvent)" />
+              <Expand :size="18" class="satellite-expand" aria-hidden="true" />
+            </button>
+            <div v-else class="event-satellite-image event-satellite-empty"></div>
+            <p v-if="getSatelliteImage(selectedEvent) && selectedEvent.navigation_context?.rtk" class="event-rtk-coordinate">
+              WGS84 · {{ selectedEvent.navigation_context.rtk.latitude }}，{{ selectedEvent.navigation_context.rtk.longitude }}
+            </p>
+          </div>
           <button
             type="button"
             class="event-image-frame event-image-trigger"
+            v-if="getEventImage(selectedEvent)"
             :aria-label="`全屏查看 ${selectedEvent.title} 图片`"
             title="点击全屏查看"
             @click="openFullscreenImage(selectedEvent)"
@@ -633,7 +713,7 @@ onBeforeUnmount(() => {
             <img class="event-detail-image" :src="getEventImage(selectedEvent)" :alt="selectedEvent.title" />
             <span class="event-image-expand" aria-hidden="true">全屏查看</span>
           </button>
-          <div class="detail-card">
+          <div class="detail-card" v-if="selectedEvent.confidence != null && !['navigation_obstacle', 'low_battery_alert', 'low_battery_return_charge'].includes(selectedEvent.event_type)">
             <strong>识别置信度</strong>
             <p>{{ selectedEvent.confidence }}%</p>
           </div>
@@ -732,6 +812,19 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.event-location-summary { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) 96px; align-items: start; gap: 12px; border-top: 1px solid var(--line); padding-top: 10px; min-width: 0; }
+.event-location-summary small { color: var(--muted); font-size: 12px; }
+.event-location-summary p, .event-location-detail p { margin: 5px 0 0; min-height: 20px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; white-space: normal; }
+.event-satellite-thumb { display: block; width: 96px; height: 64px; padding: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: transparent; cursor: pointer; }
+.event-satellite-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.event-satellite-empty { background: transparent; cursor: default; }
+.event-camera-empty { border: 1px solid var(--line); background: transparent; }
+.event-location-detail, .event-satellite-detail { min-width: 0; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.event-location-detail strong, .event-satellite-detail strong { display: block; font-size: 13px; margin-bottom: 8px; }
+.event-satellite-image { position: relative; display: block; width: 100%; aspect-ratio: 5 / 3; padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; }
+.event-satellite-image img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.satellite-expand { position: absolute; top: 10px; right: 10px; color: white; filter: drop-shadow(0 1px 2px #111); }
+.event-rtk-coordinate { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; margin-bottom: 0; }
 .bicycle-diagnostic-panel { display: grid; gap: 12px; margin-bottom: 16px; padding: 16px; border: 1px solid var(--line, #cbd8de); border-radius: 12px; background: var(--panel, #fff); }
 .bicycle-diagnostic-panel p { margin: 5px 0 0; color: var(--muted, #6c7a85); font-size: 13px; }
 .bicycle-diagnostic-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }

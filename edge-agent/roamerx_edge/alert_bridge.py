@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 
 from .protocol import now_iso
+from .alert_location import capture_alert_location
 
 
 class AlertBridge:
@@ -60,6 +61,7 @@ class AlertBridge:
             },
             "source": source,
             "attributes": attributes or {},
+            "navigation_context": capture_alert_location(self.telemetry, self.task_executor),
         }
         if detection:
             payload["detection"] = detection
