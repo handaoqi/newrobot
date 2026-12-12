@@ -10,7 +10,7 @@ from roamerx_edge.protocol import ProtocolError
 from roamerx_edge.rk3588_camera_probe import parse_camera_parameters
 
 
-def test_realsense_reads_current_profile_before_restarting_for_enumeration():
+def test_realsense_query_reads_metadata_without_restarting_streams():
     adapter = CameraControlAdapter(CameraControlConfig())
     events = []
 
@@ -21,11 +21,15 @@ def test_realsense_reads_current_profile_before_restarting_for_enumeration():
         events.append("enumerate")
         return SimpleNamespace(returncode=0, stdout="Depth 640x480 Z16 @ 15/30 Hz", stderr="")
 
-    with patch("roamerx_edge.camera_control_adapter.subprocess.run", side_effect=run), patch.object(
+    with patch("roamerx_edge.camera_control_adapter.subprocess.run", side_effect=run), patch(
+        "roamerx_edge.camera_control_adapter.ros_parameters", return_value={
+            "parameters": {"rgb_camera.color_profile": "848x480x30"}, "descriptors": {}, "available": True,
+        }
+    ), patch.object(
         adapter, "_systemctl", side_effect=lambda action, *args: events.append(action)
     ):
         result = adapter.realsense_capabilities()
-    assert events == ["profile", "stop", "enumerate", "start"]
+    assert events == ["enumerate"]
     assert result["current"] == {"width": 848, "height": 480, "fps": 30}
 
 

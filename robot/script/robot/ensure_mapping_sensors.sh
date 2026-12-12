@@ -32,7 +32,7 @@ fi
 if ! pgrep -f '^/opt/robot-driver/install/livox_driver/lib/livox_driver/livox_driver_node($| )' \
     >/dev/null 2>&1; then
   echo "Starting Livox LiDAR/IMU driver..."
-  setsid ros2 launch livox_driver lidar.launch.py >/tmp/livox.log 2>&1 < /dev/null &
+  setsid ros2 launch "${SCRIPT_DIR}/livox_managed.launch.py" >/tmp/livox.log 2>&1 < /dev/null &
 fi
 
 "${SCRIPT_DIR}/ensure_lidar_static_tf.sh"

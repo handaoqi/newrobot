@@ -1930,7 +1930,8 @@ class _FakeCameraControl:
         self.calls.append(("camera", enabled))
         return {"camera": "stopped" if not enabled else "started"}
 
-    def set_realsense(self, enabled):
+    def configure_realsense(self, settings):
+        enabled = settings.get("enabled", True)
         self.calls.append(("realsense", enabled))
         return {"realsense": "stopped" if not enabled else "starting"}
 

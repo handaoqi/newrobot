@@ -2405,6 +2405,7 @@ def _validate_camera_settings(data):
 
 
 def _validate_realsense_settings(data):
+    from .sensor_settings import validate_sensor_parameters
     def boolean(key, default):
         value = data.get(key, default)
         if not isinstance(value, bool):
@@ -2432,6 +2433,7 @@ def _validate_realsense_settings(data):
         "fps": integer("fps", 0),
         "emitter": boolean("emitter", True),
     }
+    settings["parameters"] = validate_sensor_parameters(data.get("parameters", {}), "realsense")
     model = data.get("model")
     if isinstance(model, str) and model.strip():
         settings["model"] = model.strip()
@@ -2442,16 +2444,15 @@ def _validate_realsense_settings(data):
 
 
 def _dispatch_settings_command(robot, command_type, settings, request):
-    if robot.effective_connection_status() != "online":
-        return False
-    CommandService.create_robot_command(
+    if request.data.get("persist_only") is True or robot.effective_connection_status() != "online":
+        return None
+    return CommandService.create_robot_command(
         robot=robot,
         command_type=command_type,
         payload=settings,
         operator=request.user if request.user.is_authenticated else None,
         expiry_seconds=120,
     )
-    return True
 
 
 class RobotCameraSettingsView(APIView):
@@ -2467,8 +2468,9 @@ class RobotCameraSettingsView(APIView):
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         robot.camera_settings = settings
         robot.save(update_fields=["camera_settings", "updated_at"])
-        dispatched = _dispatch_settings_command(robot, "camera.config", settings, request)
-        return Response({"robot_id": robot.id, "settings": settings, "dispatched": dispatched})
+        command = _dispatch_settings_command(robot, "camera.config", settings, request)
+        return Response({"robot_id": robot.id, "settings": settings, "dispatched": bool(command),
+                         "command_id": str(command.id) if command else None})
 
 
 class RobotRealsenseSettingsView(APIView):
@@ -2484,8 +2486,9 @@ class RobotRealsenseSettingsView(APIView):
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         robot.realsense_settings = settings
         robot.save(update_fields=["realsense_settings", "updated_at"])
-        dispatched = _dispatch_settings_command(robot, "realsense.config", settings, request)
-        return Response({"robot_id": robot.id, "settings": settings, "dispatched": dispatched})
+        command = _dispatch_settings_command(robot, "realsense.config", settings, request)
+        return Response({"robot_id": robot.id, "settings": settings, "dispatched": bool(command),
+                         "command_id": str(command.id) if command else None})
 
 
 def _dispatch_capabilities_command(robot, command_type, request):

@@ -963,7 +963,7 @@ class CommandProcessor:
             return self._execute_navigation(envelope, started_at)
         if envelope.message_type.startswith("teleop."):
             return self._execute_teleop(envelope, started_at)
-        if envelope.message_type.startswith("sensor."):
+        if envelope.message_type.startswith(("sensor.", "lidar.", "imu.")):
             return self._execute_sensor(envelope, started_at)
         if envelope.message_type == "camera.config":
             return self._execute_camera_config(envelope, started_at)
@@ -1767,6 +1767,15 @@ class CommandProcessor:
     def _execute_sensor(self, envelope: MessageEnvelope, started_at: str) -> dict:
         if not self.sensor_control_adapter:
             raise ProtocolError("SENSOR_CONTROL_UNAVAILABLE", "sensor control adapter is not configured")
+        if envelope.message_type == "imu.capabilities":
+            return build_result(envelope, status="succeeded", result=self.sensor_control_adapter.body_imu_capabilities(), started_at=started_at)
+        if envelope.message_type == "lidar.capabilities":
+            return build_result(envelope, status="succeeded", result=self.sensor_control_adapter.lidar_capabilities(), started_at=started_at)
+        if envelope.message_type == "lidar.config":
+            if self.task_executor.has_active_task():
+                raise ProtocolError("SENSOR_BUSY", "LiDAR parameters cannot change during an active navigation task")
+            result = self.sensor_control_adapter.configure_lidar(envelope.payload.get("command") or {})
+            return build_result(envelope, status="succeeded", result=result, started_at=started_at)
         if envelope.message_type != "sensor.restart":
             raise ProtocolError("UNSUPPORTED_COMMAND", envelope.message_type)
         result_payload = self.sensor_control_adapter.restart(
@@ -1791,8 +1800,7 @@ class CommandProcessor:
         if not self.camera_control_adapter:
             raise ProtocolError("REALSENSE_CONTROL_UNAVAILABLE", "realsense control adapter is not configured")
         command = envelope.payload.get("command") or {}
-        enabled = bool(command.get("enabled", True))
-        result_payload = self.camera_control_adapter.set_realsense(enabled)
+        result_payload = self.camera_control_adapter.configure_realsense(command)
         return build_result(envelope, status="succeeded", result=result_payload, started_at=started_at)
 
     def _execute_camera_capabilities(self, envelope: MessageEnvelope, started_at: str) -> dict:

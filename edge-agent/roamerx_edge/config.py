@@ -395,6 +395,9 @@ class SensorControlConfig:
     lidar_restart_script: str = "/home/dogrobot/robot/script/robot/restart_livox_sensor.sh"
     rtk_restart_script: str = "/home/dogrobot/robot/script/robot/start_rtk_ntrip.sh"
     command_timeout_seconds: int = 30
+    lidar_settings_file: str = "/home/dogrobot/runtime/nx-edge/conf/lidar.yaml"
+    lidar_device_config: str = "/opt/robot-driver/install/livox_driver/share/livox_driver/config/livox_config.json"
+    imu_ssh_host: str = "3588"
 
 
 @dataclass
@@ -511,6 +514,8 @@ class CameraControlConfig:
     video_source: str = "rtsp://192.168.234.1:8554/test"
     camera_probe_host: str = "3588"
     command_timeout_seconds: int = 30
+    realsense_settings_file: str = "/home/dogrobot/runtime/nx-edge/conf/realsense.yaml"
+    realsense_base_config: str = "/home/dogrobot/robot/config/realsense.yaml"
 
 
 @dataclass

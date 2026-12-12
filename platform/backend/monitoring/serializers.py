@@ -190,6 +190,8 @@ class RobotSerializer(serializers.ModelSerializer):
             "play_urls",
             "camera_settings",
             "realsense_settings",
+            "lidar_settings",
+            "imu_settings",
             "connection_status",
             "agent_version",
             "capabilities",

@@ -26,6 +26,7 @@ kill_matching() {
 # because its command line contains one of these commands.
 kill_matching '^/opt/robot-driver/install/livox_driver/lib/livox_driver/livox_driver_node($| )'
 kill_matching '^/usr/bin/python3 /opt/ros/humble/bin/ros2 launch livox_driver lidar\.launch\.py($| )'
+kill_matching '^/usr/bin/python3 /opt/ros/humble/bin/ros2 launch /home/dogrobot/robot/script/robot/livox_managed\.launch\.py($| )'
 sleep 1
 
 "${SCRIPT_DIR}/ensure_navigation_sensors.sh"

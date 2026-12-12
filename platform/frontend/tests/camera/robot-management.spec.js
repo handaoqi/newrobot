@@ -41,7 +41,7 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     await expect(card).toContainText('Intel RealSense D435i')
     await expect(card.locator('select').nth(0)).toHaveValue('848x480')
     await expect(card.locator('select').nth(1)).toHaveValue('30')
-    await expect(card.getByRole('switch')).toHaveCount(7)
+    await expect(card.getByRole('switch')).toHaveCount(9)
     const switchTrack = await card.getByRole('switch').first().evaluate(element => {
       const track = getComputedStyle(element, '::before')
       return { width: track.width, height: track.height }

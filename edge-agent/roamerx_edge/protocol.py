@@ -25,7 +25,7 @@ DIAGNOSTICS_COMMAND_TYPES = {
     "diagnostics.log_config",
     "diagnostics.nav_rosbag_stop",
 }
-SENSOR_COMMAND_TYPES = {"sensor.restart"}
+SENSOR_COMMAND_TYPES = {"sensor.restart", "lidar.config", "lidar.capabilities", "imu.capabilities"}
 CHARGE_COMMAND_TYPES = {"charge.start", "charge.stop"}
 MOTION_CONTROL_COMMAND_TYPES = {"motion.start", "motion.stop"}
 AUDIO_COMMAND_TYPES = {"audio.volume"}

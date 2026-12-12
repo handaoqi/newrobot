@@ -122,6 +122,22 @@ export async function refreshRobotRealsenseCapabilities(robotId) {
   return request(`/robots/${robotId}/realsense-capabilities/`, { method: 'POST', body: '{}' })
 }
 
+export async function saveRobotLidarSettings(robotId, settings) {
+  return request(`/robots/${robotId}/lidar-settings/`, { method: 'POST', body: JSON.stringify(settings) })
+}
+
+export async function refreshRobotLidarCapabilities(robotId) {
+  return request(`/robots/${robotId}/lidar-capabilities/`, { method: 'POST', body: '{}' })
+}
+
+export async function refreshRobotImuCapabilities(robotId) {
+  return request(`/robots/${robotId}/imu-capabilities/`, { method: 'POST', body: '{}' })
+}
+
+export async function cacheRobotImuSettings(robotId, capabilities) {
+  return request(`/robots/${robotId}/imu-settings/`, { method: 'POST', body: JSON.stringify({ capabilities, persist_only: true }) })
+}
+
 export async function sendRobotCommand(robotId, payload) {
   return request(`/robots/${robotId}/commands/`, {
     method: 'POST',

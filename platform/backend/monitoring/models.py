@@ -47,6 +47,8 @@ class Robot(BaseTimestampModel):
     play_urls = models.JSONField(default=dict, blank=True)
     camera_settings = models.JSONField(default=dict, blank=True)
     realsense_settings = models.JSONField(default=dict, blank=True)
+    lidar_settings = models.JSONField(default=dict, blank=True)
+    imu_settings = models.JSONField(default=dict, blank=True)
     connection_status = models.CharField(
         max_length=16,
         choices=[("unknown", "未知"), ("online", "在线"), ("offline", "离线")],
@@ -1177,6 +1179,9 @@ class RemoteCommand(BaseTimestampModel):
         ("camera.capabilities", "查询视频摄像头能力"),
         ("realsense.config", "配置 RealSense"),
         ("realsense.capabilities", "查询 RealSense 能力"),
+        ("lidar.config", "配置激光雷达"),
+        ("lidar.capabilities", "查询激光雷达与内置 IMU"),
+        ("imu.capabilities", "查询本体双 IMU"),
         ("teleop.takeover_enter", "进入远程接管"),
         ("teleop.takeover_exit", "退出远程接管"),
         ("teleop.stand_up", "站立"),

@@ -13,6 +13,10 @@ set -euo pipefail
 
 PROJECT_DIR="${PROJECT_DIR:-/home/dogrobot/robot}"
 CONFIG_FILE="${REALSENSE_CONFIG_FILE:-${PROJECT_DIR}/config/realsense.yaml}"
+RUNTIME_CONFIG_FILE="${REALSENSE_RUNTIME_CONFIG_FILE:-/home/dogrobot/runtime/nx-edge/conf/realsense.yaml}"
+if [[ -z "${REALSENSE_CONFIG_FILE:-}" && -f "${RUNTIME_CONFIG_FILE}" ]]; then
+  CONFIG_FILE="${RUNTIME_CONFIG_FILE}"
+fi
 WAIT_SECONDS="${REALSENSE_WAIT_SECONDS:-45}"
 
 LOCK_FILE="${REALSENSE_LOCK_FILE:-/tmp/roamerx-realsense.lock}"

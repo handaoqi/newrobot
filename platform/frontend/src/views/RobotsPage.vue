@@ -1,6 +1,8 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { RefreshCw, Save } from '@lucide/vue'
+import { cacheRobotImuSettings, refreshRobotImuCapabilities, refreshRobotLidarCapabilities, saveRobotLidarSettings } from '../services/api'
 
 import { fetchMapSummaries, fetchRobotCommand, fetchRobotDetail, fetchRobots, fetchRobotSessions, fetchRobotStatus, fetchRoutes, fetchTaskExecution, refreshRobotCameraCapabilities, refreshRobotRealsenseCapabilities, saveRobotCameraSettings, saveRobotRealsenseSettings, sendRobotCommand, startRobotChargingDock } from '../services/api'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
@@ -38,16 +40,32 @@ const volumeDebounceTimers = {}
 const volumeRequestVersions = { speaker_3588: 0, speaker_nx: 0 }
 
 const CAMERA_SETTINGS_DEFAULTS = { enabled: true, source_rtsp: '', width: 0, height: 0, fps: 0, model: '' }
-const REALSENSE_SETTINGS_DEFAULTS = { enabled: true, depth: true, color: true, infra: true, aligned_depth: true, pointcloud: true, width: 0, height: 0, fps: 0, emitter: true, model: '' }
+const REALSENSE_SETTINGS_DEFAULTS = { enabled: true, depth: true, color: true, infra: true, aligned_depth: true, pointcloud: true, width: 0, height: 0, fps: 0, emitter: true, model: '', parameters: {} }
 const cameraSettings = ref({ ...CAMERA_SETTINGS_DEFAULTS })
 const realsenseSettings = ref({ ...REALSENSE_SETTINGS_DEFAULTS })
 const cameraFeedback = ref('')
 const realsenseFeedback = ref('')
 const cameraSaving = ref(false)
 const realsenseSaving = ref(false)
+const realsenseQuerying = ref(false)
+const lidarSettings = ref({ parameters: {} })
+const lidarSaving = ref(false)
+const lidarQuerying = ref(false)
+const lidarFeedback = ref('')
+const bodyImuSettings = ref({ capabilities: {} })
+const bodyImuQuerying = ref(false)
+const bodyImuFeedback = ref('')
+const bodyImuRows = computed(() => [
+  { id: 'icm42688p', model: 'ICM-42688-P', ...(bodyImuSettings.value.capabilities?.icm42688p || {}) },
+  { id: 'bmi088', model: 'BMI088', ...(bodyImuSettings.value.capabilities?.bmi088 || {}) },
+])
+const lidarCapabilities = computed(() => lidarSettings.value.capabilities || {})
+const realsenseImu = computed(() => realsenseCapabilities.value.imu || {})
+const imuParameters = ['enable_accel', 'enable_gyro', 'accel_fps', 'gyro_fps', 'unite_imu_method', 'linear_accel_cov', 'angular_velocity_cov', 'hold_back_imu_for_frames']
 
 function normalizeSettings(defaults, value) {
   const settings = { ...defaults, ...(value && typeof value === 'object' ? value : {}) }
+  if (defaults.parameters) settings.parameters = { ...(settings.parameters || {}) }
   const current = settings.capabilities?.current
   if (current) {
     if (!settings.width || !settings.height) {
@@ -235,6 +253,11 @@ async function chooseRobot(robotId) {
   selectedRobot.value = await fetchRobotDetail(robotId)
   cameraSettings.value = normalizeSettings(CAMERA_SETTINGS_DEFAULTS, selectedRobot.value?.camera_settings)
   realsenseSettings.value = normalizeSettings(REALSENSE_SETTINGS_DEFAULTS, selectedRobot.value?.realsense_settings)
+  lidarSettings.value = normalizeSettings({ parameters: {} }, selectedRobot.value?.lidar_settings)
+  bodyImuSettings.value = selectedRobot.value?.imu_settings || { capabilities: {} }
+  bodyImuFeedback.value = ''
+  realsenseFeedback.value = ''
+  lidarFeedback.value = ''
   ;[liveStatus.value, sessions.value] = await Promise.all([
     fetchRobotStatus(robotId),
     fetchRobotSessions(robotId),
@@ -462,8 +485,9 @@ async function saveRealsenseSettings() {
   realsenseSaving.value = true
   realsenseFeedback.value = ''
   try {
-    await saveRobotRealsenseSettings(robotId, realsenseSettings.value)
-    realsenseFeedback.value = realsenseSettings.value.enabled ? '已启用 RealSense' : '已停用 RealSense'
+    const result = await saveRobotRealsenseSettings(robotId, realsenseSettings.value)
+    if (result.command_id) await pollCapabilities(robotId, result.command_id)
+    realsenseFeedback.value = result.dispatched === false ? '配置已保存，设备离线未下发' : 'RealSense 配置已执行'
   } catch (error) {
     realsenseFeedback.value = `保存失败：${error.message || '未知错误'}`
   } finally {
@@ -507,7 +531,19 @@ function effectiveCapabilities(settings, defaults) {
 }
 
 const cameraCapabilities = computed(() => effectiveCapabilities(cameraSettings.value, DEFAULT_CAMERA_CAPABILITIES))
-const realsenseCapabilities = computed(() => effectiveCapabilities(realsenseSettings.value, DEFAULT_REALSENSE_CAPABILITIES))
+const realsenseCapabilities = computed(() => {
+  const settings = realsenseSettings.value
+  const capabilities = effectiveCapabilities(settings, DEFAULT_REALSENSE_CAPABILITIES)
+  if (!capabilities.profiles?.length) return capabilities
+  const streams = [['color', 'Color'], ['depth', 'Depth'], ['infra', 'Infrared 1']]
+    .filter(([key]) => settings[key]).map(([, stream]) => stream)
+  if (!streams.length) return capabilities
+  const common = capabilities.profiles.filter(profile => profile.stream === streams[0] && streams.every(stream =>
+    capabilities.profiles.some(item => item.stream === stream && item.width === profile.width && item.height === profile.height && item.fps === profile.fps)))
+  const resolutions = [...new Map(common.map(profile => [`${profile.width}x${profile.height}`, { width: profile.width, height: profile.height }])).values()]
+  const rates = common.filter(profile => !settings.width || (profile.width === settings.width && profile.height === settings.height))
+  return { ...capabilities, resolutions, fps: [...new Set(rates.map(profile => profile.fps))].sort((a, b) => a - b) }
+})
 
 const rtkStatus = computed(() => status.value?.raw_rtk || status.value?.sensors?.rtk || {})
 const rtkQualityText = computed(() => ({
@@ -541,7 +577,7 @@ function applyResolution(settings, value) {
 
 async function pollCapabilities(robotId, commandId) {
   const terminal = new Set(['succeeded', 'failed', 'rejected', 'cancelled', 'timed_out', 'expired'])
-  for (let attempt = 0; attempt < 40; attempt += 1) {
+  for (let attempt = 0; attempt < 120; attempt += 1) {
     const command = await fetchRobotCommand(robotId, commandId)
     if (terminal.has(command.status)) {
       if (command.status === 'succeeded') {
@@ -549,7 +585,7 @@ async function pollCapabilities(robotId, commandId) {
         // ({resolutions, fps}), not a nested .result envelope.
         return command.result_payload || {}
       }
-      throw new Error(command.error_message || '能力查询失败')
+      throw new Error(command.error_message || '设备命令失败')
     }
     await new Promise((resolve) => window.setTimeout(resolve, 1000))
   }
@@ -571,7 +607,7 @@ async function refreshCameraCapabilities() {
     }
     if (capabilities.source_rtsp) cameraSettings.value.source_rtsp = capabilities.source_rtsp
     if (capabilities.sensor_model) cameraSettings.value.model = capabilities.sensor_model
-    await saveRobotCameraSettings(robotId, cameraSettings.value)
+    await saveRobotCameraSettings(robotId, { ...cameraSettings.value, persist_only: true })
     cameraFeedback.value = capabilities.current ? '能力已刷新' : '能力已刷新，未获取到当前配置'
   } catch (error) {
     cameraFeedback.value = `刷新失败：${error.message || '未知错误'}`
@@ -580,8 +616,9 @@ async function refreshCameraCapabilities() {
 
 async function refreshRealsenseCapabilities() {
   const robotId = selectedRobot.value?.id
-  if (!robotId) return
-  realsenseFeedback.value = '正在查询能力（RealSense 会短暂重启）…'
+  if (!robotId || realsenseQuerying.value) return
+  realsenseQuerying.value = true
+  realsenseFeedback.value = '正在查询设备与 IMU…'
   try {
     const { command_id } = await refreshRobotRealsenseCapabilities(robotId)
     const capabilities = await pollCapabilities(robotId, command_id)
@@ -592,10 +629,75 @@ async function refreshRealsenseCapabilities() {
       realsenseSettings.value.fps = capabilities.current.fps
     }
     if (capabilities.model) realsenseSettings.value.model = capabilities.model
-    await saveRobotRealsenseSettings(robotId, realsenseSettings.value)
-    realsenseFeedback.value = capabilities.current ? '能力已刷新' : '能力已刷新，未获取到当前配置'
+    const actual = capabilities.parameters || {}
+    for (const name of imuParameters) {
+      if (name in actual) realsenseSettings.value.parameters[name] = actual[name]
+    }
+    for (const [key, name] of Object.entries({ depth: 'enable_depth', color: 'enable_color', infra: 'enable_infra1', aligned_depth: 'align_depth.enable', pointcloud: 'pointcloud__neon_.enable' })) {
+      if (name in actual) realsenseSettings.value[key] = actual[name]
+    }
+    if ('depth_module.emitter_enabled' in actual) realsenseSettings.value.emitter = Boolean(actual['depth_module.emitter_enabled'])
+    await saveRobotRealsenseSettings(robotId, { ...realsenseSettings.value, persist_only: true })
+    realsenseFeedback.value = capabilities.imu?.available === false ? '设备信息已更新；IMU 运动模块未枚举' : '设备信息已更新'
   } catch (error) {
     realsenseFeedback.value = `刷新失败：${error.message || '未知错误'}`
+  } finally {
+    realsenseQuerying.value = false
+  }
+}
+
+async function refreshLidarCapabilities() {
+  const robotId = selectedRobot.value?.id
+  if (!robotId || lidarQuerying.value) return
+  lidarQuerying.value = true
+  lidarFeedback.value = '正在查询雷达与 IMU…'
+  try {
+    const { command_id } = await refreshRobotLidarCapabilities(robotId)
+    const capabilities = await pollCapabilities(robotId, command_id)
+    lidarSettings.value = { capabilities, parameters: Object.fromEntries(
+      ['publish_freq', 'qos_reliability', 'lidar_queue_size', 'imu_queue_size']
+        .filter(name => name in (capabilities.parameters || {})).map(name => [name, capabilities.parameters[name]])
+    ) }
+    await saveRobotLidarSettings(robotId, { ...lidarSettings.value, persist_only: true })
+    lidarFeedback.value = capabilities.driver_available ? '已读取当前驱动参数' : '驱动未运行，已读取启动配置'
+  } catch (error) {
+    lidarFeedback.value = `查询失败：${error.message || '未知错误'}`
+  } finally {
+    lidarQuerying.value = false
+  }
+}
+
+async function refreshBodyImuCapabilities() {
+  const robotId = selectedRobot.value?.id
+  if (!robotId || bodyImuQuerying.value) return
+  bodyImuQuerying.value = true
+  bodyImuFeedback.value = '正在读取 3588 双 IMU 信息…'
+  try {
+    const { command_id } = await refreshRobotImuCapabilities(robotId)
+    const capabilities = await pollCapabilities(robotId, command_id)
+    await cacheRobotImuSettings(robotId, capabilities)
+    bodyImuSettings.value = { capabilities }
+    bodyImuFeedback.value = '本体双 IMU 信息已更新'
+  } catch (error) {
+    bodyImuFeedback.value = `查询失败：${error.message || '未知错误'}`
+  } finally {
+    bodyImuQuerying.value = false
+  }
+}
+
+async function saveLidarSettings() {
+  const robotId = selectedRobot.value?.id
+  if (!robotId || lidarSaving.value) return
+  lidarSaving.value = true
+  lidarFeedback.value = '正在保存雷达参数…'
+  try {
+    const result = await saveRobotLidarSettings(robotId, lidarSettings.value)
+    const outcome = result.command_id ? await pollCapabilities(robotId, result.command_id) : null
+    lidarFeedback.value = result.dispatched === false ? '配置已保存，设备离线未下发' : outcome?.pending_start ? '配置已保存，下次启动雷达生效' : '雷达参数已应用并回读确认'
+  } catch (error) {
+    lidarFeedback.value = `保存失败：${error.message || '未知错误'}`
+  } finally {
+    lidarSaving.value = false
   }
 }
 
@@ -1010,6 +1112,9 @@ onBeforeUnmount(() => {
           </div>
           <div class="status-facts">
             <span>设备型号 <b>{{ realsenseSettings.model || '未知' }}</b></span>
+            <span>序列号 <b>{{ realsenseCapabilities.serial || '未查询' }}</b></span>
+            <span>固件 <b>{{ realsenseCapabilities.firmware || '未查询' }}</b></span>
+            <span>USB <b>{{ realsenseCapabilities.usb_type || '未查询' }}</b></span>
           </div>
           <div class="setting-row">
             <label class="setting-field">分辨率
@@ -1025,12 +1130,98 @@ onBeforeUnmount(() => {
               </select>
             </label>
           </div>
+          <div class="sensor-settings-group" data-testid="realsense-imu-settings">
+            <strong>内置 IMU</strong>
+            <div class="status-facts">
+              <span>型号 <b>{{ realsenseImu.model || '未查询' }}</b></span>
+              <span>运动模块 <b>{{ !realsenseCapabilities.imu ? '未查询' : realsenseImu.available && realsenseImu.driver_available ? '可用' : '未枚举' }}</b></span>
+              <span>加速度主题 <b>{{ realsenseImu.accel_topic || '—' }}</b></span>
+              <span>角速度主题 <b>{{ realsenseImu.gyro_topic || '—' }}</b></span>
+              <span>合并主题 <b>{{ realsenseImu.combined_topic || '—' }}</b></span>
+            </div>
+            <div class="stream-toggles">
+              <label class="stream-switch"><ToggleSwitch :model-value="Boolean(realsenseSettings.parameters.enable_accel)" :disabled="!realsenseImu.driver_available || realsenseSaving" @update:model-value="realsenseSettings.parameters.enable_accel = $event" /><span>加速度计</span></label>
+              <label class="stream-switch"><ToggleSwitch :model-value="Boolean(realsenseSettings.parameters.enable_gyro)" :disabled="!realsenseImu.driver_available || realsenseSaving" @update:model-value="realsenseSettings.parameters.enable_gyro = $event" /><span>陀螺仪</span></label>
+            </div>
+            <fieldset class="setting-row sensor-parameter-fields" :disabled="!realsenseImu.driver_available || realsenseSaving">
+              <label class="setting-field">加速度采样率
+                <select v-model.number="realsenseSettings.parameters.accel_fps"><option :value="0">自动</option><option v-for="rate in realsenseImu.accel_rates_hz || []" :key="rate" :value="rate">{{ rate }} Hz</option></select>
+              </label>
+              <label class="setting-field">角速度采样率
+                <select v-model.number="realsenseSettings.parameters.gyro_fps"><option :value="0">自动</option><option v-for="rate in realsenseImu.gyro_rates_hz || []" :key="rate" :value="rate">{{ rate }} Hz</option></select>
+              </label>
+              <label class="setting-field">IMU 合并
+                <select v-model.number="realsenseSettings.parameters.unite_imu_method"><option :value="0">分开发布</option><option :value="1">复制加速度</option><option :value="2">线性插值</option></select>
+              </label>
+              <label class="setting-field">加速度协方差 (m/s²)²<input v-model.number="realsenseSettings.parameters.linear_accel_cov" type="number" min="0" step="0.001"></label>
+              <label class="setting-field">角速度协方差 (rad/s)²<input v-model.number="realsenseSettings.parameters.angular_velocity_cov" type="number" min="0" step="0.001"></label>
+            </fieldset>
+          </div>
           <div class="setting-actions">
-            <button type="button" class="primary-btn compact-command" :disabled="realsenseSaving" @click="saveRealsenseSettings">保存 RealSense 设置</button>
+            <button type="button" class="primary-btn compact-command icon-command" :disabled="realsenseSaving || realsenseQuerying" @click="saveRealsenseSettings"><Save :size="16" aria-hidden="true" />保存 RealSense 设置</button>
             <button type="button" class="ghost-btn compact-command" @click="openRealsenseViews">查看 5 视图</button>
-            <button type="button" class="ghost-btn compact-command" @click="refreshRealsenseCapabilities">刷新能力</button>
+            <button type="button" class="ghost-btn compact-command icon-command" :disabled="realsenseQuerying || realsenseSaving" @click="refreshRealsenseCapabilities"><RefreshCw :size="16" aria-hidden="true" />{{ realsenseQuerying ? '查询中' : '刷新能力' }}</button>
           </div>
           <p v-if="realsenseFeedback" class="command-feedback">{{ realsenseFeedback }}</p>
+        </div>
+
+        <div class="detail-card management-control-card" data-testid="body-imu-settings">
+          <div class="detail-card-head"><strong>本体 IMU 设置</strong><button type="button" class="ghost-btn compact-command icon-command" :disabled="bodyImuQuerying" @click="refreshBodyImuCapabilities"><RefreshCw :size="16" aria-hidden="true" />{{ bodyImuQuerying ? '查询中' : '查询双 IMU 信息' }}</button></div>
+          <section v-for="device in bodyImuRows" :key="device.id" class="sensor-settings-group" :data-testid="`body-imu-${device.id}`">
+            <strong>{{ device.model }}</strong>
+            <div class="status-facts">
+              <span>服务 <b>{{ device.service_active === true ? '运行中' : device.service_active === false ? '已停止' : '未查询' }}</b></span>
+              <span>通信 <b>{{ device.bus || (device.device ? `${device.device} / ${device.baud} baud` : '未查询') }}</b></span>
+              <span>ROS2 主题 <b>{{ device.parameters?.topic || device.parameters?.output_topic || device.topic || '未查询' }}</b></span>
+              <span>坐标系 <b>{{ device.parameters?.frame_id || '未查询' }}</b></span>
+              <span>服务记录频率 <b>{{ device.reported_hz != null ? `${device.reported_hz} Hz` : '未读回' }}</b></span>
+              <span>加速度量程 <b>{{ device.accel_range_g != null ? `±${device.accel_range_g} g` : '未读回' }}</b></span>
+              <span>陀螺仪量程 <b>{{ device.gyro_range_dps != null ? `±${device.gyro_range_dps} °/s` : '未读回' }}</b></span>
+              <template v-if="device.id === 'bmi088'">
+                <span>加速度采样率 <b>{{ device.accel_odr_hz != null ? `${device.accel_odr_hz} Hz` : '未读回' }}</b></span>
+                <span>陀螺仪采样率 <b>{{ device.gyro_odr_hz != null ? `${device.gyro_odr_hz} Hz` : '未读回' }}</b></span>
+                <span>ROS2 配置频率 <b>{{ device.parameters?.publish_rate != null ? `${device.parameters.publish_rate} Hz` : '未读回' }}</b></span>
+                <span>内参标定 <b>{{ device.parameters?.['calibration.intrinsics_calibrated'] === true ? '已标定' : device.parameters?.['calibration.intrinsics_calibrated'] === false ? '未实机标定' : '未读回' }}</b></span>
+                <span>温度标定 <b>{{ device.parameters?.['calibration.temperature_calibrated'] === true ? '已标定' : device.parameters?.['calibration.temperature_calibrated'] === false ? '未标定' : '未读回' }}</b></span>
+                <span>安装外参 <b>{{ device.parameters?.['mounting.calibrated'] === true ? '已标定' : device.parameters?.['mounting.calibrated'] === false ? '未标定' : '未读回' }}</b></span>
+                <span>参数来源 <b>{{ device.parameters?.['calibration.source'] === 'generic_defaults' ? '通用参数' : device.parameters?.['calibration.source'] || '未读回' }}</b></span>
+              </template>
+              <template v-else>
+                <span>数据源 <b>{{ device.parameters?.source_topic || device.source_topic || '未查询' }}</b></span>
+                <span>标定参数来源 <b>{{ device.calibration_source || '未查询' }}</b></span>
+                <span>最近标定核查 <b>{{ device.last_calibration_audit ? `${device.last_calibration_audit}：${device.last_calibration_audit_valid ? '有效' : '无效'}` : '未查询' }}</b></span>
+                <span>可选加速度量程 <b>{{ device.supported_accel_ranges_g ? `${device.supported_accel_ranges_g.join(' / ')} g（规格）` : '未查询' }}</b></span>
+              </template>
+            </div>
+            <details v-if="device.id === 'bmi088' && device.parameters?.['calibration.accel_bias']" class="imu-calibration-details"><summary>校正参数</summary><div class="status-facts"><span>加速度零偏 (m/s²)<b>{{ device.parameters['calibration.accel_bias'].join(', ') }}</b></span><span>角速度零偏 (rad/s)<b>{{ device.parameters['calibration.gyro_bias']?.join(', ') }}</b></span><span>加速度标准差 (m/s²)<b>{{ device.parameters['covariance.accel_stddev']?.join(', ') }}</b></span><span>角速度标准差 (rad/s)<b>{{ device.parameters['covariance.gyro_stddev']?.join(', ') }}</b></span></div></details>
+          </section>
+          <p v-if="bodyImuFeedback" class="command-feedback" role="status">{{ bodyImuFeedback }}</p>
+        </div>
+
+        <div class="detail-card management-control-card" data-testid="lidar-settings">
+          <div class="detail-card-head"><strong>激光雷达与内置 IMU</strong><span>{{ lidarCapabilities.driver_available === true ? '驱动运行中' : lidarCapabilities.driver_available === false ? '驱动未运行' : '未查询' }}</span></div>
+          <div class="status-facts">
+            <span>雷达型号 <b>{{ lidarCapabilities.model || '未查询' }}</b></span>
+            <span>设备地址 <b>{{ lidarCapabilities.ip || '未查询' }}</b></span>
+            <span>点云主题 <b>{{ lidarCapabilities.point_topic || '—' }}</b></span>
+            <span>坐标系 <b>{{ lidarCapabilities.frame_id || '—' }}</b></span>
+            <span>内置 IMU <b>{{ lidarCapabilities.imu?.axes ? `${lidarCapabilities.imu.axes} 轴` : '未查询' }}</b></span>
+            <span>IMU 芯片 <b>{{ lidarCapabilities.imu?.model ? `${lidarCapabilities.imu.model}${lidarCapabilities.imu.model_source === 'manufacturer_specification' ? '（厂商规格）' : ''}` : (lidarCapabilities.imu ? '未上报' : '未查询') }}</b></span>
+            <span>IMU 采样率 <b>{{ lidarCapabilities.imu?.nominal_rate_hz ? `${lidarCapabilities.imu.nominal_rate_hz} Hz（标称）` : '未查询' }}</b></span>
+            <span>IMU 主题 <b>{{ lidarCapabilities.imu?.topic || '—' }}</b></span>
+            <span>参数来源 <b>{{ lidarCapabilities.parameters_source === 'driver_readback' ? '驱动读回' : lidarCapabilities.parameters_source === 'startup_config' ? '启动配置' : '未查询' }}</b></span>
+          </div>
+          <fieldset class="setting-row sensor-parameter-fields" :disabled="!lidarCapabilities.parameters || lidarSaving || lidarQuerying">
+            <label class="setting-field">点云发布频率<select v-model.number="lidarSettings.parameters.publish_freq"><option v-for="rate in lidarCapabilities.publish_rates_hz || []" :key="rate" :value="rate">{{ rate }} Hz</option></select></label>
+            <label class="setting-field">传输可靠性<select v-model.number="lidarSettings.parameters.qos_reliability"><option :value="0">尽力传输</option><option :value="1">可靠传输</option></select></label>
+            <label class="setting-field">点云队列<input v-model.number="lidarSettings.parameters.lidar_queue_size" type="number" min="1" max="10000" step="1"></label>
+            <label class="setting-field">IMU 队列<input v-model.number="lidarSettings.parameters.imu_queue_size" type="number" min="1" max="10000" step="1"></label>
+          </fieldset>
+          <div class="setting-actions">
+            <button type="button" class="primary-btn compact-command icon-command" :disabled="!lidarCapabilities.parameters || lidarSaving || lidarQuerying" @click="saveLidarSettings"><Save :size="16" aria-hidden="true" />保存雷达参数</button>
+            <button type="button" class="ghost-btn compact-command icon-command" :disabled="lidarSaving || lidarQuerying" @click="refreshLidarCapabilities"><RefreshCw :size="16" aria-hidden="true" />{{ lidarQuerying ? '查询中' : '查询设备信息' }}</button>
+          </div>
+          <p v-if="lidarFeedback" class="command-feedback" role="status">{{ lidarFeedback }}</p>
         </div>
 
         <div class="detail-card">
@@ -1090,4 +1281,13 @@ onBeforeUnmount(() => {
 .setting-field input, .setting-field select { padding: 6px 8px; border: 1px solid var(--line, #494f55); border-radius: 6px; background: var(--stage-bg, #151719); color: var(--text, #e5e7eb); font-size: 13px; }
 .setting-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 8px 0; }
 .setting-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.sensor-settings-group { display: grid; gap: 12px; border-top: 1px solid var(--line); padding-top: 14px; min-width: 0; }
+.sensor-parameter-fields { margin: 0; padding: 0; border: 0; min-width: 0; }
+.sensor-parameter-fields .setting-field { min-width: 0; flex: 1 1 150px; }
+.sensor-parameter-fields input, .sensor-parameter-fields select { width: 100%; min-width: 0; box-sizing: border-box; }
+.sensor-settings-group .status-facts b, [data-testid="lidar-settings"] .status-facts b { overflow-wrap: anywhere; }
+.icon-command { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.imu-calibration-details { font-size: 12px; color: var(--muted); }
+.imu-calibration-details summary { cursor: pointer; margin-bottom: 10px; }
+[data-testid="body-imu-settings"] .detail-card-head { flex-wrap: wrap; }
 </style>

@@ -1,4 +1,5 @@
 from django.urls import path
+from .sensor_views import RobotImuCapabilitiesView, RobotImuSettingsView, RobotLidarCapabilitiesView, RobotLidarSettingsView
 
 from .views import (
     AlertSkillBindingDetailView,
@@ -178,6 +179,10 @@ urlpatterns = [
     path("robots/<int:robot_id>/realsense-settings/", RobotRealsenseSettingsView.as_view()),
     path("robots/<int:robot_id>/camera-capabilities/", RobotCameraCapabilitiesView.as_view()),
     path("robots/<int:robot_id>/realsense-capabilities/", RobotRealsenseCapabilitiesView.as_view()),
+    path("robots/<int:robot_id>/lidar-settings/", RobotLidarSettingsView.as_view()),
+    path("robots/<int:robot_id>/lidar-capabilities/", RobotLidarCapabilitiesView.as_view()),
+    path("robots/<int:robot_id>/imu-settings/", RobotImuSettingsView.as_view()),
+    path("robots/<int:robot_id>/imu-capabilities/", RobotImuCapabilitiesView.as_view()),
     path("robots/<int:robot_id>/", RobotDetailView.as_view()),
     path("robots/<int:robot_id>/commands/", RobotCommandView.as_view()),
     path("mcp/robots/<int:robot_id>/<str:category>/", RobotMcpTeleopView.as_view()),
