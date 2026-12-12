@@ -6,6 +6,7 @@ import { cacheRobotImuSettings, refreshRobotImuCapabilities, refreshRobotLidarCa
 
 import { fetchMapSummaries, fetchRobotCommand, fetchRobotDetail, fetchRobots, fetchRobotSessions, fetchRobotStatus, fetchRoutes, fetchTaskExecution, refreshRobotCameraCapabilities, refreshRobotRealsenseCapabilities, saveRobotCameraSettings, saveRobotRealsenseSettings, sendRobotCommand, startRobotChargingDock } from '../services/api'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
+import { resolveChargingStatus } from '../utils/chargingStatus.js'
 
 const router = useRouter()
 const robots = ref([])
@@ -34,6 +35,7 @@ const dockMessage = ref('')
 const dockExecution = ref(null)
 const dockRunning = ref(false)
 const batterySamples = ref([])
+const chargeStatusNow = ref(Date.now())
 let chargeRefreshTimer = null
 let dockProgressTimer = null
 const volumeDebounceTimers = {}
@@ -137,14 +139,8 @@ const batteryEnergyText = computed(() => {
   return Number.isFinite(remainingWh) ? '约 ' + remainingWh.toFixed(1) + ' Wh' : '剩余电量未知'
 })
 
-const chargeText = computed(() => {
-  if (!power.value?.available) return '状态未知'
-  if (power.value.thermal_protection || power.value.charge_state === 'thermal_protection') return '过热保护'
-  if (power.value.charging) return '正在充电'
-  if (power.value.charge_state === 'waiting') return '等待充电'
-  if (power.value.charge_state === 'ready') return '充电桩已连接'
-  return '未充电'
-})
+const chargeStatus = computed(() => resolveChargingStatus(liveStatus.value, chargeStatusNow.value))
+const chargeText = computed(() => chargeStatus.value.text)
 
 const chargingEtaText = computed(() => {
   if (!power.value?.charging || power.value?.thermal_protection) return ''
@@ -293,6 +289,7 @@ async function refreshRobotCard(robotId) {
 }
 
 async function refreshChargeStatus() {
+  chargeStatusNow.value = Date.now()
   const robotId = selectedRobot.value?.id
   if (!robotId) return
   try {
@@ -304,6 +301,7 @@ async function refreshChargeStatus() {
       status: {
         ...(liveStatus.value?.status || {}),
         sampled_at: latest.status.sampled_at,
+        received_at: latest.status.received_at,
         power: latest.status.power,
         power_mode: latest.status.power_mode,
       },
@@ -932,13 +930,15 @@ onBeforeUnmount(() => {
           <div class="detail-card management-control-card">
           <div class="detail-card-head">
             <strong>充电与充电桩</strong>
-            <span :class="['state-chip', { ok: power?.charging, warning: power?.thermal_protection }]">{{ chargeText }}</span>
+            <span :class="['state-chip', { ok: chargeStatus.charging, warning: chargeStatus.thermalProtection }]">{{ chargeText }}</span>
           </div>
           <div class="status-facts">
-            <span>蓝牙 <b>{{ power?.bluetooth_connected ? '已连接' : '未连接' }}</b></span>
-            <span>充电极片 <b>{{ power?.charge_pin == null ? '未知' : power.charge_pin === 1 ? '已接触' : '未接触' }}</b></span>
-            <span>负极 <b>{{ power?.negative_contact == null ? '未知' : power.negative_contact === 1 ? '正常' : '异常' }}</b></span>
-            <span>正极 <b>{{ power?.positive_contact == null ? '未知' : power.positive_contact === 1 ? '正常' : '异常' }}</b></span>
+            <span>充电桩连接 <b>{{ chargeStatus.dockText }}</b></span>
+            <span>充电控制器 <b>{{ chargeStatus.controllerText }}</b></span>
+            <span>蓝牙 <b>{{ chargeStatus.bluetoothText }}</b></span>
+            <span>充电极片 <b>{{ chargeStatus.chargePinText }}</b></span>
+            <span>负极 <b>{{ chargeStatus.negativeContactText }}</b></span>
+            <span>正极 <b>{{ chargeStatus.positiveContactText }}</b></span>
             <span>电池温度 <b>{{ power?.temperature_c != null ? `${power.temperature_c} °C` : '未知' }}</b></span>
             <span>温度保护 <b>{{ power?.thermal_protection ? `已触发（阈值 ${power.charging_overheat_threshold_c ?? '未知'} °C）` : `未触发（阈值 ${power?.charging_overheat_threshold_c != null ? `${power.charging_overheat_threshold_c} °C` : '未知'}）` }}</b></span>
             <span>BMS 状态码 <b>{{ power?.error_code ?? '未知' }}</b></span>

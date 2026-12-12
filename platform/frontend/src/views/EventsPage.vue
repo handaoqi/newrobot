@@ -680,28 +680,6 @@ onBeforeUnmount(() => {
           <span class="panel-badge">{{ selectedEvent.risk_label }}风险</span>
         </div>
         <div class="detail-stack">
-          <div class="event-location-detail" data-testid="event-location-detail">
-            <strong>位置说明</strong>
-            <p>{{ selectedEvent.location_description || '' }}</p>
-          </div>
-          <div class="event-satellite-detail" data-testid="event-satellite-detail">
-            <strong>卫星地图</strong>
-            <button
-              v-if="getSatelliteImage(selectedEvent)"
-              type="button"
-              class="event-satellite-image event-image-trigger"
-              aria-label="全屏查看卫星地图"
-              title="查看卫星地图"
-              @click="openFullscreenImage(selectedEvent, true)"
-            >
-              <img :src="getSatelliteImage(selectedEvent)" alt="事件发生位置的卫星地图" @error="satelliteImageFailed(selectedEvent)" />
-              <Expand :size="18" class="satellite-expand" aria-hidden="true" />
-            </button>
-            <div v-else class="event-satellite-image event-satellite-empty"></div>
-            <p v-if="getSatelliteImage(selectedEvent) && selectedEvent.navigation_context?.rtk" class="event-rtk-coordinate">
-              WGS84 · {{ selectedEvent.navigation_context.rtk.latitude }}，{{ selectedEvent.navigation_context.rtk.longitude }}
-            </p>
-          </div>
           <button
             type="button"
             class="event-image-frame event-image-trigger"
@@ -732,6 +710,28 @@ onBeforeUnmount(() => {
               y={{ selectedEvent.bbox_y }},
               w={{ selectedEvent.bbox_width }},
               h={{ selectedEvent.bbox_height }}
+            </p>
+          </div>
+          <div class="event-location-detail" data-testid="event-location-detail">
+            <strong>位置说明</strong>
+            <p>{{ selectedEvent.location_description || '' }}</p>
+          </div>
+          <div class="event-satellite-detail" data-testid="event-satellite-detail">
+            <strong>卫星地图</strong>
+            <button
+              v-if="getSatelliteImage(selectedEvent)"
+              type="button"
+              class="event-satellite-image event-image-trigger"
+              aria-label="全屏查看卫星地图"
+              title="查看卫星地图"
+              @click="openFullscreenImage(selectedEvent, true)"
+            >
+              <img :src="getSatelliteImage(selectedEvent)" alt="事件发生位置的卫星地图" @error="satelliteImageFailed(selectedEvent)" />
+              <Expand :size="18" class="satellite-expand" aria-hidden="true" />
+            </button>
+            <div v-else class="event-satellite-image event-satellite-empty"></div>
+            <p v-if="getSatelliteImage(selectedEvent) && selectedEvent.navigation_context?.rtk" class="event-rtk-coordinate">
+              WGS84 · {{ selectedEvent.navigation_context.rtk.latitude }}，{{ selectedEvent.navigation_context.rtk.longitude }}
             </p>
           </div>
           <div class="detail-card">
