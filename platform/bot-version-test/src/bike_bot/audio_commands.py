@@ -508,7 +508,8 @@ class AudioCommandClient:
         *,
         allow_single_fallback: bool,
     ) -> PlaybackOutcome:
-
+        if cancel_event.is_set():
+            raise PlaybackSuperseded("replaced before audio precheck")
         remote_path = f"{self.config.audio_playback.remote_temp_dir.rstrip('/')}/roamerx-sync-{os.getpid()}.wav"
         remote_helper = f"{self.config.audio_playback.remote_temp_dir.rstrip('/')}/roamerx-sync-audio-player.py"
         local_process: subprocess.Popen | None = None
@@ -545,6 +546,9 @@ class AudioCommandClient:
             unavailable["3588"] = str(exc)
 
         if unavailable:
+            if client is not None:
+                client.close()
+                client = None
             if not allow_single_fallback:
                 raise RuntimeError(self._format_unavailable_outputs(unavailable))
             if cancel_event.is_set():
@@ -554,9 +558,6 @@ class AudioCommandClient:
                 player = self._play_audio_local(local_path, cancel_event, alert_mode=True)
                 return PlaybackOutcome(player, "single_nx", ("nx",), unavailable)
             if "3588" not in unavailable:
-                if client is not None:
-                    client.close()
-                    client = None
                 LOGGER.warning("NX audio unavailable; using 3588 speaker: %s", unavailable["nx"])
                 player = self._play_audio_remote(local_path, cancel_event, alert_mode=True)
                 return PlaybackOutcome(player, "single_3588", ("3588",), unavailable)
@@ -621,6 +622,8 @@ class AudioCommandClient:
                 )
             if not nx_ok and not remote_ok:
                 raise RuntimeError("neither speaker became ready")
+            if cancel_event.is_set():
+                raise PlaybackSuperseded("replaced before synchronized playback")
 
             common_target = time.clock_gettime_ns(time.CLOCK_TAI) + int(
                 self.config.audio_playback.sync_lead_time_ms * 1_000_000
