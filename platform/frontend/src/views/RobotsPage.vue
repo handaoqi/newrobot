@@ -1089,5 +1089,5 @@ onBeforeUnmount(() => {
 .setting-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted, #adb5bd); }
 .setting-field input, .setting-field select { padding: 6px 8px; border: 1px solid var(--line, #494f55); border-radius: 6px; background: var(--stage-bg, #151719); color: var(--text, #e5e7eb); font-size: 13px; }
 .setting-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 8px 0; }
-.setting-actions { display: flex; gap: 8px; margin-top: 8px; }
+.setting-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 </style>
