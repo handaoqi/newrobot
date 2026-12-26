@@ -11,8 +11,41 @@ from ..models import InspectionEvent, MediaAsset, Robot, TaskExecution, Trajecto
 from .event_location_service import freeze_location, telemetry_event_location
 
 
+def vehicle_parking_class(detection: dict) -> str:
+    """Normalize detected vehicle class into bicycle / motorcycle / car."""
+    classes = {
+        str(detection.get(field) or "").strip().lower()
+        for field in ("object_class", "class")
+    }
+    if classes & {"car", "automobile", "vehicle", "汽车", "机动车"}:
+        return "car"
+    if classes & {"motorcycle", "motorbike", "ebike", "e-bike", "scooter", "电动车", "电瓶车", "电动自行车", "摩托车"}:
+        return "motorcycle"
+    return "bicycle"
+
+
+def vehicle_parking_label(detection: dict) -> str:
+    """Return distinct human-readable title per vehicle class."""
+    cls = vehicle_parking_class(detection)
+    if cls == "car":
+        return "机动车违停"
+    if cls == "motorcycle":
+        return "电动自行车/摩托车违停"
+    return "自行车违停"
+
+
+def vehicle_parking_speech_text(detection: dict, fallback_text: str) -> str:
+    """Return distinct broadcast speech text per vehicle class using one consistent template."""
+    cls = vehicle_parking_class(detection)
+    if cls == "car":
+        return "您好，这里禁止机动车长时间停放，请尽快驶离指定区域，感谢配合。"
+    if cls == "motorcycle":
+        return "您好，这里禁止电动自行车和摩托车长时间停放，请尽快驶离指定区域，感谢配合。"
+    return fallback_text or "您好，这里禁止自行车长时间停放，请尽快驶离指定区域，感谢配合。"
+
+
 def is_bicycle_detection(detection: dict) -> bool:
-    """Keep the business event center scoped to bicycle alerts."""
+    """Keep the business event center scoped to vehicle illegal parking alerts."""
     values = {
         str(detection.get(field) or "").strip().lower()
         for field in ("object_class", "class", "type", "event_type", "label")
@@ -25,6 +58,9 @@ def is_bicycle_detection(detection: dict) -> bool:
         "自行车",
         "vehicle_illegal_parking",
         "自行车违停",
+        "机动车违停",
+        "电动自行车/摩托车违停",
+        "车辆违停",
     }:
         return True
     return any("自行车" in value or "bicycle" in value for value in values)
@@ -280,9 +316,14 @@ class AlertService:
             return AlertService._merge_bicycle_event(existing, detection), False
 
         bbox = detection.get("bbox") or {}
+        _resolved_label = (
+            vehicle_parking_label(detection)
+            if is_bicycle_detection(detection)
+            else (detection.get("label") or detection.get("type") or "AI识别事件")
+        )
         event = InspectionEvent.objects.create(
             robot=locked_robot,
-            title=detection.get("label") or detection.get("type") or "AI识别事件",
+            title=_resolved_label,
             event_type=detection.get("type", "generic_detection"),
             location=location,
             detected_at=detection.get("event_time") or reported_at,
@@ -290,7 +331,7 @@ class AlertService:
             risk_level=detection.get("risk_level", "medium"),
             status="pending",
             snapshot_url=detection.get("snapshot_url", ""),
-            description=f"板端识别上报: {detection.get('label') or detection.get('type')}",
+            description=f"板端识别上报: {_resolved_label}",
             camera_id=detection.get("camera_id") or camera_id,
             stream_id=detection.get("stream_id") or stream_id,
             object_class=detection.get("object_class", ""),

@@ -72,7 +72,12 @@ from .models import (
 from .permissions import IsAudioDeviceCredential, IsAuthenticatedOrDeviceCredential
 from .map_loop_review import LoopReviewError, audit_map_package, normalize_thresholds
 from .realtime import event_broker, sse_stream
-from .services.alert_service import AlertService, is_bicycle_detection
+from .services.alert_service import (
+    AlertService,
+    is_bicycle_detection,
+    vehicle_parking_label,
+    vehicle_parking_speech_text,
+)
 from .services.command_service import CommandService
 from .services.docking_service import DockingDispatchError, dispatch_docking_task
 from .services.schedule_service import ScheduleService
@@ -205,8 +210,10 @@ def queue_bicycle_departure_speech(request, robot: Robot, detection: dict, event
         LOGGER.warning("automatic bicycle speech template missing: %s", settings.BICYCLE_AUTO_SPEECH_TEMPLATE_NAME)
         return None
 
+    _speech_text = vehicle_parking_speech_text(detection, template.text)
+    _speech_label = vehicle_parking_label(detection)
     try:
-        saved_path, cache_hit = tts_service.synthesize_speech(template.text)
+        saved_path, cache_hit = tts_service.synthesize_speech(_speech_text)
     except Exception:
         LOGGER.exception("automatic bicycle speech synthesis failed robot=%s event=%s", robot.code, event.event_id)
         return None
@@ -220,8 +227,8 @@ def queue_bicycle_departure_speech(request, robot: Robot, detection: dict, event
             action="play_audio",
             payload={
                 "audio_url": build_public_media_url(request, saved_path),
-                "audio_name": template.name,
-                "text": template.text,
+                "audio_name": f"{_speech_label}自动播报",
+                "text": _speech_text,
                 "source": "vision_bicycle_auto",
                 "alert_skill": "bicycle_alert",
                 "dual_output": True,
