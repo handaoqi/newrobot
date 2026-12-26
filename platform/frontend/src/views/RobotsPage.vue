@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Power, RefreshCw, Save } from '@lucide/vue'
+import { RefreshCw, Save } from '@lucide/vue'
 import { cacheRobotImuSettings, refreshRobotImuCapabilities, refreshRobotLidarCapabilities, saveRobotLidarSettings } from '../services/api'
 
 import { fetchMapSummaries, fetchRobotCommand, fetchRobotDetail, fetchRobots, fetchRobotSessions, fetchRobotStatus, fetchRoutes, fetchTaskExecution, refreshRobotCameraCapabilities, refreshRobotRealsenseCapabilities, saveRobotCameraSettings, saveRobotRealsenseSettings, sendRobotCommand, startRobotChargingDock } from '../services/api'
@@ -914,17 +914,21 @@ onBeforeUnmount(() => {
             <strong>{{ selectedRobot.firmware_version }}</strong>
             <span>固件版本</span>
           </div>
-          <div class="metric-card" :class="{ 'metric-card-active': powerMode?.mode === 'cooling_standby', 'metric-card-warning': powerMode?.transition_state === 'error' }">
-            <strong>{{ powerModeText }}</strong>
-            <span>工作模式</span>
-            <small>{{ powerModeStateText }}</small>
-            <button
-              type="button"
-              class="primary-btn compact-command work-mode-button"
-              :disabled="powerControlPending || !['normal', 'cooling_standby'].includes(powerMode?.mode) || liveStatus?.connection_status !== 'online'"
-              @click="setWorkMode(powerMode.mode === 'normal' ? 'cooling_standby' : 'normal')"
-            ><Power :size="14" />{{ modeTogglePending ? '切换中' : powerMode?.mode === 'normal' ? '省电待机' : '正常工作' }}</button>
-            <small v-if="modeAlignMessage" role="status">{{ modeAlignMessage }}</small>
+          <div class="metric-card battery-metric-card" :class="{ 'metric-card-active': powerMode?.mode === 'cooling_standby', 'metric-card-warning': powerMode?.transition_state === 'error' }">
+            <div class="battery-metric-copy">
+              <strong>{{ powerModeText }}</strong>
+              <span>工作模式</span>
+              <small>{{ powerModeStateText }}</small>
+            </div>
+            <div class="battery-charge-actions">
+              <button
+                type="button"
+                class="primary-btn compact-command"
+                :disabled="powerControlPending || !['normal', 'cooling_standby'].includes(powerMode?.mode) || liveStatus?.connection_status !== 'online'"
+                @click="setWorkMode(powerMode.mode === 'normal' ? 'cooling_standby' : 'normal')"
+              >{{ modeTogglePending ? '切换中' : powerMode?.mode === 'normal' ? '省电待机' : '正常工作' }}</button>
+              <small v-if="modeAlignMessage" class="charge-command-feedback" role="status">{{ modeAlignMessage }}</small>
+            </div>
           </div>
         </div>
 
@@ -1292,7 +1296,6 @@ onBeforeUnmount(() => {
 .sensor-parameter-fields input, .sensor-parameter-fields select { width: 100%; min-width: 0; box-sizing: border-box; }
 .sensor-settings-group .status-facts b, [data-testid="lidar-settings"] .status-facts b { overflow-wrap: anywhere; }
 .icon-command { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
-.work-mode-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; max-width: 100%; white-space: normal; }
 @media (max-width: 900px) {
   :global(.dashboard-shell:has(.robot-management-grid)) { grid-template-columns: minmax(0, 1fr); }
   :global(.main-layout:has(.robot-management-grid)), .page-section, .detail-panel, .list-panel { min-width: 0; }
@@ -1300,6 +1303,12 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 680px) {
   .metrics-grid, .status-facts { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 380px) {
+  .battery-metric-card { grid-template-columns: minmax(0, 1fr); }
+  .battery-charge-actions { align-items: stretch; }
+  .battery-charge-actions button { width: 100%; }
+  .charge-command-feedback { width: auto; }
 }
 .imu-calibration-details { font-size: 12px; color: var(--muted); }
 .imu-calibration-details summary { cursor: pointer; margin-bottom: 10px; }
