@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
@@ -38,27 +39,48 @@ function realsenseLayoutPlugin() {
   }
 }
 
+function webtermEntryPlugin() {
+  const middleware = (request, _response, next) => {
+    const url = new URL(request.url, 'http://localhost')
+    if (/^\/webterm\/[^/]+\/?$/.test(url.pathname)) request.url = `/webterm.html${url.search}`
+    next()
+  }
+  return {
+    name: 'standalone-webterm-entry',
+    configureServer(server) { server.middlewares.use(middleware) },
+    configurePreviewServer(server) { server.middlewares.use(middleware) },
+  }
+}
+
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
   const isContainerBuild = (process.env.VITE_BUILD_TARGET || '').trim() === 'container'
   return {
-    plugins: [vue(), realsenseLayoutPlugin(), ...(isContainerBuild ? [containerModulesPlugin()] : [])],
-    ...(isContainerBuild ? {} : {
-      build: {
-        rollupOptions: {
+    plugins: [vue(), realsenseLayoutPlugin(), webtermEntryPlugin(), ...(isContainerBuild ? [containerModulesPlugin()] : [])],
+    build: {
+      rollupOptions: {
+        input: {
+          main: fileURLToPath(new URL('./index.html', import.meta.url)),
+          webterm: fileURLToPath(new URL('./webterm.html', import.meta.url)),
+        },
+        ...(isContainerBuild ? {} : {
           output: {
             manualChunks(id) {
               if (id.includes('/node_modules/three/')) return 'scene-three'
               if (id.includes('/node_modules/@mcap/') || id.includes('/node_modules/@foxglove/') || id.includes('/node_modules/fzstd/')) return 'ros-replay'
             },
           },
-        },
+        }),
       },
-    }),
+    },
     server: {
       host: '0.0.0.0',
       port: 5173,
       proxy: {
+        '/webterm-ws/': {
+          target: 'ws://127.0.0.1:8766',
+          ws: true,
+        },
         '/realsense/ws': {
           target: 'ws://127.0.0.1:8765',
           ws: true,

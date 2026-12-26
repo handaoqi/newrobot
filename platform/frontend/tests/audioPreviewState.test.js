@@ -26,6 +26,21 @@ test('labels a 3588-only preview', () => {
   }), '3588告警对讲音响试播完成（NX扩音不可用）')
 })
 
+test('labels all three outputs and Bluetooth-only playback', () => {
+  assert.equal(audioPreviewResultLabel({ status: 'finished', response_payload: {
+    playback_mode: 'multi', active_outputs: ['nx', '3588', '3588_bluetooth'],
+  } }), '三音响试播完成')
+  assert.equal(audioPreviewResultLabel({ status: 'finished', response_payload: {
+    playback_mode: 'single_3588_bluetooth', active_outputs: ['3588_bluetooth'],
+  } }), '3588蓝牙扩音器试播完成')
+})
+
+test('partial playback names the actual outputs and unavailable speaker', () => {
+  assert.equal(audioPreviewResultLabel({ status: 'finished', response_payload: {
+    playback_mode: 'dual', active_outputs: ['3588', '3588_bluetooth'], unavailable_outputs: { nx: 'offline' },
+  } }), '3588告警对讲音响、3588蓝牙扩音器试播完成（NX扩音扬声器不可用）')
+})
+
 test('surfaces the device failure reason', () => {
   assert.throws(
     () => audioPreviewResultLabel({ status: 'failed', error_message: 'nx=offline; 3588=offline' }),

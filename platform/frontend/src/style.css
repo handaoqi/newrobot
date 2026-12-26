@@ -1490,7 +1490,7 @@ a { color: inherit; }
 }
 .alert-audio-status {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
 }
@@ -1502,7 +1502,7 @@ a { color: inherit; }
   border-left: 1px solid var(--line);
 }
 .alert-audio-status > span:first-child { border-left: 0; }
-.alert-audio-status small { color: var(--muted); font-size: 12px; }
+.alert-audio-status small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .alert-audio-status strong { overflow-wrap: anywhere; color: var(--text); font-size: 14px; }
 .alert-audio-status .offline strong { color: var(--danger); }
 .alert-skill-heading span,

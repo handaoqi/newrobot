@@ -140,6 +140,29 @@ async function connectedTerminal(context, page, options = {}) {
   return messages
 }
 
+test('standalone terminal does not load the platform module catalog', async ({ context, page }) => {
+  await prepare(context)
+  const configRequests = []
+  await context.route('**/modules.json', route => {
+    configRequests.push(route.request().url())
+    return route.fulfill({ json: {
+      schema_version: 1, release_version: 'v1.0.0', enabled_modules: ['future-platform-module'],
+    } })
+  })
+  await context.routeWebSocket('**/webterm-ws/', socket => {
+    socket.onMessage(raw => {
+      if (JSON.parse(String(raw)).type === 'auth') socket.send(JSON.stringify({ type: 'ready' }))
+    })
+  })
+
+  await page.goto('/webterm/1')
+
+  await expect(page.getByRole('status')).toHaveText('SSH 会话')
+  await expect(page.locator('.xterm-screen')).toBeVisible()
+  expect(configRequests).toEqual([])
+  expect(page.url()).not.toContain('configuration-error')
+})
+
 for (const width of [1440, 390]) {
   test(`right scrollbar drags through replayed history at ${width}px`, async ({ context, page }) => {
     await page.setViewportSize({ width, height: 844 })

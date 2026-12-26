@@ -17,9 +17,8 @@ ssh 3588 'sudo bash /home/firefly/dogrobot-runtime/scripts/install-bluetooth-aud
 
 The installer requires PulseAudio, its Bluetooth module, python3-dbus and
 python3-gi. It enables the firefly user manager at boot, keeps PulseAudio
-alive while idle, and enables the user reconnect timer. If PulseAudio was
-already running with an older configuration, restart its user service once
-after installation. No motion service is involved.
+alive while idle, and enables the user reconnect timer. It restarts PulseAudio
+when its managed configuration changes. No motion service is involved.
 
 ## Selection And Reconnection
 

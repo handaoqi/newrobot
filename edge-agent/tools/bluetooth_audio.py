@@ -301,10 +301,18 @@ def main() -> int:
     else:
         args.state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with args.state_path.with_suffix(".lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError("Another Bluetooth operation is in progress")
+            deadline = time.monotonic() + 15
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if args.action == "reconnect":
+                        print(json.dumps({"reconnect": "busy"}), flush=True)
+                        return 0
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Another Bluetooth operation is in progress; retry shortly")
+                    time.sleep(0.1)
             result = getattr(controller, args.action)(
                 *([args.volume] if args.action == "volume" else [args.address] if args.address else [])
             )

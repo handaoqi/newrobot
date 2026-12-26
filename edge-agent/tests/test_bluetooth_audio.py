@@ -14,15 +14,39 @@ from roamerx_edge.protocol import ProtocolError, decode_message
 ADDRESS = "4B:5C:9B:45:47:B0"
 
 
-def helper_class():
+def load_helper():
     spec = importlib.util.spec_from_file_location("bluetooth_audio", Path(__file__).parents[1] / "tools/bluetooth_audio.py")
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
-    return helper.BluetoothAudio
+    return helper
+
+
+def helper_class():
+    return load_helper().BluetoothAudio
+
+
+@pytest.mark.parametrize("action", ["scan", "reconnect"])
+def test_user_operations_wait_and_background_reconnect_yields(tmp_path, action):
+    helper = load_helper()
+    with patch.object(helper, "BluetoothAudio") as controller, patch.object(
+        helper.fcntl, "flock", side_effect=[BlockingIOError(), None]
+    ) as flock, patch.object(helper.time, "sleep") as sleep, patch(
+        "sys.argv", ["bluetooth-audio", "--action", action, "--state-path", str(tmp_path / "speaker.json")]
+    ):
+        controller.return_value.scan.return_value = {"devices": []}
+        assert helper.main() == 0
+    if action == "scan":
+        assert flock.call_count == 2
+        sleep.assert_called_once_with(0.1)
+        controller.return_value.scan.assert_called_once()
+    else:
+        assert flock.call_count == 1
+        controller.return_value.reconnect.assert_not_called()
 
 
 def test_saved_selection_retains_volume_and_manual_disconnect_pauses_reconnect(tmp_path):
-    controller = helper_class().__new__(helper_class())
+    cls = helper_class()
+    controller = cls.__new__(cls)
     controller.state_path = tmp_path / "speaker.json"
     controller.save(ADDRESS, "TG-117", volume=73)
     controller.save(ADDRESS, "TG-117", auto_connect=False)
@@ -36,7 +60,8 @@ def test_saved_selection_retains_volume_and_manual_disconnect_pauses_reconnect(t
 
 def test_reconnect_only_connects_when_selected_output_is_offline(tmp_path):
     from unittest.mock import Mock
-    controller = helper_class().__new__(helper_class())
+    cls = helper_class()
+    controller = cls.__new__(cls)
     controller.state_path = tmp_path / "speaker.json"
     controller.save(ADDRESS, "TG-117")
     controller.status = Mock(return_value={"speaker": {"online": True}})

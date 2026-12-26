@@ -321,6 +321,13 @@ assets in the existing frontend assets directory. The main platform entry was
 preserved. The prior webterm entry, service module and nginx snippet are in
 `/opt/roamerx/shared/backups/webterm-frontend-20261212-073951`.
 
+The source build now produces `frontend/dist/webterm.html` alongside the main
+platform entry. The nginx webterm snippet serves that independent entry for
+`/webterm/<robot-id>`; Vite development and preview servers use the same routing.
+Publish the entry together with its content-hashed assets before reloading
+nginx. The terminal does not load the platform module catalog, so an unrelated
+module configuration change cannot prevent an SSH terminal from opening.
+
 The SSH activity collector counts transport logins, not retained tmux sessions.
 After a shell outlives its original SSH login, the existing collector may be
 unable to attribute subsequent commands to a new login; it does not silently

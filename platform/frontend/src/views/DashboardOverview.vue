@@ -115,6 +115,7 @@ const eventImages = ['/images/event-1.jpg', '/images/event-2.jpg', '/images/even
 const latestRobot = computed(() => selectedRobot.value || overview.value?.latest_robot || null)
 const speaker3588Status = computed(() => robotLiveStatus.value?.audio?.speaker_3588 || null)
 const speakerNxStatus = computed(() => robotLiveStatus.value?.audio?.speaker_nx || null)
+const speakerBluetoothStatus = computed(() => robotLiveStatus.value?.audio?.speaker_3588_bluetooth || null)
 const displayedBatteryPercent = computed(() => {
   if (switchingRobot.value) return null
   return resolveBatteryPercent(robotLiveStatus.value, latestRobot.value)
@@ -1157,10 +1158,10 @@ function handleVisibilityChange() {
           <div class="alert-skill-heading">
             <div>
               <strong>告警技能</strong>
-              <span>双音响同步播报；NX扩音不可用时使用3588告警对讲音响</span>
+              <span>三音响同步播报</span>
             </div>
             <div class="alert-skill-badges">
-              <span class="panel-badge">双音响</span>
+              <span class="panel-badge">三音响</span>
               <span class="panel-badge alert-effect-badge">炸麦</span>
             </div>
           </div>
@@ -1175,6 +1176,11 @@ function handleVisibilityChange() {
             <span :class="{ offline: !speakerNxStatus?.online }">
               <small>NX扩音扬声器</small>
               <strong>{{ speakerNxStatus?.online ? `${speakerNxStatus.volume_percent}%` : '离线' }}</strong>
+            </span>
+            <span :class="{ offline: !speakerBluetoothStatus?.online }" data-testid="alert-bluetooth-speaker">
+              <small>3588蓝牙扩音器</small>
+              <strong>{{ speakerBluetoothStatus?.online ? (speakerBluetoothStatus.muted ? '已连接 · 静音' : `已连接 · ${speakerBluetoothStatus.volume_percent ?? '--'}%`) : (speakerBluetoothStatus ? '未连接' : '未上报') }}</strong>
+              <small v-if="speakerBluetoothStatus?.device">{{ speakerBluetoothStatus.device }}</small>
             </span>
           </div>
           <div class="alert-skill-list">
@@ -1203,7 +1209,7 @@ function handleVisibilityChange() {
                 <button
                   type="button"
                   class="primary-btn"
-                  :title="alertSkillHasUnsavedChanges(skill) ? '请先保存当前模板配置' : '使用可用音响试播，NX扩音不可用时使用3588告警对讲音响'"
+                  :title="alertSkillHasUnsavedChanges(skill) ? '请先保存当前模板配置' : '使用在线音响试播'"
                   :disabled="!skill.template_id || !latestRobot?.id || Boolean(alertSkillSaving) || Boolean(alertSkillPreviewing) || alertSkillHasUnsavedChanges(skill)"
                   @click="previewBoundAlertSkill(skill)"
                 >

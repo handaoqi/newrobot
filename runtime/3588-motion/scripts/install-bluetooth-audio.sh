@@ -15,6 +15,8 @@ for package in pulseaudio pulseaudio-module-bluetooth python3-dbus python3-gi; d
   dpkg-query -W -f='${Status}' "$package" | grep -q 'install ok installed'
 done
 test -r "$assets/bluetooth_audio.py"
+pulse_config_changed=false
+cmp -s "$assets/pulse-daemon.conf" "$audio_home/.config/pulse/daemon.conf" || pulse_config_changed=true
 install -d -o "$audio_user" -g "$audio_user" -m 0755 "$audio_home/.config/pulse" "$audio_home/.config/systemd/user"
 install -o "$audio_user" -g "$audio_user" -m 0644 "$assets/pulse-daemon.conf" "$audio_home/.config/pulse/daemon.conf"
 install -o "$audio_user" -g "$audio_user" -m 0644 "$assets/roamerx-bluetooth-audio-reconnect.service" "$assets/roamerx-bluetooth-audio-reconnect.timer" "$audio_home/.config/systemd/user/"
@@ -26,3 +28,7 @@ runuser -u "$audio_user" -- env XDG_RUNTIME_DIR="/run/user/$audio_uid" DBUS_SESS
   systemctl --user daemon-reload
 runuser -u "$audio_user" -- env XDG_RUNTIME_DIR="/run/user/$audio_uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$audio_uid/bus" \
   systemctl --user enable --now pulseaudio.socket pulseaudio.service roamerx-bluetooth-audio-reconnect.timer
+if "$pulse_config_changed"; then
+  runuser -u "$audio_user" -- env XDG_RUNTIME_DIR="/run/user/$audio_uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$audio_uid/bus" \
+    systemctl --user restart pulseaudio.service
+fi

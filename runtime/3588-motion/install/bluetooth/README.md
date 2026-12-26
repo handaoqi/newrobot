@@ -50,3 +50,6 @@ module dependencies, enables boot loading, and unblocks Bluetooth.
 Bluetooth audio additionally requires the matching Ubuntu
 `pulseaudio-module-bluetooth` package, version
 `1:15.99.1+dfsg1-1ubuntu2.2` on this board.
+
+Audio control, persistent PulseAudio, startup reconnection and synchronized
+alerts are described in [the audio runbook](../../../../docs/BLUETOOTH_AUDIO.md).
