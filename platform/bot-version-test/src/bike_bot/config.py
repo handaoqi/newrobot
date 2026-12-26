@@ -135,6 +135,9 @@ class AudioPlaybackConfig:
     remote_alsa_device: str = ""
     local_latency_compensation_ms: float = 0.0
     remote_latency_compensation_ms: float = 0.0
+    bluetooth_enabled: bool = True
+    bluetooth_helper: str = "/home/firefly/dogrobot-runtime/bin/bluetooth-audio"
+    bluetooth_latency_compensation_ms: float = 150.0
 
 
 @dataclass

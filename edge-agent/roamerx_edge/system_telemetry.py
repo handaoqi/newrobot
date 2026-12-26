@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .config import ChargeControlConfig, TelemetryConfig
+from .config import AudioControlConfig, ChargeControlConfig, TelemetryConfig
+from .audio_control_adapter import bluetooth_audio_payload
 from .telemetry_collector import TelemetryCollector
 
 
@@ -46,11 +47,13 @@ class SystemTelemetryProbe:
         telemetry: TelemetryCollector,
         charge_config: ChargeControlConfig | None = None,
         runner: Callable[[list[str], float], CommandResult] = _run,
+        audio_config: AudioControlConfig | None = None,
     ) -> None:
         self.config = config
         self.telemetry = telemetry
         self.charge_config = charge_config or ChargeControlConfig()
         self.runner = runner
+        self.audio_config = audio_config or AudioControlConfig()
         self._last_legacy_status: dict[str, int | bool | None] = {}
         self._last_legacy_status_at = 0.0
         self._power_poll_lock = threading.Lock()
@@ -425,7 +428,19 @@ class SystemTelemetryProbe:
         remote_sink = re.search(r"__SINK__:(\S+)", remote.stdout)
         local_card = re.search(r"__CARD__:(\S+)", local.stdout)
         local_control = re.search(r"__CONTROL__:(.+)", local.stdout)
+        try:
+            bluetooth_result = self.runner(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", self.audio_config.remote_host,
+                 shlex.join(["python3", self.audio_config.bluetooth_helper, "--action", "status"])],
+                8,
+            )
+            bluetooth = json.loads(bluetooth_result.stdout)
+            if bluetooth_result.returncode or not isinstance(bluetooth, dict):
+                raise ValueError("Bluetooth status is unavailable")
+        except Exception as exc:
+            bluetooth = {"available": False, "powered": False, "devices": [], "error": str(exc)}
         self.telemetry.on_audio(
+            **bluetooth_audio_payload(bluetooth),
             speaker_3588={
                 "online": bool(remote_volume),
                 "volume_percent": int(remote_volume.group(1)) if remote_volume else None,

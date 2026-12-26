@@ -53,6 +53,12 @@ known_hosts*
 /.codex-robot-write-test
 /.bashrc.before-*
 /.profile.before-*
+/.gitconfig
+/.npmrc
+/.dsh/
+/.nv/
+/.net_guard.state
+/.revtunnel.lock
 
 # Local permission probes and generated symlink inventories.
 **/*.write_test
@@ -82,3 +88,24 @@ known_hosts*
 /vscode-remote:/
 /roamerx-platform-docker-validation-*.tar.gz
 /roamerx-platform-docker-validation-*.sha256
+
+# Local backups, diagnostic exports, and generated ROS build trees.
+/edge-agent/roamerx_edge/*.bak*
+/robot/script/robot/*.bak*
+/robot/src/slam/src/config/*.bak*
+/robot/build-target/
+/robot/install-target/
+/robot/script/robot/OUTAGE_*.txt
+/robot/script/robot/SSH_OUTAGE_DETECTION_AND_REPAIR_*.docx
+/robot/script/robot/SSH_OUTAGE_DETECTION_AND_REPAIR_*.pdf
+/robot/script/robot/THREE_PLANS_*.docx
+/robot/script/robot/THREE_PLANS_*.pdf
+/roamerx-mapping-export.*.tar
+/generated-alert-images/
+/snapshots/
+
+# Compiled PTv3 installations and model outputs are reproduced from the
+# versioned deployment metadata and build scripts.
+/runtime/nx-edge/install/ptv3/
+/runtime/nx-edge/install/models/scene/autoware-ptv3-v4/*.onnx
+/runtime/nx-edge/install/models/scene/autoware-ptv3-v4/*.engine

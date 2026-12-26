@@ -1169,6 +1169,7 @@ class RobotCommandView(APIView):
         "motion_start": "motion.start",
         "motion_stop": "motion.stop",
         "audio_volume": "audio.volume",
+        "audio_bluetooth": "audio.bluetooth",
     }
 
     def post(self, request, robot_id):
@@ -1202,7 +1203,7 @@ class RobotCommandView(APIView):
                     command_type=command_type,
                     payload=payload,
                     operator=request.user if request.user.is_authenticated else None,
-                    expiry_seconds=180 if action == "skill" else (30 if action in {"charge_start", "charge_stop", "motion_start", "motion_stop", "power_mode"} else 10),
+                    expiry_seconds=180 if action == "skill" else (90 if action == "audio_bluetooth" else (30 if action in {"charge_start", "charge_stop", "motion_start", "motion_stop", "power_mode"} else 10)),
                 )
             return Response(RemoteCommandSerializer(command).data, status=status.HTTP_202_ACCEPTED)
 

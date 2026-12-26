@@ -1898,6 +1898,12 @@ class CommandProcessor:
     def _execute_audio(self, envelope: MessageEnvelope, started_at: str) -> dict:
         if not self.audio_control_adapter:
             raise ProtocolError("AUDIO_CONTROL_UNAVAILABLE", "audio control adapter is not configured")
+        if envelope.message_type == "audio.bluetooth":
+            command = envelope.payload.get("command") or {}
+            result_payload = self.audio_control_adapter.bluetooth(
+                str(command.get("operation") or "status"), str(command.get("address") or ""),
+            )
+            return build_result(envelope, status="succeeded", result=result_payload, started_at=started_at)
         if envelope.message_type != "audio.volume":
             raise ProtocolError("UNSUPPORTED_COMMAND", envelope.message_type)
         command = envelope.payload.get("command") or {}

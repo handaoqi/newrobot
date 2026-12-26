@@ -135,6 +135,7 @@ class EdgeAgentApplication:
             config.telemetry,
             self.telemetry,
             config.charge_control,
+            audio_config=config.audio_control,
         )
         self.mqtt = EdgeMqttClient(config, self.store)
         self.ssh_activity = SshActivityBridge(self.mqtt, config)
@@ -551,6 +552,7 @@ class EdgeAgentApplication:
                     "motion.start",
                     "motion.stop",
                     "audio.volume",
+                    "audio.bluetooth",
                     "map.activate",
                     "map.optimize",
                     "map.boundary_apply",

@@ -113,6 +113,43 @@ class AudioCommandChainTests(APITestCase):
         self.assertEqual(response.data["status"], "succeeded")
         self.assertEqual(response.data["result_payload"]["volume"], 64)
 
+    @patch.object(Robot, "effective_connection_status", return_value="online")
+    def test_bluetooth_controls_use_remote_command_chain(self, _online):
+        for operation in ("status", "scan", "connect", "disconnect"):
+            payload = {"operation": operation}
+            if operation in {"connect", "disconnect"}:
+                payload["address"] = "4b:5c:9b:45:47:b0"
+            response = self.web_client.post(
+                f"/api/robots/{self.robot.id}/commands/",
+                {"action": "audio_bluetooth", "payload": payload}, format="json",
+            )
+            self.assertEqual(response.status_code, 202, response.data)
+            command = RemoteCommand.objects.get(pk=response.data["id"])
+            self.assertEqual(command.command_type, "audio.bluetooth")
+            self.assertGreater((command.expires_at - timezone.now()).total_seconds(), 60)
+            if "address" in payload:
+                self.assertEqual(command.payload["address"], payload["address"].upper())
+
+    def test_bluetooth_rejects_invalid_device_address(self):
+        response = self.web_client.post(
+            f"/api/robots/{self.robot.id}/commands/",
+            {"action": "audio_bluetooth", "payload": {"operation": "connect", "address": ";reboot"}},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(RemoteCommand.objects.exists())
+
+    @patch.object(Robot, "effective_connection_status", return_value="online")
+    def test_bluetooth_volume_has_independent_target(self, _online):
+        response = self.web_client.post(
+            f"/api/robots/{self.robot.id}/commands/",
+            {"action": "audio_volume", "payload": {"target": "speaker_3588_bluetooth", "volume": 73}},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 202, response.data)
+        command = RemoteCommand.objects.get(pk=response.data["id"])
+        self.assertEqual(command.payload, {"target": "speaker_3588_bluetooth", "volume": 73})
+
     def test_operator_can_poll_audio_playback_result(self):
         command = RobotCommand.objects.create(
             robot=self.robot,

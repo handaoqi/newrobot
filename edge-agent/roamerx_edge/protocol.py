@@ -29,7 +29,7 @@ SENSOR_COMMAND_TYPES = {"sensor.restart", "lidar.config", "lidar.capabilities", 
 CHARGE_COMMAND_TYPES = {"charge.start", "charge.stop"}
 POWER_COMMAND_TYPES = {"power.mode"}
 MOTION_CONTROL_COMMAND_TYPES = {"motion.start", "motion.stop"}
-AUDIO_COMMAND_TYPES = {"audio.volume"}
+AUDIO_COMMAND_TYPES = {"audio.volume", "audio.bluetooth"}
 CAMERA_COMMAND_TYPES = {"camera.config", "camera.capabilities", "realsense.config", "realsense.capabilities"}
 TELEOP_COMMAND_TYPES = {
     "teleop.takeover_enter",
@@ -368,11 +368,20 @@ def validate_command(envelope: MessageEnvelope) -> None:
             raise ProtocolError("INVALID_MESSAGE", "sensor.restart requires lidar_imu or rtk")
     if envelope.message_type == "audio.volume":
         command = payload["command"]
-        if str(command.get("target") or "") not in {"speaker_3588", "speaker_nx"}:
+        if str(command.get("target") or "") not in {"speaker_3588", "speaker_nx", "speaker_3588_bluetooth"}:
             raise ProtocolError("INVALID_MESSAGE", "audio.volume requires a valid target")
         volume = command.get("volume")
         if isinstance(volume, bool) or not isinstance(volume, (int, float)) or not 0 <= volume <= 100:
             raise ProtocolError("INVALID_MESSAGE", "audio.volume must be between 0 and 100")
+    if envelope.message_type == "audio.bluetooth":
+        command = payload["command"]
+        operation = command.get("operation")
+        if operation not in {"status", "scan", "connect", "disconnect"}:
+            raise ProtocolError("INVALID_MESSAGE", "unsupported Bluetooth operation")
+        if operation in {"connect", "disconnect"}:
+            import re
+            if not re.fullmatch(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}", str(command.get("address") or "")):
+                raise ProtocolError("INVALID_MESSAGE", "a valid Bluetooth address is required")
 
 
 def encode_message(message: dict[str, Any]) -> str:

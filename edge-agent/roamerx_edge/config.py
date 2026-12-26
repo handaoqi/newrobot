@@ -500,6 +500,8 @@ class AudioControlConfig:
     nx_card: int = 2
     nx_control: str = "PCM"
     command_timeout_seconds: int = 10
+    bluetooth_helper: str = "/home/firefly/dogrobot-runtime/bin/bluetooth-audio"
+    bluetooth_timeout_seconds: int = 60
 
 
 @dataclass

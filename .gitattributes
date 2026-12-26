@@ -25,3 +25,6 @@
 *.in text eol=lf
 CMakeLists.txt text eol=lf
 Dockerfile text eol=lf
+
+# Unified patches preserve whitespace in their context lines.
+*.patch -whitespace

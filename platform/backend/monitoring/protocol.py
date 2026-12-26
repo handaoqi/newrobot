@@ -51,6 +51,7 @@ COMMAND_TYPES = {
     "motion.start",
     "motion.stop",
     "audio.volume",
+    "audio.bluetooth",
     "camera.config",
     "camera.capabilities",
     "realsense.config",

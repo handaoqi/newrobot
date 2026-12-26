@@ -752,7 +752,7 @@ class RobotCommandCreateSerializer(serializers.Serializer):
             return attrs
         if attrs["action"] == "audio_volume":
             payload = attrs.get("payload") or {}
-            if str(payload.get("target") or "") not in {"speaker_3588", "speaker_nx"}:
+            if str(payload.get("target") or "") not in {"speaker_3588", "speaker_nx", "speaker_3588_bluetooth"}:
                 raise serializers.ValidationError({"payload": "扬声器目标无效"})
             try:
                 volume = int(payload.get("volume"))
@@ -761,6 +761,17 @@ class RobotCommandCreateSerializer(serializers.Serializer):
             if not 0 <= volume <= 100:
                 raise serializers.ValidationError({"payload": "音量必须在 0-100 之间"})
             attrs["payload"] = {**payload, "volume": volume}
+            return attrs
+        if attrs["action"] == "audio_bluetooth":
+            import re
+            payload = attrs.get("payload") or {}
+            operation = payload.get("operation")
+            if operation not in {"status", "scan", "connect", "disconnect"}:
+                raise serializers.ValidationError({"payload": "蓝牙操作无效"})
+            address = str(payload.get("address") or "").upper()
+            if operation in {"connect", "disconnect"} and not re.fullmatch(r"[0-9A-F]{2}(?::[0-9A-F]{2}){5}", address):
+                raise serializers.ValidationError({"payload": "蓝牙设备地址无效"})
+            attrs["payload"] = {"operation": operation, **({"address": address} if address else {})}
             return attrs
         if attrs["action"] != "move_velocity":
             return attrs

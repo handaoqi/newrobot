@@ -82,6 +82,15 @@ telemetry:
   heartbeat_enabled: true
   status_enabled: true
 
+audio_playback:
+  enabled: false
+  bluetooth_enabled: true
+  bluetooth_helper: /home/firefly/dogrobot-runtime/bin/bluetooth-audio
+  bluetooth_latency_compensation_ms: 150.0
+  sync_enabled: true
+  sync_lead_time_ms: 800
+  sync_ready_timeout_seconds: 4.0
+
 control:
   enable: false
   host: 0.0.0.0

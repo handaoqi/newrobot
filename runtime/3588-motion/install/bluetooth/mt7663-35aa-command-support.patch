@@ -1,0 +1,43 @@
+--- a/drivers/bluetooth/btusb.c
++++ b/drivers/bluetooth/btusb.c
+@@ -2847,6 +2847,32 @@
+ #define FIRMWARE_MT7663		"mediatek/mt7663pr2h.bin"
+ #define FIRMWARE_MT7668		"mediatek/mt7668pr2h.bin"
+ 
++static int btusb_recv_event_mtk(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	struct btusb_data *data = hci_get_drvdata(hdev);
++	struct hci_event_hdr *hdr;
++	struct hci_ev_cmd_complete *complete;
++	struct hci_rp_read_local_commands *commands;
++
++	if (le16_to_cpu(data->udev->descriptor.idVendor) == 0x0e8d &&
++	    le16_to_cpu(data->udev->descriptor.idProduct) == 0x7663 &&
++	    hdev->hci_rev == 0x35aa &&
++	    skb->len >= HCI_EVENT_HDR_SIZE + sizeof(*complete) + sizeof(*commands)) {
++		hdr = (void *)skb->data;
++		complete = (void *)(skb->data + HCI_EVENT_HDR_SIZE);
++		commands = (void *)(complete + 1);
++		/* This firmware advertises opcode 0x100c but rejects that query. */
++		if (hdr->evt == HCI_EV_CMD_COMPLETE &&
++		    le16_to_cpu(complete->opcode) == HCI_OP_READ_LOCAL_COMMANDS &&
++		    !commands->status && (commands->commands[41] & BIT(3))) {
++			commands->commands[41] &= ~BIT(3);
++			bt_dev_info(hdev, "Correcting MT7663 firmware 0x35aa command support");
++		}
++	}
++
++	return hci_recv_frame(hdev, skb);
++}
++
+ #define HCI_WMT_MAX_EVENT_SIZE		64
+ 
+ enum {
+@@ -4221,6 +4247,7 @@
+ 
+ 	if (IS_ENABLED(CONFIG_BT_HCIBTUSB_MTK) &&
+ 	    (id->driver_info & BTUSB_MEDIATEK)) {
++		data->recv_event = btusb_recv_event_mtk;
+ 		hdev->setup = btusb_mtk_setup;
+ 		hdev->shutdown = btusb_mtk_shutdown;
+ 		hdev->manufacturer = 70;

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec /usr/bin/python3 /home/firefly/dogrobot-runtime/install/bluetooth/bluetooth_audio.py "$@"

@@ -55,7 +55,7 @@ class PlaybackOutcome:
             "playback_mode": self.playback_mode,
             "active_outputs": list(self.active_outputs),
             "unavailable_outputs": self.unavailable_outputs,
-            "degraded": self.playback_mode != "dual",
+            "degraded": bool(self.unavailable_outputs) or self.playback_mode.startswith("single_"),
         }
 
 
@@ -387,6 +387,10 @@ class AudioCommandClient:
         *,
         allow_single_fallback: bool,
     ) -> PlaybackOutcome:
+        if getattr(self.config.audio_playback, "bluetooth_enabled", False):
+            return self._play_audio_multi_scheduled(
+                local_path, cancel_event, allow_single_fallback=allow_single_fallback,
+            )
         if not self.config.audio_playback.sync_enabled:
             return self._play_audio_dual_legacy(
                 local_path,
@@ -398,6 +402,11 @@ class AudioCommandClient:
             cancel_event,
             allow_single_fallback=allow_single_fallback,
         )
+
+    def _play_audio_multi_scheduled(self, local_path, cancel_event, *, allow_single_fallback):
+        from .multi_audio import play_scheduled_outputs
+
+        return play_scheduled_outputs(self, local_path, cancel_event, allow_single_fallback=allow_single_fallback)
 
     def _play_audio_dual_legacy(
         self,

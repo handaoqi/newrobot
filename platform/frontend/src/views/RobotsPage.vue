@@ -1,7 +1,7 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { RefreshCw, Save } from '@lucide/vue'
+import { Bluetooth, Link2, RefreshCw, Save, Search, Unplug } from '@lucide/vue'
 import { cacheRobotImuSettings, refreshRobotImuCapabilities, refreshRobotLidarCapabilities, saveRobotLidarSettings } from '../services/api'
 
 import { fetchMapSummaries, fetchRobotCommand, fetchRobotDetail, fetchRobots, fetchRobotSessions, fetchRobotStatus, fetchRoutes, fetchTaskExecution, refreshRobotCameraCapabilities, refreshRobotRealsenseCapabilities, saveRobotCameraSettings, saveRobotRealsenseSettings, sendRobotCommand, startRobotChargingDock } from '../services/api'
@@ -20,7 +20,12 @@ const chargeCommandMessage = ref('')
 const modeAlignMessage = ref('')
 const speaker3588Volume = ref(100)
 const speakerNxVolume = ref(50)
-const volumeFeedback = ref({ speaker_3588: '', speaker_nx: '' })
+const speakerBluetoothVolume = ref(100)
+const selectedBluetoothAddress = ref('')
+const bluetoothScanDevices = ref([])
+const bluetoothBusy = ref('')
+const bluetoothFeedback = ref('')
+const volumeFeedback = ref({ speaker_3588: '', speaker_nx: '', speaker_3588_bluetooth: '' })
 const refreshing = ref(false)
 const refreshingRobotId = ref(null)
 const chargeTogglePending = ref(false)
@@ -42,7 +47,8 @@ const chargeStatusNow = ref(Date.now())
 let chargeRefreshTimer = null
 let dockProgressTimer = null
 const volumeDebounceTimers = {}
-const volumeRequestVersions = { speaker_3588: 0, speaker_nx: 0 }
+const volumeRequestVersions = { speaker_3588: 0, speaker_nx: 0, speaker_3588_bluetooth: 0 }
+let bluetoothRequestVersion = 0
 
 const CAMERA_SETTINGS_DEFAULTS = { enabled: true, source_rtsp: '', width: 0, height: 0, fps: 0, model: '' }
 const REALSENSE_SETTINGS_DEFAULTS = { enabled: true, depth: true, color: true, infra: true, aligned_depth: true, pointcloud: true, width: 0, height: 0, fps: 0, emitter: true, model: '', parameters: {} }
@@ -86,6 +92,23 @@ const status = computed(() => liveStatus.value?.status || null)
 const power = computed(() => status.value?.power || null)
 const network = computed(() => status.value?.network || null)
 const audio = computed(() => status.value?.audio || null)
+const bluetooth = computed(() => audio.value?.bluetooth_3588 || {})
+const bluetoothSpeaker = computed(() => audio.value?.speaker_3588_bluetooth || {})
+const bluetoothDevices = computed(() => {
+  const devices = new Map()
+  for (const device of [...bluetoothScanDevices.value, ...(bluetooth.value.devices || [])]) {
+    devices.set(device.address, device)
+  }
+  return [...devices.values()]
+})
+watch(bluetooth, value => {
+  if (!selectedBluetoothAddress.value) selectedBluetoothAddress.value = value.selected_address || ''
+})
+watch(bluetoothSpeaker, value => {
+  if (value.volume_percent != null && volumeFeedback.value.speaker_3588_bluetooth !== '音量下发中') {
+    speakerBluetoothVolume.value = value.volume_percent
+  }
+})
 const powerMode = computed(() => status.value?.power_mode || null)
 const navigation = computed(() => status.value?.navigation || null)
 const sensors = computed(() => status.value?.sensors || {})
@@ -255,6 +278,15 @@ function recordBatterySample(powerSnapshot, sampledAt) {
 
 async function chooseRobot(robotId) {
   controlVersion += 1
+  bluetoothRequestVersion += 1
+  bluetoothBusy.value = bluetoothFeedback.value = ''
+  selectedBluetoothAddress.value = ''
+  bluetoothScanDevices.value = []
+  for (const target of Object.keys(volumeRequestVersions)) {
+    volumeRequestVersions[target] += 1
+    window.clearTimeout(volumeDebounceTimers[target])
+    volumeFeedback.value[target] = ''
+  }
   chargeTogglePending.value = modeAlignPending.value = modeTogglePending.value = false
   chargeCommandMessage.value = modeAlignMessage.value = ''
   if (String(selectedRobot.value?.id || '') !== String(robotId || '')) batterySamples.value = []
@@ -278,6 +310,10 @@ async function chooseRobot(robotId) {
   if (liveAudio?.speaker_nx?.volume_percent != null) {
     speakerNxVolume.value = liveAudio.speaker_nx.volume_percent
   }
+  if (liveAudio?.speaker_3588_bluetooth?.volume_percent != null) {
+    speakerBluetoothVolume.value = liveAudio.speaker_3588_bluetooth.volume_percent
+  }
+  selectedBluetoothAddress.value = liveAudio?.bluetooth_3588?.selected_address || ''
 }
 
 async function refreshRobotCard(robotId) {
@@ -424,14 +460,14 @@ function queueSpeakerVolume(target, volume) {
   const version = volumeRequestVersions[target]
   volumeFeedback.value = { ...volumeFeedback.value, [target]: '音量下发中' }
   if (volumeDebounceTimers[target]) window.clearTimeout(volumeDebounceTimers[target])
+  const robotId = selectedRobot.value?.id
   volumeDebounceTimers[target] = window.setTimeout(() => {
-    setSpeakerVolume(target, Number(volume), version)
+    setSpeakerVolume(target, Number(volume), version, robotId)
   }, 250)
 }
 
-async function setSpeakerVolume(target, volume, version) {
-  const robotId = selectedRobot.value?.id
-  if (!robotId || version !== volumeRequestVersions[target]) return
+async function setSpeakerVolume(target, volume, version, robotId) {
+  if (!robotId || selectedRobot.value?.id !== robotId || version !== volumeRequestVersions[target]) return
   try {
     const command = await sendRobotCommand(robotId, {
       action: 'audio_volume',
@@ -446,6 +482,7 @@ async function setSpeakerVolume(target, volume, version) {
     }
     if (version !== volumeRequestVersions[target]) return
     if (result.status === 'succeeded') {
+      if (target === 'speaker_3588_bluetooth') applyBluetoothStatus(result.result_payload || result.result || {})
       volumeFeedback.value = { ...volumeFeedback.value, [target]: '音量下发成功' }
       return
     }
@@ -456,6 +493,55 @@ async function setSpeakerVolume(target, volume, version) {
       ...volumeFeedback.value,
       [target]: `下发失败：${error.message || '未知错误'}`,
     }
+  }
+}
+
+function applyBluetoothStatus(payload) {
+  if (!payload.bluetooth_3588) return
+  const snapshot = liveStatus.value || {}
+  liveStatus.value = {
+    ...snapshot,
+    status: { ...(snapshot.status || {}), audio: { ...(snapshot.status?.audio || {}), ...payload } },
+  }
+  const devices = new Map(bluetoothScanDevices.value.map(device => [device.address, device]))
+  for (const device of payload.bluetooth_3588.devices || []) devices.set(device.address, device)
+  bluetoothScanDevices.value = [...devices.values()]
+  if (!selectedBluetoothAddress.value) selectedBluetoothAddress.value = payload.bluetooth_3588.selected_address || ''
+  const volume = payload.speaker_3588_bluetooth?.volume_percent
+  if (volume != null) speakerBluetoothVolume.value = volume
+}
+
+async function controlBluetooth(operation) {
+  const robotId = selectedRobot.value?.id
+  if (!robotId || bluetoothBusy.value) return
+  const version = ++bluetoothRequestVersion
+  bluetoothBusy.value = operation
+  bluetoothFeedback.value = { status: '正在读取状态', scan: '正在扫描', connect: '正在连接', disconnect: '正在断开' }[operation]
+  try {
+    let command = await sendRobotCommand(robotId, {
+      action: 'audio_bluetooth',
+      payload: {
+        operation,
+        ...(['connect', 'disconnect'].includes(operation) ? {
+          address: operation === 'disconnect' ? bluetoothSpeaker.value.address : selectedBluetoothAddress.value,
+        } : {}),
+      },
+    })
+    const terminal = new Set(['succeeded', 'failed', 'rejected', 'cancelled', 'timed_out', 'expired'])
+    const deadline = Date.now() + 90_000
+    while (!terminal.has(command.status) && Date.now() < deadline) {
+      await new Promise(resolve => window.setTimeout(resolve, 600))
+      if (version !== bluetoothRequestVersion || selectedRobot.value?.id !== robotId) return
+      command = await fetchRobotCommand(robotId, command.id)
+    }
+    if (version !== bluetoothRequestVersion || selectedRobot.value?.id !== robotId) return
+    if (command.status !== 'succeeded') throw new Error(command.error_message || command.ack_reason_message || '设备未确认蓝牙操作')
+    applyBluetoothStatus(command.result_payload || command.result || {})
+    bluetoothFeedback.value = { status: '状态已更新', scan: '扫描完成', connect: '音响已连接', disconnect: '音响已断开' }[operation]
+  } catch (error) {
+    if (version === bluetoothRequestVersion) bluetoothFeedback.value = `操作失败：${error.message || '未知错误'}`
+  } finally {
+    if (version === bluetoothRequestVersion) bluetoothBusy.value = ''
   }
 }
 
@@ -801,6 +887,7 @@ onMounted(async () => {
 onBeforeUnmount(() => window.clearInterval(dockProgressTimer))
 
 onBeforeUnmount(() => {
+  bluetoothRequestVersion += 1
   controlVersion += 1
   if (chargeRefreshTimer) window.clearInterval(chargeRefreshTimer)
   Object.values(volumeDebounceTimers).forEach((timer) => window.clearTimeout(timer))
@@ -1021,6 +1108,42 @@ onBeforeUnmount(() => {
               </small>
             </span>
           </label>
+          <label class="volume-control">
+            <span><b>3588 蓝牙扬声器</b><small>{{ bluetoothSpeaker.online ? bluetoothSpeaker.device : '未连接' }}</small></span>
+            <input
+              v-model.number="speakerBluetoothVolume"
+              type="range"
+              min="0"
+              max="100"
+              aria-label="3588 蓝牙扬声器音量"
+              :disabled="Boolean(commandBusy) || Boolean(bluetoothBusy) || !bluetoothSpeaker.online"
+              @input="queueSpeakerVolume('speaker_3588_bluetooth', speakerBluetoothVolume)"
+            >
+            <span class="volume-result">
+              <output>{{ speakerBluetoothVolume }}%</output>
+              <small :class="{ success: volumeFeedback.speaker_3588_bluetooth === '音量下发成功', error: volumeFeedback.speaker_3588_bluetooth.startsWith('下发失败') }">
+                {{ volumeFeedback.speaker_3588_bluetooth }}
+              </small>
+            </span>
+          </label>
+        </div>
+
+        <div class="detail-card management-control-card bluetooth-control">
+          <div class="bluetooth-heading">
+            <strong><Bluetooth :size="16" aria-hidden="true" />3588 蓝牙音响</strong>
+            <span class="state-chip" :class="{ ok: bluetoothSpeaker.online }">{{ bluetoothSpeaker.online ? '已连接' : bluetooth.available ? '未连接' : '未就绪' }}</span>
+            <button type="button" class="bluetooth-icon-button" title="刷新蓝牙状态" aria-label="刷新蓝牙状态" :disabled="Boolean(bluetoothBusy)" @click="controlBluetooth('status')"><RefreshCw :size="16" /></button>
+          </div>
+          <div class="bluetooth-toolbar">
+            <select v-model="selectedBluetoothAddress" aria-label="3588 蓝牙音响设备" :disabled="Boolean(bluetoothBusy)">
+              <option value="">选择蓝牙音响</option>
+              <option v-for="device in bluetoothDevices" :key="device.address" :value="device.address">{{ device.name }} · {{ device.address }}{{ device.connected ? ' · 已连接' : '' }}</option>
+            </select>
+            <button type="button" class="bluetooth-icon-button" title="扫描蓝牙音响" aria-label="扫描蓝牙音响" :disabled="Boolean(bluetoothBusy)" @click="controlBluetooth('scan')"><Search :size="16" /></button>
+            <button type="button" class="primary-btn compact-command bluetooth-connect" :disabled="Boolean(bluetoothBusy) || !selectedBluetoothAddress" @click="controlBluetooth('connect')"><Link2 :size="16" />{{ bluetoothBusy === 'connect' ? '连接中' : '连接' }}</button>
+            <button type="button" class="bluetooth-icon-button" title="断开蓝牙音响" aria-label="断开蓝牙音响" :disabled="Boolean(bluetoothBusy) || !bluetoothSpeaker.online" @click="controlBluetooth('disconnect')"><Unplug :size="16" /></button>
+          </div>
+          <p v-if="bluetoothFeedback" class="command-feedback" :class="{ error: bluetoothFeedback.startsWith('操作失败') }" role="status">{{ bluetoothFeedback }}</p>
         </div>
 
         <p v-if="commandMessage" class="command-feedback">{{ commandMessage }}</p>
@@ -1296,6 +1419,20 @@ onBeforeUnmount(() => {
 .sensor-parameter-fields input, .sensor-parameter-fields select { width: 100%; min-width: 0; box-sizing: border-box; }
 .sensor-settings-group .status-facts b, [data-testid="lidar-settings"] .status-facts b { overflow-wrap: anywhere; }
 .icon-command { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.bluetooth-control { min-width: 0; }
+.bluetooth-heading { display: flex; align-items: center; gap: 8px; }
+.bluetooth-heading strong { display: inline-flex; align-items: center; gap: 6px; margin-right: auto; }
+.bluetooth-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) 36px auto 36px; align-items: center; gap: 8px; margin-top: 12px; }
+.bluetooth-toolbar select { min-width: 0; width: 100%; height: 36px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--text); background: var(--stage-bg); font-size: 12px; }
+.bluetooth-icon-button { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; flex: 0 0 36px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--text); cursor: pointer; }
+.bluetooth-icon-button:disabled { opacity: .45; cursor: default; }
+.bluetooth-connect { display: inline-flex; justify-content: center; align-items: center; gap: 6px; min-width: 72px; height: 36px; white-space: nowrap; }
+@media (max-width: 480px) {
+  .bluetooth-toolbar { grid-template-columns: minmax(0, 1fr) 36px 36px; }
+  .bluetooth-toolbar select { grid-column: 1 / -1; }
+  .bluetooth-connect { grid-row: 2; grid-column: 1; }
+  .volume-control > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+}
 @media (max-width: 900px) {
   :global(.dashboard-shell:has(.robot-management-grid)) { grid-template-columns: minmax(0, 1fr); }
   :global(.main-layout:has(.robot-management-grid)), .page-section, .detail-panel, .list-panel { min-width: 0; }

@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconnect the selected RoamerX Bluetooth speaker
+After=pulseaudio.service
+Wants=pulseaudio.service
+
+[Service]
+Type=oneshot
+Environment=PULSE_SERVER=/run/user/1000/pulse/native
+ExecStart=/home/firefly/dogrobot-runtime/bin/bluetooth-audio --action reconnect
+TimeoutStartSec=45

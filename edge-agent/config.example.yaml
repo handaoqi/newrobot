@@ -338,6 +338,8 @@ power_mode:
   controller_runtime_services: [rkaiq_3A.service, rknn_server.service, lightdm.service]
 
 audio_control:
+  bluetooth_helper: /home/firefly/dogrobot-runtime/bin/bluetooth-audio
+  bluetooth_timeout_seconds: 60
   remote_host: "3588"
   remote_sink: "alsa_output.usb-SD_Audio_Device_2502171729-00.analog-stereo"
   nx_card: 2

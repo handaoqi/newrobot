@@ -1,0 +1,11 @@
+[Unit]
+Description=Maintain the selected RoamerX Bluetooth speaker connection
+
+[Timer]
+OnStartupSec=5
+OnUnitInactiveSec=8
+AccuracySec=1
+Unit=roamerx-bluetooth-audio-reconnect.service
+
+[Install]
+WantedBy=timers.target
