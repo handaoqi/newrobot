@@ -4,6 +4,7 @@
   "enabled_modules": [
     "guard-duty",
     "overview",
+    "map-assets",
     "remote-control",
     "remote-development",
     "scene-visualizer",

@@ -1,9 +1,6 @@
 import asyncio
 import json
-import shlex
-import subprocess
 import unittest
-import uuid
 from unittest.mock import patch
 from types import SimpleNamespace
 
@@ -63,15 +60,6 @@ class WebTerminalApiTests(TestCase):
         self.assertEqual(target.command[-4:], ["-l", "dogrobot", "--", "127.0.0.1"])
         self.assertIn("9000", target.command)
 
-    def test_persistent_session_is_bound_to_login_and_robot(self):
-        target = terminal_target(self.robot)
-        command = target.session_command("session-a", self.token.key)
-        self.assertEqual(command, target.session_command("session-a", self.token.key))
-        self.assertNotEqual(command[-1], target.session_command("session-a", "another-token")[-1])
-        self.assertNotEqual(command[-1], terminal_target(self.other).session_command("session-a", self.token.key)[-1])
-        self.assertNotIn(self.token.key, command[-1])
-        self.assertIn("new-session -d -s terminal", command[-1])
-
     @override_settings(WEBTERM_SOURCE_PROXY="/usr/local/lib/roamerx/ssh_source.py")
     def test_source_proxy_uses_the_configured_robot_port(self):
         command = terminal_target(self.other).command
@@ -115,14 +103,11 @@ class WebTerminalTransportTests(unittest.IsolatedAsyncioTestCase):
         for process in self.processes:
             self.assertFalse(process.isalive(), "SSH child must end with the web terminal")
 
-    async def authenticate(self, socket, session_id=None):
+    async def authenticate(self, socket):
         await socket.send(json.dumps({
             "type": "auth", "token": "platform-token", "robot_id": 1, "cols": 80, "rows": 24,
-            "session_id": session_id,
         }))
-        ready = json.loads(await socket.recv())
-        self.assertEqual(ready["type"], "ready")
-        return ready["session_id"]
+        self.assertEqual(json.loads(await socket.recv())["type"], "ready")
 
     async def output_until(self, socket, marker):
         async def read():
@@ -154,7 +139,6 @@ class WebTerminalTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_ctrl_c_interrupts_foreground_command(self):
         async with websockets.connect(self.url) as socket:
             await self.authenticate(socket)
-            await self.output_until(socket, b"$ ")
             await socket.send(json.dumps({"type": "input", "data": "sleep 30\r"}))
             await self.output_until(socket, b"sleep 30")
             await socket.send(json.dumps({"type": "input", "data": "\u0003"}))
@@ -165,7 +149,7 @@ class WebTerminalTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_keepalive_frames_do_not_disturb_the_shell(self):
         async with websockets.connect(self.url) as socket:
             await self.authenticate(socket)
-            await socket.send(json.dumps({"type": "keepalive", "visibility": "hidden"}))
+            await socket.send(json.dumps({"type": "keepalive"}))
             while True:
                 message = await asyncio.wait_for(socket.recv(), timeout=5)
                 if isinstance(message, str):
@@ -191,75 +175,6 @@ class WebTerminalTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_browser_disconnect_terminates_shell(self):
         async with websockets.connect(self.url) as socket:
             await self.authenticate(socket)
-
-    async def test_invalid_resume_session_never_starts_ssh(self):
-        async with websockets.connect(self.url) as socket:
-            await socket.send(json.dumps({
-                "type": "auth", "token": "platform-token", "robot_id": 1,
-                "session_id": "not-a-valid-session; shell-command",
-            }))
-            self.assertEqual(json.loads(await socket.recv())["type"], "error")
-        self.spawn_mock.assert_not_called()
-
-    async def test_remote_shell_survives_transport_loss_and_resumes(self):
-        tmux_socket = f"webterm-test-{uuid.uuid4().hex}"
-        self.addCleanup(subprocess.run,
-                        ["tmux", "-L", tmux_socket, "kill-server"],
-                        capture_output=True, check=False)
-
-        def spawn_tmux(command, **options):
-            remote = shlex.split(command[-1])
-            separator = remote.index("&&")
-            prepare, attach = remote[:separator], remote[separator + 1:]
-            for invocation in (prepare, attach):
-                invocation[invocation.index("-L") + 1] = tmux_socket
-            prepare[1:1] = ["-f", "/dev/null"]
-            prepare[prepare.index("new-session -d -s terminal")] += " /bin/sh"
-            remote_command = f"{shlex.join(prepare)} && {shlex.join(attach)}"
-            process = self.original_spawn(["/bin/sh", "-c", remote_command], **options)
-            self.processes.append(process)
-            return process
-
-        self.spawn_mock.side_effect = spawn_tmux
-        async with websockets.connect(self.url) as socket:
-            session_id = await self.authenticate(socket)
-            initial = await self.output_until(socket, b"$ ")
-            self.assertNotIn(b"\x1b[?1049h", initial)
-            self.assertNotIn(b"[terminal]", initial)
-            options = subprocess.check_output([
-                "tmux", "-L", tmux_socket, "display-message", "-p", "-t", "terminal",
-                "#{status}:#{mouse}:#{history_limit}",
-            ], text=True).strip()
-            self.assertEqual(options, "off:1:10000")
-            await socket.send(json.dumps({
-                "type": "input", "data": "saved=SESSION-STILL-ALIVE; cd /tmp; printf 'BEFORE-%s-END\\n' OK\r",
-            }))
-            await self.output_until(socket, b"BEFORE-OK-END")
-            await socket.send(json.dumps({
-                "type": "input", "data": "seq 1 150; printf 'SCROLL-%s-END\\n' READY\r",
-            }))
-            await self.output_until(socket, b"SCROLL-READY-END")
-            await socket.send(json.dumps({"type": "input", "data": "\u001b[<64;10;10M"}))
-            await self.output_until(socket, b"[0/")
-            in_mode = subprocess.check_output([
-                "tmux", "-L", tmux_socket, "display-message", "-p", "-t", "terminal",
-                "#{pane_in_mode}",
-            ], text=True).strip()
-            self.assertEqual(in_mode, "1")
-            await socket.send(json.dumps({"type": "input", "data": "q"}))
-            await self.output_until(socket, b"SCROLL-READY-END")
-        async with websockets.connect(self.url) as socket:
-            self.assertEqual(await self.authenticate(socket, session_id), session_id)
-            replay = await self.output_until(socket, b"SCROLL-READY-END")
-            self.assertIn(b"BEFORE-OK-END", replay)
-            self.assertIn(b"\r\n1\r\n2\r\n", replay)
-            self.assertNotIn(b"\x1b[?1049h", replay)
-            if b"\x1b[?1002h" not in replay:
-                await self.output_until(socket, b"\x1b[?1002h")
-            await socket.send(json.dumps({
-                "type": "input", "data": "printf 'AFTER-%s-DIR-%s-END\\n' \"$saved\" \"$PWD\"\r",
-            }))
-            await self.output_until(socket, b"AFTER-SESSION-STILL-ALIVE-DIR-/tmp-END")
 
     async def test_browser_close_records_code_and_duration_without_credentials(self):
         with self.assertLogs("monitoring.webterm", level="INFO") as captured:

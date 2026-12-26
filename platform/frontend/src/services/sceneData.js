@@ -21,7 +21,7 @@ export const SCENE_LAYER_DEFAULTS = Object.freeze({
 export const SCENE_MAP_MODES = Object.freeze({
   scene: '点云场景',
   satellite: '卫星地图',
-  'street-block': '街区模式',
+  replay: '建图回放',
 })
 
 export const SCENE_STATIC_ASSET_CATEGORIES = Object.freeze(['wall', 'building', 'tree', 'road', 'barrier', 'traffic_cone', 'vegetation', 'debris'])

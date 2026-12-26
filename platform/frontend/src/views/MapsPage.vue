@@ -1,5 +1,5 @@
 <script setup>
-import { nextTick, onMounted, ref, computed, watch } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref, computed, watch } from 'vue'
 import { useAsyncPoller } from '../composables/useAsyncPoller'
 import {
   canRetryFailedMappingSave,
@@ -17,15 +17,22 @@ import {
   downloadMap,
   setActiveMap,
   manuallyCleanMap,
+  fetchMapGridQuality,
+  previewMapDenoise,
+  createMapDenoise,
   fetchMapLoopReview,
   optimizeMapLoops,
   fetchRobotCommand,
   createMap,
+  uploadOfflineMap,
+  uploadMapArtifacts,
   fetchRobotMappingStatus,
   startRobotMappingOrigin,
   cancelRobotMappingOrigin,
   extractRobotMappingGlobalEnu,
   startRobotMappingSlam,
+  startRobotMappingRosbag,
+  stopRobotMappingRosbag,
   beginRobotMapping,
   saveRobotMapping,
   cancelRobotMapping,
@@ -50,6 +57,26 @@ const mapImageError = ref({})
 const syncing = ref(false)
 const activatingMapId = ref(null)
 const collapsedMapGroups = ref(new Set())
+const mapSearch = ref('')
+const mapFilter = ref('all')
+const detailTab = ref('overview')
+const lightboxOpen = ref(false)
+const lightboxZoom = ref(1)
+const lightboxPanX = ref(0)
+const lightboxPanY = ref(0)
+let lightboxDrag = null
+
+const filteredMaps = computed(() => {
+  const query = mapSearch.value.trim().toLowerCase()
+  return maps.value.filter((map) => {
+    if (mapFilter.value === 'active' && !map.active) return false
+    const denoised = map.edit_metadata?.mode === 'grid_denoise' || Boolean(map.mapping_metrics?.cells_before)
+    if (mapFilter.value === 'denoise' && !denoised) return false
+    if (!query) return true
+    return [map.name, map.robot_name, map.robot_code, mapDateLabel(mapDateKey(map))]
+      .filter(Boolean).join(' ').toLowerCase().includes(query)
+  })
+})
 const showCleaner = ref(false)
 const cleanerCanvas = ref(null)
 const cleanerViewport = ref(null)
@@ -63,6 +90,21 @@ const cleanerShowTrace = ref(true)
 const cleanerImageSize = ref({ width: 0, height: 0 })
 const mappingTrace = ref(null)
 const mappingTraceLoading = ref(false)
+const gridQuality = ref(null)
+const gridQualityLoading = ref(false)
+const gridQualityError = ref('')
+const showDenoise = ref(false)
+const denoisePreviewing = ref(false)
+const denoiseSaving = ref(false)
+const denoiseError = ref('')
+const denoiseName = ref('')
+const denoisePreview = ref(null)
+const denoiseForm = ref({
+  min_component_cells: 20,
+  min_points_per_cell: 2,
+  dilate_cells: 1,
+})
+let gridQualityRequestSeq = 0
 const showMappingTrace = ref(true)
 const globalEnuBusy = ref(false)
 const showLoopReview = ref(false)
@@ -87,13 +129,34 @@ let activeCleanerStroke = null
 let cleanerPanStart = null
 let mappingStatusRefreshing = false
 
+// 录包传感器分组：LiDAR + 内置 IMU 为建图必需，其余按需勾选。
+// 话题选择通过 record_topic_groups 下发，后端/Edge Agent 接入前会被忽略（仍按机器狗端默认配置录制）。
+const RECORD_GROUP_DEFS = [
+  { key: 'lidar_imu', label: 'MID360 激光雷达 + 内置 IMU', topics: '/front_lidar · /front_lidar/imu', required: true },
+  { key: 'odom_tf', label: '里程计 / TF', topics: '/odom/* · /tf · /tf_static' },
+  { key: 'rtk', label: 'RTK 定位 + 双天线航向', topics: '/rtk_pvh · /uni_heading' },
+  { key: 'bmi088', label: 'BMI088 外置 IMU', topics: '/imu/bmi088' },
+  { key: 'realsense', label: 'RealSense D435i RGB-D', topics: '/camera/color · /camera/depth' },
+]
+
 const mappingForm = ref({
   robot: '',
   map_name: '太阳宫园区 V1',
-  route_hint: '南门 → 主步道 → 牡丹园 → 活动广场',
+  route_hint: '',
   record_rosbag: true,
+  record_groups: { lidar_imu: true, odom_tf: true, rtk: true, bmi088: true, realsense: true },
+  postprocess: {
+    voxel_size_m: 0.05,
+    ground_filter: true,
+    denoise: true,
+    sor_k: 16,
+    sor_std: 2.0,
+    dynamic_filter: true,
+    loop_closure: true,
+    rtk_optimize: true,
+  },
   scene_scope: 'indoor',
-  mapping_type: 'indoor',
+  mapping_type: 'rosbag_only',
 })
 
 function setMappingStepFeedback(step, success, message) {
@@ -121,7 +184,7 @@ function setMappingStepFeedback(step, success, message) {
 let lastSlamAlert = ''
 
 watch(() => mappingForm.value.mapping_type, (mappingType) => {
-  if (mappingType === 'indoor') mappingForm.value.scene_scope = 'indoor'
+  if (mappingType === 'indoor' || mappingType === 'universal') mappingForm.value.scene_scope = 'indoor'
   else if (mappingForm.value.scene_scope === 'indoor') mappingForm.value.scene_scope = 'outdoor'
 })
 
@@ -133,6 +196,11 @@ const uploadForm = ref({
   resolution: 0.05,
   description: '',
 })
+const showOfflineUploadDialog = ref(false)
+const offlineUploading = ref(false)
+const offlineUploadForm = ref({ robot_code: '', map_name: '', activate: false, files: [] })
+const offlineUploadFileName = ref('')
+const artifactUploading = ref(false)
 
 const mappingStatusPoller = useAsyncPoller(async (signal) => {
   if (mappingForm.value.robot) await refreshMappingStatus({ signal })
@@ -238,7 +306,7 @@ const selectedMap = computed(() => {
 })
 const mapGroups = computed(() => {
   const groups = new Map()
-  for (const map of maps.value) {
+  for (const map of filteredMaps.value) {
     const key = mapDateKey(map)
     if (!groups.has(key)) {
       groups.set(key, { key, label: mapDateLabel(key), maps: [], activeCount: 0 })
@@ -276,6 +344,10 @@ function toggleMapGroup(key) {
   collapsedMapGroups.value = next
 }
 
+watch(mapSearch, (value) => {
+  if (value.trim()) expandAllMapGroups()
+})
+
 function expandAllMapGroups() {
   collapsedMapGroups.value = new Set()
 }
@@ -309,6 +381,7 @@ watch(selectedMapId, (mapId) => {
   ensureMapGroupExpanded(mapId)
   void loadSelectedMapDetail(mapId)
 })
+watch(selectedMapId, (mapId) => loadGridQuality(mapId), { immediate: true })
 watch(selectedMapId, (mapId) => loadMappingTrace(mapId), { immediate: true })
 const robotCurrentMap = computed(() => mappingStatus.value?.current_map || {})
 const robotCurrentMapId = computed(() => String(robotCurrentMap.value.map_id || mappingStatus.value?.current_map_id || ''))
@@ -330,6 +403,18 @@ const activeMapSync = computed(() => {
 
 const selectedMapDescription = computed(() => parseMapDescription(selectedMap.value?.description))
 const selectedMapIsRescue = computed(() => hasRescueMetadata(selectedMap.value?.description))
+const gateSummary = computed(() => selectedMap.value?.gate_summary || null)
+const evidenceSummary = computed(() => selectedMap.value?.evidence_summary || {})
+const gateChecks = computed(() => (gateSummary.value?.checks || []).filter(item => item.ok !== null))
+const gateLevelText = computed(() => ({ A: 'A · 可直接导航', B: 'B · 限速使用', C: 'C · 仅回放' }[gateSummary.value?.level] || gateSummary.value?.level || ''))
+function gateValue(check) {
+  if (check.value === null || check.value === undefined) return '—'
+  const value = Number(check.value)
+  if (!Number.isFinite(value)) return String(check.value)
+  const digits = Math.abs(value) >= 100 ? 0 : Math.abs(value) >= 1 ? 2 : 4
+  const text = value.toFixed(digits)
+  return digits ? text.replace(/\.?0+$/, '') : text
+}
 const selectedMapMetrics = computed(() => (
   selectedMap.value?.mapping_metrics && Object.keys(selectedMap.value.mapping_metrics).length
     ? selectedMap.value.mapping_metrics
@@ -574,6 +659,8 @@ const mappingOdometrySourceLabel = computed(() => {
 const originStatus = computed(() => mappingStatus.value?.result?.origin || {})
 const originState = computed(() => originStatus.value.origin_status || 'idle')
 const isOutdoorMapping = computed(() => mappingForm.value.mapping_type === 'outdoor')
+const isUniversalMapping = computed(() => mappingForm.value.mapping_type === 'universal')
+const isRosbagOnly = computed(() => mappingForm.value.mapping_type === 'rosbag_only')
 const originLocked = computed(() => originState.value === 'locked')
 const rtkAlignment = computed(() => (
   mappingStatus.value?.result?.rtk_alignment
@@ -622,6 +709,63 @@ const rtkTelemetryOnline = computed(() => (
   Number.isFinite(Number(originStatus.value.data_age_seconds ?? originStatus.value.age_seconds))
   && !originDataStale.value
 ))
+
+const selectedRecordGroupKeys = computed(() => (
+  RECORD_GROUP_DEFS
+    .filter(group => group.required || mappingForm.value.record_groups[group.key])
+    .map(group => group.key)
+))
+
+// 优先使用 Edge Agent 上报的 sensor_groups；未上报时用已有遥测推断，推断不了就如实显示“待上报”。
+function recordGroupStatus(key) {
+  const reported = mappingStatus.value?.result?.sensor_groups?.[key]
+  if (reported && typeof reported === 'object') {
+    const hz = Number(reported.frequency_hz ?? reported.hz)
+    const hzText = Number.isFinite(hz) && hz > 0 ? ` · ${hz.toFixed(1)} Hz` : ''
+    if (reported.online) {
+      if (key === 'rtk' && reported.usable === false) {
+        return { state: 'warn', text: reported.message || `未固定 · 不可用${hzText}` }
+      }
+      return { state: 'online', text: reported.message || `在线${hzText}` }
+    }
+    const isWarnOnly = key === 'bmi088' || key === 'realsense' || (key === 'rtk' && !isOutdoorMapping.value)
+    return { state: isWarnOnly ? 'warn' : 'offline', text: reported.message || '无数据' }
+  }
+  const processAlive = Boolean(mappingStatus.value?.result?.process_alive)
+  if (key === 'lidar_imu') {
+    if (!processAlive) return { state: 'unknown', text: '建图启动后检测' }
+    return readinessState.value === 'telemetry_stale'
+      ? { state: 'offline', text: '无新数据' }
+      : { state: 'online', text: mappingReadiness.value.imu_initialized ? '在线 · IMU 已初始化' : '在线 · IMU 初始化中' }
+  }
+  if (key === 'odom_tf') {
+    if (mappingOdometry.value.online) return { state: 'online', text: `在线 · ${formatOriginNumber(mappingOdometry.value.frequency_hz, 1, ' Hz')}` }
+    return processAlive ? { state: 'offline', text: '无数据' } : { state: 'unknown', text: '建图启动后检测' }
+  }
+  if (key === 'rtk') {
+    if (rtkTelemetryOnline.value) return { state: 'online', text: `在线 · ${originQualityLabel.value}` }
+    return { state: isOutdoorMapping.value ? 'offline' : 'unknown', text: isOutdoorMapping.value ? '无数据或已过期' : '室内可不用' }
+  }
+  return { state: 'unknown', text: '待机器狗上报' }
+}
+
+const recordedTopicList = computed(() => {
+  const topics = rosbagStatus.value.topics
+  if (!Array.isArray(topics)) return []
+  return topics.map(item => (typeof item === 'string' ? item : item?.name)).filter(Boolean)
+})
+
+const sensorHealthSummary = computed(() => {
+  const items = RECORD_GROUP_DEFS.map((group) => ({
+    ...group,
+    status: recordGroupStatus(group.key),
+  }))
+  const coreOk = items.find(i => i.key === 'lidar_imu')?.status.state === 'online'
+  const warnings = items
+    .filter(i => (i.key === 'bmi088' || i.key === 'realsense') && i.status.state !== 'online' && i.status.state !== 'unknown')
+    .map(i => i.label)
+  return { items, coreOk, warnings }
+})
 
 function formatOriginNumber(value, digits = 3, suffix = '') {
   if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) return '—'
@@ -866,13 +1010,22 @@ const stateSteps = computed(() => [
 
 const terminalStates = ['command_timed_out', 'command_failed', 'command_rejected', 'cancelled', 'completed', 'exited']
 const isTerminal = computed(() => terminalStates.includes(mappingState.value))
-const isError = computed(() => (
-  slamDiverged.value
-  || mappingState.value === 'failed'
-  || originState.value === 'failed'
-  || (mappingProcessAlive.value && readinessState.value === 'telemetry_stale')
-  || ['command_timed_out', 'command_failed', 'command_rejected'].includes(mappingState.value)
-))
+const isError = computed(() => {
+  if (slamDiverged.value) return true
+  if (mappingState.value === 'failed') return true
+  if (isOutdoorMapping.value && originState.value === 'failed') return true
+  if (['command_timed_out', 'command_failed', 'command_rejected'].includes(mappingState.value)) return true
+  // 启动/预热/保存/退出阶段或命令执行中，SLAM 遥测短暂未就绪属于正常过程，不判为状态机失败。
+  if (
+    mappingProcessAlive.value
+    && readinessState.value === 'telemetry_stale'
+    && !mappingCommandInFlight.value
+    && ['ready_to_map', 'mapping'].includes(mappingState.value)
+  ) {
+    return true
+  }
+  return false
+})
 const isActiveMapping = computed(() => isActiveMappingState(mappingState.value))
 const displayMappingState = computed(() => {
   if (['slam_warmup', 'ready_to_map'].includes(mappingState.value)) {
@@ -1006,7 +1159,7 @@ const errorLabel = computed(() => {
 })
 
 const failureStepKey = computed(() => {
-  if (originState.value === 'failed' || originStatus.value.error_code === 'RTK_SIGNAL_TIMEOUT') return 'origin_waiting'
+  if (isOutdoorMapping.value && (originState.value === 'failed' || originStatus.value.error_code === 'RTK_SIGNAL_TIMEOUT')) return 'origin_waiting'
   const commandStepKeys = {
     'mapping.origin_start': 'origin_waiting',
     'mapping.slam_start': 'slam_starting',
@@ -1028,9 +1181,10 @@ const failureStepLabel = computed(() => (
 const failureMessage = computed(() => (
   mappingStatus.value?.error_message
   || mappingStatus.value?.last_command_error_message
-  || (originState.value === 'failed' ? originStatus.value.message : '')
+  || (isOutdoorMapping.value && originState.value === 'failed' ? originStatus.value.message : '')
   || saveProgress.value.error
   || slamHealthMessage.value
+  || (readinessState.value === 'telemetry_stale' ? mappingReadiness.value.message : '')
   || '状态机在该步骤停止，未返回具体错误信息'
 ))
 const failureCode = computed(() => (
@@ -1100,6 +1254,151 @@ async function loadSelectedMapDetail(mapId) {
   }
 }
 
+async function loadGridQuality(mapId) {
+  if (!mapId) {
+    gridQuality.value = null
+    gridQualityError.value = ''
+    return
+  }
+  const requestId = ++gridQualityRequestSeq
+  gridQuality.value = null
+  gridQualityError.value = ''
+  gridQualityLoading.value = true
+  try {
+    const quality = await fetchMapGridQuality(mapId)
+    if (requestId === gridQualityRequestSeq) gridQuality.value = quality
+  } catch (error) {
+    if (requestId === gridQualityRequestSeq) gridQualityError.value = error.message || '栅格质量统计失败'
+  } finally {
+    if (requestId === gridQualityRequestSeq) gridQualityLoading.value = false
+  }
+}
+
+const selectedMapIsDenoised = computed(() => (
+  selectedMap.value?.edit_metadata?.mode === 'grid_denoise'
+  || Boolean(selectedMap.value?.mapping_metrics?.cells_before)
+  || Boolean(gridQuality.value?.derived)
+))
+
+// 审核发布：原始图 → 各后处理阶段 → 人工确认设为参考定位图。
+// 后端提供 postprocess_stages 时直接展示；否则只用已有字段推断，没有依据的阶段标为“未上报”。
+const POSTPROCESS_STAGE_DEFS = [
+  { key: 'raw', label: '原始图' },
+  { key: 'ground', label: '地面处理' },
+  { key: 'denoise', label: '去噪' },
+  { key: 'voxel', label: '体素调整' },
+  { key: 'dynamic', label: '动态障碍物剔除' },
+  { key: 'loop', label: '回环 / RTK 优化' },
+]
+const reviewStages = computed(() => {
+  const map = selectedMap.value
+  if (!map) return []
+  const reported = Array.isArray(map.postprocess_stages) ? map.postprocess_stages : []
+  const byKey = Object.fromEntries(reported.map(stage => [stage.key, stage]))
+  const optimization = selectedMapOptimization.value || {}
+  return POSTPROCESS_STAGE_DEFS.map((def) => {
+    const stage = byKey[def.key]
+    if (stage) {
+      return {
+        ...def,
+        status: stage.status || 'done',
+        previewUrl: stage.preview_url ? fullPreviewUrl(stage.preview_url) : '',
+        summary: stage.summary || '',
+      }
+    }
+    if (def.key === 'raw') {
+      return { ...def, status: 'done', previewUrl: fullPreviewUrl(`/api/maps/${map.id}/preview/?w=600`), summary: gridQuality.value?.parent ? `来源 #${gridQuality.value.parent.id}` : '当前地图' }
+    }
+    if (def.key === 'denoise' && selectedMapIsDenoised.value) {
+      const delta = gridQuality.value?.delta
+      return { ...def, status: 'done', previewUrl: '', summary: delta?.cells_removed_ratio !== undefined ? `栅格减少 ${(delta.cells_removed_ratio * 100).toFixed(1)}%` : '已生成降噪版本' }
+    }
+    if (def.key === 'loop' && Object.keys(optimization).length) {
+      return { ...def, status: optimization.stage === 'completed' ? 'done' : (optimization.stage || 'pending'), previewUrl: '', summary: `接受回环 ${optimization.accepted_loop_count || 0}` }
+    }
+    return { ...def, status: 'unreported', previewUrl: '', summary: '' }
+  })
+})
+const reviewStageStatusText = {
+  done: '已完成',
+  running: '处理中',
+  pending: '待处理',
+  failed: '失败',
+  skipped: '已跳过',
+  unreported: '未上报',
+}
+const reviewApproval = computed(() => selectedMap.value?.review || null)
+
+async function handleApproveReferenceMap(map) {
+  if (!map) return
+  const gate = gateSummary.value?.level ? `质量门禁 ${gateLevelText.value}` : '质量门禁未评估'
+  if (!confirm(`确认审核通过“${map.name}”并设为参考定位图吗？\n${gate}\n确认后会下发到机器狗替换当前定位图。`)) return
+  await handleSetActive(map)
+}
+
+const gridQualityTiers = computed(() => {
+  const stats = gridQuality.value?.stats
+  if (!stats) return []
+  return [
+    { key: 'high', label: '≥100 格', hint: '1.2 m 墙', color: '#16794a', cells: stats.cells_by_tier.high, components: stats.components_by_tier.high },
+    { key: 'mid', label: '20–99 格', hint: '0.8 m 墙', color: '#4f7cff', cells: stats.cells_by_tier.mid, components: stats.components_by_tier.mid },
+    { key: 'low', label: '4–19 格', hint: '0.35 m 墙', color: '#d97706', cells: stats.cells_by_tier.low, components: stats.components_by_tier.low },
+    { key: 'hidden', label: '<4 格', hint: '回放不显示', color: '#98a2b3', cells: stats.cells_by_tier.hidden, components: stats.components_by_tier.hidden },
+  ].map(item => ({
+    ...item,
+    percent: Math.round((item.cells / Math.max(1, stats.occupied_cells)) * 1000) / 10,
+  }))
+})
+
+function openDenoise() {
+  if (!selectedMap.value?.package_url) return
+  denoiseForm.value = { min_component_cells: 20, min_points_per_cell: 2, dilate_cells: 1 }
+  denoiseName.value = ''
+  denoisePreview.value = null
+  denoiseError.value = ''
+  showDenoise.value = true
+}
+
+function closeDenoise() {
+  if (denoiseSaving.value) return
+  showDenoise.value = false
+}
+
+async function runDenoisePreview() {
+  if (!selectedMap.value || denoisePreviewing.value) return
+  denoisePreviewing.value = true
+  denoiseError.value = ''
+  try {
+    denoisePreview.value = await previewMapDenoise(selectedMap.value.id, { ...denoiseForm.value })
+  } catch (error) {
+    denoiseError.value = error.message || '降噪预览失败'
+    denoisePreview.value = null
+  } finally {
+    denoisePreviewing.value = false
+  }
+}
+
+async function submitDenoise() {
+  if (!selectedMap.value || denoiseSaving.value) return
+  denoiseSaving.value = true
+  denoiseError.value = ''
+  try {
+    const created = await createMapDenoise(selectedMap.value.id, {
+      ...denoiseForm.value,
+      ...(denoiseName.value.trim() ? { name: denoiseName.value.trim() } : {}),
+    })
+    showDenoise.value = false
+    await loadMaps()
+    selectedMapId.value = created.id
+    await loadSelectedMapDetail(created.id)
+    alert(`降噪版已生成（地图 ${created.id}），尚未激活。请核对回放与质量报告后再设为活动地图。`)
+  } catch (error) {
+    denoiseError.value = error.message || '生成降噪版失败'
+  } finally {
+    denoiseSaving.value = false
+  }
+}
+
 function seedRobotsFromMaps() {
   if (!maps.value.length) return
   const known = new Map(robots.value.map(robot => [String(robot.id), robot]))
@@ -1138,6 +1437,7 @@ async function refreshMappingStatus({ signal } = {}) {
     const shouldAdoptReportedType = activeReportedWorkflow
     if (['indoor', 'outdoor'].includes(reportedType)
       && reportedType !== mappingForm.value.mapping_type
+      && !(reportedType === 'indoor' && ['universal', 'rosbag_only'].includes(mappingForm.value.mapping_type))
       && shouldAdoptReportedType) {
       mappingForm.value.mapping_type = reportedType
     }
@@ -1160,6 +1460,66 @@ async function refreshMappingStatus({ signal } = {}) {
     mappingStatusRefreshing = false
   }
 }
+
+function mapThumbUrl(map) {
+  return map?.id ? `/api/maps/${map.id}/preview/?w=320&v=2` : ''
+}
+
+const lightboxUrl = computed(() => (
+  selectedMap.value ? fullPreviewUrl(`/api/maps/${selectedMap.value.id}/preview/?raw=1`) : ''
+))
+
+function openLightbox() {
+  if (!selectedMap.value?.thumbnail_url) return
+  lightboxZoom.value = 1
+  lightboxPanX.value = 0
+  lightboxPanY.value = 0
+  lightboxOpen.value = true
+  nextTick(() => document.querySelector('.map-lightbox')?.focus())
+}
+
+function closeLightbox() {
+  lightboxOpen.value = false
+}
+
+function resetLightbox() {
+  lightboxZoom.value = 1
+  lightboxPanX.value = 0
+  lightboxPanY.value = 0
+}
+
+function onLightboxWheel(event) {
+  const step = event.deltaY < 0 ? 0.25 : -0.25
+  lightboxZoom.value = Math.min(6, Math.max(1, Number((lightboxZoom.value + step).toFixed(2))))
+}
+
+function onLightboxDrag(event) {
+  if (!lightboxDrag) return
+  lightboxPanX.value = lightboxDrag.px + (event.clientX - lightboxDrag.x)
+  lightboxPanY.value = lightboxDrag.py + (event.clientY - lightboxDrag.y)
+}
+
+function endLightboxDrag() {
+  lightboxDrag = null
+  window.removeEventListener('mousemove', onLightboxDrag)
+  window.removeEventListener('mouseup', endLightboxDrag)
+}
+
+function startLightboxDrag(event) {
+  if (event.button !== 0) return
+  lightboxDrag = { x: event.clientX, y: event.clientY, px: lightboxPanX.value, py: lightboxPanY.value }
+  window.addEventListener('mousemove', onLightboxDrag)
+  window.addEventListener('mouseup', endLightboxDrag)
+}
+
+watch(lightboxOpen, (open) => {
+  document.body.style.overflow = open ? 'hidden' : ''
+})
+
+onUnmounted(() => {
+  document.body.style.overflow = ''
+  endLightboxDrag()
+})
 
 async function selectMap(map) {
   selectedMapId.value = map.id
@@ -1190,8 +1550,14 @@ async function handleStartMapping() {
       map_name: mappingForm.value.map_name,
       route_hint: mappingForm.value.route_hint,
       record_rosbag: mappingForm.value.record_rosbag,
-      scene_scope: mappingForm.value.scene_scope,
-      mapping_type: mappingForm.value.mapping_type,
+      record_topic_groups: mappingForm.value.record_rosbag ? selectedRecordGroupKeys.value : [],
+      postprocess: {
+        ...mappingForm.value.postprocess,
+        rtk_optimize: isOutdoorMapping.value ? mappingForm.value.postprocess.rtk_optimize : false,
+      },
+      scene_scope: isOutdoorMapping.value ? mappingForm.value.scene_scope : 'indoor',
+      mapping_type: isOutdoorMapping.value ? 'outdoor' : 'indoor',
+      universal_mode: isUniversalMapping.value,
       mapping_session_id: workflowSessionId.value,
     }
     if (isOutdoorMapping.value && !originLocked.value) {
@@ -1209,6 +1575,44 @@ async function handleStartMapping() {
   } catch (error) {
     setMappingStepFeedback(startStep, false, error.message)
     alert(`开始建图失败: ${error.message}`)
+  } finally {
+    mappingBusy.value = false
+  }
+}
+
+async function handleStartRosbagOnly() {
+  if (!mappingForm.value.robot || connectionStatus.value !== 'online') {
+    alert('请先选择已连接 Edge Agent 的机器狗')
+    return
+  }
+  mappingBusy.value = true
+  setMappingStepFeedback('纯录包', true, '正在启动全量 rosbag 录制…')
+  try {
+    await startRobotMappingRosbag(mappingForm.value.robot, {
+      map_name: mappingForm.value.map_name || 'rosbag',
+      label: mappingForm.value.map_name || 'rosbag',
+    })
+    await refreshMappingStatus()
+    setMappingStepFeedback('纯录包', true, '已开始全量录制（含雷达/IMU/BMI088/RealSense/RTK），走完点「停止录包」即可')
+  } catch (error) {
+    setMappingStepFeedback('纯录包', false, error.message)
+    alert(`启动录包失败: ${error.message}`)
+  } finally {
+    mappingBusy.value = false
+  }
+}
+
+async function handleStopRosbagOnly() {
+  if (!mappingForm.value.robot) return
+  mappingBusy.value = true
+  setMappingStepFeedback('停止录包', true, '正在停止并保存 rosbag…')
+  try {
+    await stopRobotMappingRosbag(mappingForm.value.robot, { reason: 'operator_stop' })
+    await refreshMappingStatus()
+    setMappingStepFeedback('停止录包', true, 'rosbag 已停止并保存在机器狗本地')
+  } catch (error) {
+    setMappingStepFeedback('停止录包', false, error.message)
+    alert(`停止录包失败: ${error.message}`)
   } finally {
     mappingBusy.value = false
   }
@@ -1585,6 +1989,71 @@ async function handleUpload() {
   }
 }
 
+function openOfflineUpload() {
+  offlineUploadForm.value = {
+    robot_code: robots.value[0]?.code || 'ZSL-1A-07',
+    map_name: '',
+    activate: false,
+    files: [],
+  }
+  offlineUploadFileName.value = ''
+  showOfflineUploadDialog.value = true
+}
+
+function handleOfflineFilesChange(event) {
+  const files = Array.from(event.target.files || [])
+  offlineUploadForm.value.files = files
+  offlineUploadFileName.value = files.length
+    ? `${files.length} 个文件：${files.slice(0, 3).map(file => file.name).join('、')}${files.length > 3 ? ' 等' : ''}`
+    : ''
+}
+
+async function submitOfflineUpload() {
+  const form = offlineUploadForm.value
+  if (!form.files.length) {
+    alert('请选择离线地图文件（至少包含 map.yaml 与 map.pgm）')
+    return
+  }
+  const body = new FormData()
+  body.append('robot_code', form.robot_code || 'ZSL-1A-07')
+  body.append('map_name', form.map_name || '离线地图')
+  body.append('activate', form.activate ? 'true' : 'false')
+  form.files.forEach(file => body.append('files', file))
+  offlineUploading.value = true
+  try {
+    const created = await uploadOfflineMap(body)
+    showOfflineUploadDialog.value = false
+    await loadMaps()
+    if (created?.id) selectedMapId.value = created.id
+    alert(`离线地图已上传${created?.active ? '并设为活动地图' : ''}（地图 #${created?.id}）`)
+  } catch (error) {
+    console.error('离线地图上传失败:', error)
+    alert(`离线地图上传失败: ${error.message || '未知错误'}`)
+  } finally {
+    offlineUploading.value = false
+  }
+}
+
+async function handleArtifactFilesChange(event) {
+  const files = Array.from(event.target.files || [])
+  event.target.value = ''
+  if (!files.length || !selectedMap.value) return
+  const body = new FormData()
+  files.forEach(file => body.append('files', file))
+  artifactUploading.value = true
+  try {
+    const updated = await uploadMapArtifacts(selectedMap.value.id, body)
+    selectedMapDetail.value = updated
+    await loadMaps()
+    alert(`已为地图 #${updated.id} 更新离线成果（${files.length} 个文件）`)
+  } catch (error) {
+    console.error('更新离线成果失败:', error)
+    alert(`更新离线成果失败: ${error.message || '未知错误'}`)
+  } finally {
+    artifactUploading.value = false
+  }
+}
+
 const cleanerCanvasStyle = computed(() => ({
   width: `${Math.max(1, cleanerImageSize.value.width * cleanerZoom.value)}px`,
   height: `${Math.max(1, cleanerImageSize.value.height * cleanerZoom.value)}px`,
@@ -1785,10 +2254,14 @@ async function saveCleaner() {
           <button class="btn btn-primary" @click="showUploadDialog = true">
             上传地图
           </button>
+          <button class="btn" type="button" @click="openOfflineUpload">
+            上传离线地图
+          </button>
         </div>
       </div>
 
       <!-- 地图选择器 + 大图预览 -->
+      <div class="maps-layout">
       <div class="map-full-preview">
         <div class="map-selector-row">
           <label>
@@ -1809,9 +2282,9 @@ async function saveCleaner() {
             <div v-else-if="mapImageError[selectedMap.id]" class="no-preview">
               预览加载失败
             </div>
-            <div v-else class="map-image-stage">
+            <div v-else class="map-image-stage" role="button" tabindex="0" title="点击查看大图" @click="openLightbox" @keydown.enter="openLightbox">
               <img
-                :src="fullPreviewUrl(selectedMap.thumbnail_url)"
+                :src="fullPreviewUrl(`/api/maps/${selectedMap.id}/preview/?w=1200`)"
                 :alt="selectedMap.name"
                 loading="lazy"
                 decoding="async"
@@ -1848,7 +2321,7 @@ async function saveCleaner() {
             </div>
           </div>
           <div class="map-preview-info">
-            <h3>{{ selectedMap.name }}</h3>
+            <h3>{{ selectedMap.name }}<span v-if="selectedMapIsDenoised" class="badge badge-denoise badge-sm">降噪版</span></h3>
             <div class="map-details">
               <div><strong>机器人:</strong> {{ selectedMap.robot_name }} ({{ selectedMap.robot_code }})</div>
               <div><strong>分辨率:</strong> {{ selectedMap.resolution }} m/像素</div>
@@ -1865,7 +2338,49 @@ async function saveCleaner() {
                 <strong>质量:</strong> 发散救援地图，启用前必须现场核对
               </div>
             </div>
-            <div v-if="Object.keys(selectedMapMetrics).length" class="mapping-metrics-panel">
+            <div class="map-detail-tabs">
+              <button type="button" :class="{ active: detailTab === 'overview' }" @click="detailTab = 'overview'">概况</button>
+              <button type="button" :class="{ active: detailTab === 'quality' }" @click="detailTab = 'quality'">质量</button>
+              <button type="button" :class="{ active: detailTab === 'files' }" @click="detailTab = 'files'">文件与同步</button>
+              <button type="button" :class="{ active: detailTab === 'offline' }" @click="detailTab = 'offline'">离线成果</button>
+              <button type="button" :class="{ active: detailTab === 'review' }" @click="detailTab = 'review'">审核发布</button>
+            </div>
+            <div v-show="detailTab === 'review'" class="mapping-metrics-panel review-panel">
+              <div class="map-artifact-head">
+                <strong>原始图与处理过程</strong>
+                <span v-if="selectedMap.active" class="badge badge-success badge-sm">当前参考定位图</span>
+                <span v-else-if="reviewApproval?.state === 'approved'" class="badge badge-success badge-sm">已审核</span>
+                <span v-else class="review-pending-chip">待人工审核</span>
+              </div>
+              <div class="review-stage-grid">
+                <div v-for="(stage, index) in reviewStages" :key="stage.key" class="review-stage" :class="`stage-${stage.status}`">
+                  <div class="review-stage-thumb">
+                    <img v-if="stage.previewUrl" :src="stage.previewUrl" :alt="stage.label" loading="lazy" decoding="async" />
+                    <span v-else>{{ stage.status === 'unreported' ? '暂无过程图' : '无预览' }}</span>
+                  </div>
+                  <div class="review-stage-info">
+                    <strong>{{ index + 1 }}. {{ stage.label }}</strong>
+                    <small>{{ reviewStageStatusText[stage.status] || stage.status }}<template v-if="stage.summary"> · {{ stage.summary }}</template></small>
+                  </div>
+                </div>
+              </div>
+              <div class="review-checklist">
+                <span :class="{ ok: gateSummary?.level === 'A', warn: gateSummary?.level && gateSummary.level !== 'A' }">质量门禁：{{ gateSummary?.level ? gateLevelText : '未评估' }}</span>
+                <span :class="{ warn: selectedMapIsRescue }">{{ selectedMapIsRescue ? '发散救援地图，需现场核对' : '非救援地图' }}</span>
+                <span v-if="selectedMapOptimization.mapping_type === 'outdoor'" :class="{ ok: selectedMapOptimization.enu_guard?.passed, warn: !selectedMapOptimization.enu_guard?.passed }">ENU 原点保护：{{ selectedMapOptimization.enu_guard?.passed ? '通过' : '未通过' }}</span>
+              </div>
+              <small class="gate-note">过程图由后处理流水线生成；未上报的阶段表示该地图没有对应产物。审核通过后才设为参考定位图并下发到机器狗。</small>
+              <div class="review-actions">
+                <button class="btn btn-sm" type="button" @click="detailTab = 'quality'">查看质量细节</button>
+                <button
+                  class="btn btn-sm btn-primary"
+                  type="button"
+                  :disabled="activatingMapId === selectedMap.id || (selectedMap.active && activeMapSync.state === 'synced')"
+                  @click="handleApproveReferenceMap(selectedMap)"
+                >{{ selectedMap.active ? (activeMapSync.state === 'synced' ? '已是参考定位图' : '重新下发到机器狗') : '审核通过，设为参考定位图' }}</button>
+              </div>
+            </div>
+            <div v-show="detailTab === 'overview'" v-if="Object.keys(selectedMapMetrics).length" class="mapping-metrics-panel">
               <div class="map-artifact-head">
                 <strong>建图统计</strong>
                 <span>{{ selectedMapMetrics.schema || 'mapping-metrics.v1' }}</span>
@@ -1879,7 +2394,66 @@ async function saveCleaner() {
                 <span>诊断数据<strong>{{ formatBytes(selectedMapMetrics.diagnostic_data_size_bytes) }}</strong></span>
               </div>
             </div>
-            <div v-if="Object.keys(selectedMapOptimization).length" class="optimization-panel" :class="`optimization-${selectedMapOptimization.stage || 'waiting'}`">
+            <div v-show="detailTab === 'quality'" v-if="gateSummary && gateSummary.level" class="mapping-metrics-panel gate-panel">
+              <div class="map-artifact-head">
+                <strong>质量门禁</strong>
+                <span :class="['gate-level', `gate-level-${gateSummary.level}`]">{{ gateLevelText }}</span>
+              </div>
+              <div v-if="Object.keys(evidenceSummary).length" class="mapping-metrics-grid">
+                <span>单帧格<strong>{{ Number(evidenceSummary.single_frame_pct ?? 0).toFixed(1) }}%</strong></span>
+                <span>低置信格<strong>{{ Number(evidenceSummary.low_conf_pct ?? 0).toFixed(1) }}%</strong></span>
+                <span>平均置信度<strong>{{ Number(evidenceSummary.mean_confidence ?? 0).toFixed(2) }}</strong></span>
+                <span>占据格<strong>{{ Number(evidenceSummary.occupied_cells || 0).toLocaleString() }}</strong></span>
+              </div>
+              <div class="gate-checks">
+                <div v-for="check in gateChecks" :key="check.name" :class="['gate-check', check.ok === false ? 'bad' : 'ok']">
+                  <span>{{ check.label }}<small v-if="check.soft">软</small></span>
+                  <b>{{ gateValue(check) }}</b>
+                  <small>{{ check.op === '<=' ? '≤' : '≥' }} {{ gateValue({ value: check.threshold }) }}<i v-if="check.ok === false">未达标</i></small>
+                </div>
+              </div>
+              <small v-if="gateSummary.notes && gateSummary.notes.length" class="gate-note">{{ gateSummary.notes.join('；') }}</small>
+              <small class="gate-note">软检查（单帧格/低置信/孤立自由区）只把地图降为 B 级，不阻断发布。</small>
+            </div>
+            <div v-show="detailTab === 'quality'" class="mapping-metrics-panel grid-quality-panel">
+              <div class="map-artifact-head">
+                <strong>栅格质量</strong>
+                <span v-if="gridQualityLoading">统计中…</span>
+                <span v-else-if="gridQuality">8 邻域连通域</span>
+              </div>
+              <small v-if="gridQualityError" class="grid-quality-error">{{ gridQualityError }}</small>
+              <template v-else-if="gridQuality">
+                <div class="mapping-metrics-grid">
+                  <span>占据格<strong>{{ gridQuality.stats.occupied_cells.toLocaleString() }}</strong></span>
+                  <span>连通域<strong>{{ gridQuality.stats.components.toLocaleString() }}</strong></span>
+                  <span>碎点占比<strong>{{ (gridQuality.stats.noise_ratio * 100).toFixed(1) }}%</strong></span>
+                  <span>最大连通域<strong>{{ gridQuality.stats.largest_component_cells.toLocaleString() }} 格</strong></span>
+                </div>
+                <div class="grid-tier-list">
+                  <div v-for="tier in gridQualityTiers" :key="tier.key" class="grid-tier-row">
+                    <span class="grid-tier-label">{{ tier.label }}<small>{{ tier.hint }}</small></span>
+                    <div class="grid-tier-bar"><i :style="{ width: `${tier.percent}%`, background: tier.color }"></i></div>
+                    <span class="grid-tier-value">{{ tier.cells.toLocaleString() }} 格 · {{ tier.components }} 个</span>
+                  </div>
+                </div>
+                <div v-if="gridQuality.delta" class="grid-quality-delta">
+                  <span v-if="gridQuality.delta.cells_before !== undefined">栅格 {{ gridQuality.delta.cells_before.toLocaleString() }} → {{ gridQuality.delta.cells_after.toLocaleString() }}</span>
+                  <span v-if="gridQuality.delta.cells_removed_ratio !== undefined">减少 {{ (gridQuality.delta.cells_removed_ratio * 100).toFixed(1) }}%</span>
+                  <span v-if="gridQuality.delta.points_before !== undefined">点云 {{ gridQuality.delta.points_before.toLocaleString() }} → {{ gridQuality.delta.points_after.toLocaleString() }}（−{{ (gridQuality.delta.points_removed_ratio * 100).toFixed(1) }}%）</span>
+                </div>
+                <div v-if="gridQuality.cleaning && gridQuality.cleaning.min_component_cells" class="grid-quality-params">
+                  参数：连通域 ≥ {{ gridQuality.cleaning.min_component_cells }} 格 ·
+                  每格 ≥ {{ gridQuality.cleaning.min_points_per_cell }} 点 ·
+                  点云膨胀 {{ gridQuality.cleaning.pcd_dilation_cells }} 格
+                </div>
+                <div v-if="gridQuality.parent" class="grid-quality-parent">
+                  来源：<button type="button" class="link-button" @click="selectedMapId = gridQuality.parent.id">{{ gridQuality.parent.name }}（#{{ gridQuality.parent.id }}）</button>
+                </div>
+                <small v-else-if="selectedMapIsDenoised">本图为降噪派生版本，原图不受影响。</small>
+              </template>
+              <small v-else>暂无栅格文件。</small>
+            </div>
+            <div v-show="detailTab === 'quality'" v-if="Object.keys(selectedMapOptimization).length" class="optimization-panel" :class="`optimization-${selectedMapOptimization.stage || 'waiting'}`">
               <div class="optimization-line" :title="optimizationLine(selectedMapOptimization)">
                 {{ optimizationLine(selectedMapOptimization) }}
               </div>
@@ -1904,7 +2478,7 @@ async function saveCleaner() {
                 阈值审核与手工优化
               </button>
             </div>
-            <div class="map-artifact-panel">
+            <div v-show="detailTab === 'files'" class="map-artifact-panel">
               <div class="map-artifact-head">
                 <strong>地图数据文件</strong>
                 <span>{{ selectedMapPackageFiles.length }} 项已上传</span>
@@ -1917,7 +2491,7 @@ async function saveCleaner() {
               </div>
               <small v-if="selectedMap.package_url">三类文件随完整地图包上传，可通过“下载”获取。</small>
             </div>
-            <div class="global-enu-panel">
+            <div v-show="detailTab === 'files'" class="global-enu-panel">
               <div class="map-artifact-head">
                 <strong>当前全局 ENU</strong>
                 <button
@@ -1940,7 +2514,7 @@ async function saveCleaner() {
               </div>
               <small v-else>尚未从当前地图提取全局 ENU。</small>
             </div>
-            <div class="map-sync-panel">
+            <div v-show="detailTab === 'files'" class="map-sync-panel">
               <div class="sync-row">
                 <span>平台活动地图</span>
                 <strong>{{ selectedMap.active ? `${selectedMap.id} / ${selectedMapVersion}` : '非活动' }}</strong>
@@ -1958,7 +2532,40 @@ async function saveCleaner() {
                 <strong class="sync-status" :class="activeMapSync.className">{{ activeMapSync.label }}</strong>
               </div>
             </div>
-            <div v-if="selectedMap.description" class="map-description">
+            <div v-show="detailTab === 'offline'" class="mapping-metrics-panel offline-artifacts-panel">
+              <div class="map-artifact-head">
+                <strong>离线制图成果</strong>
+                <span v-if="gateSummary?.level" :class="['gate-level', `gate-level-${gateSummary.level}`]">质量门禁 {{ gateLevelText }}</span>
+                <span v-else>未附质量评估</span>
+              </div>
+              <div class="mapping-metrics-grid">
+                <span>质量评估<strong>{{ selectedMap.offline_artifacts?.meta ? '已上传' : '缺少' }}</strong></span>
+                <span>置信度图层<strong>{{ selectedMap.offline_artifacts?.confidence ? '已上传' : '缺少' }}</strong></span>
+                <span>制图过程记录<strong>{{ selectedMap.offline_artifacts?.mapping_trace ? '已上传' : '缺少' }}</strong></span>
+                <span>过程视频<strong>{{ selectedMap.offline_artifacts?.process_video ? '已上传' : '缺少' }}</strong></span>
+                <span>语义分层<strong>{{ selectedMap.offline_artifacts?.semantic_layers ? '已上传' : '缺少' }}</strong></span>
+                <span>证据报告<strong>{{ selectedMap.offline_artifacts?.report ? '已上传' : '缺少' }}</strong></span>
+              </div>
+              <div v-if="selectedMap.process_video_url" class="offline-video-wrap">
+                <video :src="selectedMap.process_video_url" controls preload="metadata" playsinline></video>
+                <small>制图过程视频（离线建图/回放过程）</small>
+              </div>
+              <div class="offline-link-row">
+                <a v-if="selectedMap.semantic_layers_url" :href="selectedMap.semantic_layers_url" target="_blank" rel="noopener">语义分层 JSON</a>
+                <a v-if="selectedMap.semantic_classes_url" :href="selectedMap.semantic_classes_url" target="_blank" rel="noopener">俯视分类图</a>
+                <a v-if="selectedMap.report_url" :href="selectedMap.report_url" target="_blank" rel="noopener">证据报告 report.json</a>
+                <a v-if="selectedMap.confidence_url" :href="selectedMap.confidence_url" target="_blank" rel="noopener">置信度图层</a>
+                <a v-if="selectedMap.mapping_trace_url" :href="selectedMap.mapping_trace_url" target="_blank" rel="noopener">制图过程记录</a>
+              </div>
+              <div class="offline-upload-row">
+                <label class="btn btn-sm" :class="{ disabled: artifactUploading }">
+                  {{ artifactUploading ? '更新中…' : '更新离线成果' }}
+                  <input type="file" multiple accept=".json,.pgm,.png,.mp4,.webm,.txt" style="display:none" :disabled="artifactUploading" @change="handleArtifactFilesChange">
+                </label>
+                <small>可选 map_meta.json、confidence.pgm、semantic_layers.json、topdown_classes.png、report.json、过程 mp4、mapping_trace.json；按文件名自动识别并覆盖当前地图的离线成果。</small>
+              </div>
+            </div>
+            <div v-show="detailTab === 'overview'" v-if="selectedMap.description" class="map-description">
               <template v-if="selectedMapDescription.source">
                 <div><strong>来源:</strong> {{ selectedMapDescription.source === 'edge_mapping' ? 'Edge Agent 建图' : selectedMapDescription.source }}</div>
                 <div v-if="selectedMapDescription.map_version"><strong>版本:</strong> {{ selectedMapDescription.map_version }}</div>
@@ -1976,6 +2583,13 @@ async function saveCleaner() {
                 @click="showMappingTrace = !showMappingTrace"
               >{{ showMappingTrace ? '隐藏轨迹' : '显示轨迹' }}</button>
               <button class="btn btn-sm btn-primary" @click="openCleaner">擦除障碍</button>
+              <button
+                class="btn btn-sm"
+                type="button"
+                :disabled="!selectedMap.package_url"
+                :title="selectedMap.package_url ? '按连通域和点数过滤栅格与点云，生成新的降噪版本' : '该地图没有完整地图包（含 map.pcd）'"
+                @click="openDenoise"
+              >一键降噪</button>
               <button class="btn btn-sm" @click="handleDownload(selectedMap)">下载</button>
               <button
                 v-if="!selectedMap.active || activeMapSync.state !== 'synced'"
@@ -2011,13 +2625,21 @@ async function saveCleaner() {
       <div v-if="loading" class="loading">加载中...</div>
       <div v-else class="map-list-section">
         <div class="map-list-heading">
-          <h3 class="section-subtitle">所有地图 ({{ maps.length }})</h3>
+          <h3 class="section-subtitle">所有地图 ({{ filteredMaps.length }}<template v-if="filteredMaps.length !== maps.length"> / {{ maps.length }}</template>)</h3>
           <div class="map-list-actions" v-if="mapGroups.length > 1">
             <button class="btn btn-sm" type="button" @click="expandAllMapGroups">全部展开</button>
             <button class="btn btn-sm" type="button" @click="collapseAllMapGroups">全部折叠</button>
           </div>
         </div>
-        <div v-if="maps.length > 0" class="map-groups">
+        <div class="map-filter-row">
+          <input v-model="mapSearch" type="search" placeholder="搜索名称 / 机器人 / 日期" />
+          <div class="map-filter-chips">
+            <button type="button" :class="{ active: mapFilter === 'all' }" @click="mapFilter = 'all'">全部</button>
+            <button type="button" :class="{ active: mapFilter === 'active' }" @click="mapFilter = 'active'">活动</button>
+            <button type="button" :class="{ active: mapFilter === 'denoise' }" @click="mapFilter = 'denoise'">降噪</button>
+          </div>
+        </div>
+        <div v-if="filteredMaps.length > 0" class="map-groups">
           <section v-for="group in mapGroups" :key="group.key" class="map-group">
             <button
               class="map-group-header"
@@ -2041,7 +2663,7 @@ async function saveCleaner() {
                 <div class="map-thumbnail">
                   <template v-if="map.thumbnail_url && !mapImageError[map.id]">
                     <img
-                      :src="fullPreviewUrl(map.thumbnail_url)"
+                      :src="fullPreviewUrl(mapThumbUrl(map))"
                       :alt="map.name"
                       loading="lazy"
                       decoding="async"
@@ -2051,10 +2673,11 @@ async function saveCleaner() {
                   <div v-else class="no-thumbnail">无预览</div>
                 </div>
                 <div class="map-card-info">
-                  <h4>{{ map.name }}</h4>
+                  <h4 :title="map.name">{{ map.name }}</h4>
                   <span class="map-card-size">{{ formatSize(map.file_size) }}</span>
                 </div>
                 <span v-if="map.active" class="badge badge-success badge-sm">活动</span>
+                <span v-if="map.edit_metadata?.mode === 'grid_denoise' || map.mapping_metrics?.cells_before" class="badge badge-denoise badge-sm">降噪</span>
               </article>
             </div>
           </section>
@@ -2062,6 +2685,8 @@ async function saveCleaner() {
         <div v-else class="empty-state">
           暂无地图，点击"上传地图"或"从机器人同步"
         </div>
+      </div>
+
       </div>
 
       <!-- 建图面板 -->
@@ -2074,6 +2699,24 @@ async function saveCleaner() {
         </div>
 
         <div class="mapping-mode-switch" role="radiogroup" aria-label="建图模式">
+          <button
+            type="button"
+            :class="{ active: mappingForm.mapping_type === 'rosbag_only' }"
+            :disabled="mappingModeSwitchDisabled"
+            @click="handleMappingTypeChange('rosbag_only')"
+          >
+            <strong>纯录包模式（极速）</strong>
+            <span>只录全量 rosbag，跳过在线建图与后处理，2秒启停</span>
+          </button>
+          <button
+            type="button"
+            :class="{ active: mappingForm.mapping_type === 'universal' }"
+            :disabled="mappingModeSwitchDisabled"
+            @click="handleMappingTypeChange('universal')"
+          >
+            <strong>通用建图（推荐）</strong>
+            <span>室内外通用，检查传感器健康后直接建图并全量录包</span>
+          </button>
           <button
             type="button"
             :class="{ active: mappingForm.mapping_type === 'indoor' }"
@@ -2110,6 +2753,28 @@ async function saveCleaner() {
             请确保 NX 板 edge_agent 已启动并连接到 MQTT Broker
           </div>
         </div>
+
+        <!-- 传感器实时健康看板 -->
+        <section v-if="connectionStatus === 'online'" class="sensor-health-board">
+          <div class="sensor-health-head">
+            <strong>传感器实时健康</strong>
+            <span :class="sensorHealthSummary.coreOk ? 'ok' : 'warn'">
+              {{ sensorHealthSummary.coreOk ? '核心传感器正常，可启动建图' : '等待核心雷达/IMU 数据' }}
+            </span>
+          </div>
+          <div class="sensor-health-grid">
+            <div v-for="item in sensorHealthSummary.items" :key="item.key" class="sensor-health-item" :class="`is-${item.status.state}`">
+              <div class="sensor-health-title">
+                <i></i>
+                <strong>{{ item.label }}</strong>
+              </div>
+              <small>{{ item.status.text }}</small>
+            </div>
+          </div>
+          <div v-if="sensorHealthSummary.warnings.length" class="sensor-health-warn">
+            提醒：{{ sensorHealthSummary.warnings.join('、') }} 当前无数据，仍允许启动建图，但录包将缺少对应传感器数据。
+          </div>
+        </section>
 
         <section v-if="isOutdoorMapping" class="origin-quality-card" :class="`origin-${originState}`">
           <div class="origin-quality-head">
@@ -2157,19 +2822,22 @@ async function saveCleaner() {
             <span>LON {{ Number(originStatus.origin?.origin_longitude || originStatus.longitude).toFixed(10) }}</span>
             <span>ALT {{ Number(originStatus.origin?.origin_altitude || originStatus.altitude).toFixed(3) }} m</span>
           </div>
-          <div class="origin-diagnostic-table-wrap" :class="{ stale: originDataStale }">
-            <table class="origin-diagnostic-table">
-              <tbody>
-                <tr v-for="(rowPair, rowIndex) in originDiagnosticTableRows" :key="rowIndex">
-                  <template v-for="row in rowPair" :key="row.label">
-                    <th>{{ row.label }}</th>
-                    <td :class="row.tone || ''">{{ row.value }}</td>
-                  </template>
-                  <template v-if="rowPair.length < 2"><th></th><td></td></template>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+          <details class="advanced-diag">
+            <summary>高级诊断：RTK 原始数据</summary>
+            <div class="origin-diagnostic-table-wrap" :class="{ stale: originDataStale }">
+              <table class="origin-diagnostic-table">
+                <tbody>
+                  <tr v-for="(rowPair, rowIndex) in originDiagnosticTableRows" :key="rowIndex">
+                    <template v-for="row in rowPair" :key="row.label">
+                      <th>{{ row.label }}</th>
+                      <td :class="row.tone || ''">{{ row.value }}</td>
+                    </template>
+                    <template v-if="rowPair.length < 2"><th></th><td></td></template>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </details>
           <div v-if="originLocked && mappingState === 'ready_to_map'" class="heading-review-panel" :class="`review-${headingReviewStatus}`">
             <div class="heading-review-head">
               <div>
@@ -2228,7 +2896,7 @@ async function saveCleaner() {
         </section>
 
         <!-- 建图状态机 -->
-        <div v-if="showMappingReadiness" class="mapping-readiness" :class="readinessClass" role="status">
+        <div v-if="!isRosbagOnly && showMappingReadiness" class="mapping-readiness" :class="readinessClass" role="status">
           <div class="mapping-readiness-main">
             <strong>{{ readinessLabel }}</strong>
             <span>{{ mappingReadiness.message }}</span>
@@ -2255,7 +2923,7 @@ async function saveCleaner() {
             <span v-if="readinessSampleAge !== null">状态延迟 {{ readinessSampleAge.toFixed(1) }}s</span>
           </div>
         </div>
-        <div v-if="showMappingReadiness" class="mapping-startup-checks" :class="{ 'is-ready': mappingStartupReady }">
+        <div v-if="!isRosbagOnly && showMappingReadiness" class="mapping-startup-checks" :class="{ 'is-ready': mappingStartupReady }">
           <div class="mapping-startup-checks-head">
             <strong>建图前置检查</strong>
             <span>{{ mappingStartupReady ? '全部通过，请人工确认后再移动' : '检查中，请保持机器狗静止' }}</span>
@@ -2270,22 +2938,25 @@ async function saveCleaner() {
             </div>
           </div>
         </div>
-        <div v-if="showMappingReadiness" class="slam-health-alert" :class="{ 'is-diverged': slamDiverged, 'is-healthy': !slamHealthIssue }" role="status">
+        <div v-if="!isRosbagOnly && showMappingReadiness" class="slam-health-alert" :class="{ 'is-diverged': slamDiverged, 'is-healthy': !slamHealthIssue }" role="status">
           <div>
             <strong>{{ slamHealthLabel }}</strong>
             <span>{{ slamHealthMessage }}</span>
           </div>
-          <div class="slam-health-metrics">
-            <span>速度 {{ Number(slamHealth.speed_mps || 0).toFixed(2) }} m/s</span>
-            <span>Z 漂移 {{ Number(slamHealth.pose_z_m || 0).toFixed(2) }} m</span>
-            <span>帧跳变 {{ Number(slamHealth.frame_delta_m || 0).toFixed(2) }} m</span>
-            <span>连续无匹配点 {{ slamHealth.no_effective_points_streak || 0 }} 帧</span>
-            <span>连续异常 {{ slamHealth.pose_anomaly_streak || 0 }}</span>
-          </div>
+          <details class="advanced-diag" :open="slamHealthIssue">
+            <summary>高级诊断：SLAM 健康指标</summary>
+            <div class="slam-health-metrics">
+              <span>速度 {{ Number(slamHealth.speed_mps || 0).toFixed(2) }} m/s</span>
+              <span>Z 漂移 {{ Number(slamHealth.pose_z_m || 0).toFixed(2) }} m</span>
+              <span>帧跳变 {{ Number(slamHealth.frame_delta_m || 0).toFixed(2) }} m</span>
+              <span>连续无匹配点 {{ slamHealth.no_effective_points_streak || 0 }} 帧</span>
+              <span>连续异常 {{ slamHealth.pose_anomaly_streak || 0 }}</span>
+            </div>
+          </details>
         </div>
-        <div v-if="showMappingReadiness || rosbagStatus.bag_dir" class="rosbag-status" :class="{ 'is-recording': rosbagStatus.running }">
+        <div v-if="isRosbagOnly || showMappingReadiness || rosbagStatus.bag_dir" class="rosbag-status" :class="{ 'is-recording': rosbagStatus.running }">
           <div>
-            <strong>诊断数据录制</strong>
+            <strong>建图数据录制</strong>
             <span>{{ rosbagStatus.running ? '录制中' : (rosbagStatus.bag_dir ? '已停止并保存' : '未录制') }}</span>
           </div>
           <div class="rosbag-status-metrics">
@@ -2294,8 +2965,11 @@ async function saveCleaner() {
             <span v-if="rosbagStatus.bag_dir" :title="rosbagStatus.bag_dir">{{ rosbagStatus.bag_dir }}</span>
             <span v-if="rosbagStatus.error" class="text-danger">{{ rosbagStatus.error }}</span>
           </div>
+          <div v-if="recordedTopicList.length" class="rosbag-topic-list">
+            <span v-for="topic in recordedTopicList" :key="topic">{{ topic }}</span>
+          </div>
         </div>
-        <div class="state-machine">
+        <div v-if="!isRosbagOnly" class="state-machine">
           <div class="state-header">
             <span class="state-label">建图状态机</span>
             <span v-if="isError" class="state-badge badge-error">{{ errorLabel }}</span>
@@ -2428,10 +3102,10 @@ async function saveCleaner() {
             <input v-model="mappingForm.map_name" type="text" placeholder="太阳宫园区 V1" />
           </label>
           <label class="mapping-route">
-            <span>演示路线</span>
-            <input v-model="mappingForm.route_hint" type="text" />
+            <span>备注（可选）</span>
+            <input v-model="mappingForm.route_hint" type="text" placeholder="如：南门 → 主步道 → 操场，不影响建图" />
           </label>
-          <label class="mapping-scene-option">
+          <label class="mapping-scene-option" v-if="!isRosbagOnly">
             <span>场景范围</span>
             <select v-model="mappingForm.scene_scope" :disabled="isActiveMapping">
               <option v-if="!isOutdoorMapping" value="indoor">室内</option>
@@ -2439,16 +3113,90 @@ async function saveCleaner() {
               <option v-if="isOutdoorMapping" value="outdoor">室外</option>
             </select>
           </label>
-          <label class="mapping-record-option">
-            <input v-model="mappingForm.record_rosbag" type="checkbox" :disabled="isActiveMapping" />
-            <span>
-              <strong>同步录制诊断数据</strong>
-              <small>记录雷达、IMU、里程计、TF和RTK，便于离线复现漂移；诊断包留在机器上，不随地图上传</small>
-            </span>
-          </label>
+          <div class="mapping-record-groups" v-if="!isRosbagOnly">
+            <label class="mapping-record-option">
+              <input v-model="mappingForm.record_rosbag" type="checkbox" :disabled="isActiveMapping" />
+              <span>
+                <strong>同步录制建图数据包（rosbag）</strong>
+                <small>用于离线重建、后处理和多传感器融合；数据包留在机器狗本地，不随地图上传</small>
+              </span>
+            </label>
+            <div class="record-group-list" :class="{ disabled: !mappingForm.record_rosbag }">
+              <label v-for="group in RECORD_GROUP_DEFS" :key="group.key" class="record-group-row">
+                <input
+                  v-if="group.required"
+                  type="checkbox"
+                  checked
+                  disabled
+                />
+                <input
+                  v-else
+                  v-model="mappingForm.record_groups[group.key]"
+                  type="checkbox"
+                  :disabled="isActiveMapping || !mappingForm.record_rosbag"
+                />
+                <span class="record-group-name">
+                  <strong>{{ group.label }}<em v-if="group.required">必选</em></strong>
+                  <small>{{ group.topics }}</small>
+                </span>
+                <span class="record-group-state" :class="`is-${recordGroupStatus(group.key).state}`">
+                  <i></i>{{ recordGroupStatus(group.key).text }}
+                </span>
+              </label>
+            </div>
+          </div>
+          <details class="mapping-postprocess" v-if="!isRosbagOnly">
+            <summary>建图后处理参数</summary>
+            <div class="postprocess-grid">
+              <label>
+                <span>体素大小 (m)</span>
+                <input v-model.number="mappingForm.postprocess.voxel_size_m" type="number" min="0.01" max="0.5" step="0.01" :disabled="isActiveMapping" />
+              </label>
+              <label class="postprocess-toggle">
+                <input v-model="mappingForm.postprocess.ground_filter" type="checkbox" :disabled="isActiveMapping" />
+                <span>地面处理</span>
+              </label>
+              <label class="postprocess-toggle">
+                <input v-model="mappingForm.postprocess.denoise" type="checkbox" :disabled="isActiveMapping" />
+                <span>SOR 去噪</span>
+              </label>
+              <label>
+                <span>SOR 邻域点数 k</span>
+                <input v-model.number="mappingForm.postprocess.sor_k" type="number" min="4" max="64" step="1" :disabled="isActiveMapping || !mappingForm.postprocess.denoise" />
+              </label>
+              <label>
+                <span>SOR 标准差倍数</span>
+                <input v-model.number="mappingForm.postprocess.sor_std" type="number" min="0.5" max="5" step="0.1" :disabled="isActiveMapping || !mappingForm.postprocess.denoise" />
+              </label>
+              <label class="postprocess-toggle">
+                <input v-model="mappingForm.postprocess.dynamic_filter" type="checkbox" :disabled="isActiveMapping" />
+                <span>动态障碍物剔除</span>
+              </label>
+              <label class="postprocess-toggle">
+                <input v-model="mappingForm.postprocess.loop_closure" type="checkbox" :disabled="isActiveMapping" />
+                <span>回环检测（结果需人工审核）</span>
+              </label>
+              <label v-if="isOutdoorMapping" class="postprocess-toggle">
+                <input v-model="mappingForm.postprocess.rtk_optimize" type="checkbox" :disabled="isActiveMapping" />
+                <span>RTK 全局优化</span>
+              </label>
+            </div>
+            <small>保存后先生成原始图和各阶段过程图，在地图详情「审核发布」中人工确认后再设为参考定位图。</small>
+          </details>
         </div>
 
-        <div class="mapping-actions">
+        <div v-if="isRosbagOnly" class="mapping-actions">
+          <button class="btn btn-primary" :disabled="mappingBusy || !selectedRobot || connectionStatus !== 'online' || rosbagStatus.running" @click="handleStartRosbagOnly">
+            {{ rosbagStatus.running ? '正在录制 rosbag…' : '开始录制 rosbag' }}
+          </button>
+          <button class="btn btn-danger" :disabled="mappingBusy || !selectedRobot || !rosbagStatus.running" @click="handleStopRosbagOnly">
+            停止并保存 rosbag
+          </button>
+          <button class="btn btn-sm" :disabled="mappingBusy || !selectedRobot" @click="refreshMappingStatus">
+            刷新状态
+          </button>
+        </div>
+        <div v-else class="mapping-actions">
           <button class="btn btn-primary" :disabled="mappingBusy || !selectedRobot || !canStartSlam" @click="handleStartMapping">
             {{ startSlamButtonLabel }}
           </button>
@@ -2562,6 +3310,44 @@ async function saveCleaner() {
       </div>
     </div>
 
+    <!-- 离线地图上传对话框 -->
+    <div v-if="showOfflineUploadDialog" class="modal-overlay" @click.self="showOfflineUploadDialog = false">
+      <div class="modal">
+        <div class="modal-header">
+          <h3>上传离线地图</h3>
+          <button class="btn-close" @click="showOfflineUploadDialog = false">×</button>
+        </div>
+        <div class="modal-body">
+          <p class="offline-modal-hint">选择离线制图产物目录里的文件（可一次多选）：<code>map.yaml</code>、<code>map.pgm</code> 必需；可一并带上 <code>map.pcd</code>、<code>map_preview.png</code>、<code>map.txt</code>、<code>mapping_trace.json</code>、<code>map_manifest.json</code>、<code>map_meta.json</code>、<code>confidence.pgm</code>、<code>semantic_layers.json</code>、<code>topdown_classes.png</code>、<code>report.json</code>、制图过程 mp4。</p>
+          <div class="form-group">
+            <label>机器狗</label>
+            <select v-model="offlineUploadForm.robot_code">
+              <option v-for="robot in robots" :key="robot.id" :value="robot.code">{{ robot.name }} ({{ robot.code }})</option>
+              <option v-if="!robots.some(robot => robot.code === offlineUploadForm.robot_code)" :value="offlineUploadForm.robot_code">{{ offlineUploadForm.robot_code }}</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>地图名称（留空则用“离线地图”）</label>
+            <input v-model="offlineUploadForm.map_name" type="text" maxlength="128" placeholder="例如：195 操场建图-优化版" />
+          </div>
+          <div class="form-group">
+            <label>离线地图文件（多选）</label>
+            <input type="file" multiple accept=".yaml,.yml,.pgm,.pcd,.json,.txt,.csv,.png,.jpg,.mp4,.webm,.mov" @change="handleOfflineFilesChange" />
+            <small v-if="offlineUploadFileName">{{ offlineUploadFileName }}</small>
+          </div>
+          <div class="form-group offline-activate-row">
+            <label><input v-model="offlineUploadForm.activate" type="checkbox" /> 上传后设为活动地图（会下发机器狗地图切换命令）</label>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="showOfflineUploadDialog = false">取消</button>
+          <button class="btn btn-primary" :disabled="offlineUploading" @click="submitOfflineUpload">
+            {{ offlineUploading ? '上传中...' : '上传' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <div v-if="showCleaner" class="cleaner-overlay">
       <section class="cleaner-dialog" aria-modal="true" role="dialog">
         <header class="cleaner-header">
@@ -2612,6 +3398,61 @@ async function saveCleaner() {
             <button class="btn" type="button" :disabled="cleanerSaving" @click="closeCleaner">取消</button>
             <button class="btn btn-primary" type="button" :disabled="cleanerSaving || !cleanerStrokes.length" @click="saveCleaner">
               {{ cleanerSaving ? '保存中...' : '保存并启用' }}
+            </button>
+          </div>
+        </footer>
+      </section>
+    </div>
+
+    <div v-if="showDenoise" class="cleaner-overlay">
+      <section class="cleaner-dialog denoise-dialog" aria-modal="true" role="dialog">
+        <header class="cleaner-header">
+          <div>
+            <h3>一键降噪</h3>
+            <span>{{ selectedMap?.name }} · 按连通域和点数过滤栅格与点云，生成新的派生地图（不会改动原图）</span>
+          </div>
+          <button class="btn-close" type="button" aria-label="关闭" @click="closeDenoise">×</button>
+        </header>
+        <div class="denoise-body">
+          <div class="denoise-form">
+            <label>最小连通域
+              <input v-model.number="denoiseForm.min_component_cells" type="number" min="1" max="500" step="1" />
+              <small>删除小于该格数的孤立回波；默认 20</small>
+            </label>
+            <label>每格最少点数
+              <input v-model.number="denoiseForm.min_points_per_cell" type="number" min="1" max="50" step="1" />
+              <small>至少被观测到该次数的栅格才保留；默认 2</small>
+            </label>
+            <label>点云膨胀
+              <input v-model.number="denoiseForm.dilate_cells" type="number" min="0" max="5" step="1" />
+              <small>保留栅格周围若干格内的点云；默认 1</small>
+            </label>
+            <label>新地图名称
+              <input v-model="denoiseName" type="text" maxlength="128" placeholder="留空自动生成" />
+            </label>
+            <button class="btn" type="button" :disabled="denoisePreviewing" @click="runDenoisePreview">
+              {{ denoisePreviewing ? '计算中…' : '预览效果' }}
+            </button>
+          </div>
+          <div class="denoise-preview">
+            <div v-if="denoisePreview" class="denoise-preview-result">
+              <div class="denoise-stats">
+                <span>栅格<strong>{{ denoisePreview.stats.cells_before.toLocaleString() }} → {{ denoisePreview.stats.cells_after.toLocaleString() }}</strong></span>
+                <span>点云<strong>{{ denoisePreview.stats.points_before.toLocaleString() }} → {{ denoisePreview.stats.points_after.toLocaleString() }}</strong></span>
+                <span>保留连通域<strong>{{ denoisePreview.stats.components_after }}</strong></span>
+              </div>
+              <img :src="denoisePreview.preview_png" alt="降噪预览" />
+            </div>
+            <div v-else class="denoise-placeholder">调整参数后点击"预览效果"，确认无误再生成。</div>
+          </div>
+          <p v-if="denoiseError" class="denoise-error">{{ denoiseError }}</p>
+        </div>
+        <footer class="cleaner-footer">
+          <span>生成后默认不激活，需人工核对回放与质量报告。</span>
+          <div>
+            <button class="btn" type="button" :disabled="denoiseSaving" @click="closeDenoise">取消</button>
+            <button class="btn btn-primary" type="button" :disabled="denoiseSaving" @click="submitDenoise">
+              {{ denoiseSaving ? '生成中…' : '生成降噪版' }}
             </button>
           </div>
         </footer>
@@ -2670,6 +3511,32 @@ async function saveCleaner() {
       </section>
     </div>
   </section>
+  <div v-if="lightboxOpen && selectedMap" class="map-lightbox" tabindex="0" @wheel.prevent="onLightboxWheel" @keydown.esc="closeLightbox" @mousedown.self="closeLightbox">
+    <div class="map-lightbox-bar" @mousedown.stop>
+      <div class="map-lightbox-title">
+        <strong>{{ selectedMap.name }}</strong>
+        <span>{{ selectedMap.width }} × {{ selectedMap.height }} px · {{ selectedMap.resolution }} m/px</span>
+      </div>
+      <div class="map-lightbox-tools">
+        <button type="button" @click="onLightboxWheel({ deltaY: 1 })">−</button>
+        <span>{{ Math.round(lightboxZoom * 100) }}%</span>
+        <button type="button" @click="onLightboxWheel({ deltaY: -1 })">＋</button>
+        <button type="button" @click="resetLightbox">适应窗口</button>
+        <a :href="lightboxUrl" target="_blank" rel="noopener">下载原图</a>
+        <button type="button" class="close" @click="closeLightbox">✕ 关闭</button>
+      </div>
+    </div>
+    <img
+      class="map-lightbox-image"
+      :src="lightboxUrl"
+      :alt="selectedMap.name"
+      draggable="false"
+      :style="{ transform: `translate(${lightboxPanX}px, ${lightboxPanY}px) scale(${lightboxZoom})` }"
+      @mousedown.stop="startLightboxDrag"
+      @dblclick.stop="resetLightbox"
+    />
+    <div class="map-lightbox-hint">滚轮缩放 · 拖拽平移 · 双击复位 · Esc 关闭</div>
+  </div>
 </template>
 
 <style scoped>
@@ -3149,6 +4016,51 @@ async function saveCleaner() {
   border-radius: 6px;
 }
 
+.badge-denoise {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 0.45rem;
+  padding: 0.12rem 0.4rem;
+  border: 1px solid #8bd3a8;
+  border-radius: 999px;
+  background: #ecfdf3;
+  color: #067647;
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+.grid-quality-panel { border-color: #b9dcc4; background: #f7fbf8; }
+.grid-quality-error { color: #b42318; }
+.grid-tier-list { display: grid; gap: 0.35rem; }
+.grid-tier-row { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr) auto; gap: 0.6rem; align-items: center; }
+.grid-tier-label { display: flex; align-items: baseline; gap: 0.35rem; color: #475467; }
+.grid-tier-label small { color: #98a2b3; font-size: 0.65rem; }
+.grid-tier-bar { height: 6px; border-radius: 999px; background: #e5e7eb; overflow: hidden; }
+.grid-tier-bar i { display: block; height: 100%; border-radius: 999px; }
+.grid-tier-value { color: #344054; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.grid-quality-delta { display: flex; flex-wrap: wrap; gap: 0.4rem 0.9rem; padding-top: 0.45rem; border-top: 1px dashed #cbd5e1; color: #067647; font-weight: 650; }
+.grid-quality-params, .grid-quality-parent { color: #667085; }
+.link-button { padding: 0; border: 0; background: none; color: #087aa0; font-size: inherit; text-decoration: underline; cursor: pointer; }
+
+.denoise-dialog {
+  width: min(920px, 100%);
+  height: auto;
+  max-height: min(860px, calc(100vh - 2rem));
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.denoise-body { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 1rem; padding: 1rem; overflow: auto; }
+.denoise-form { display: grid; gap: 0.7rem; align-content: start; }
+.denoise-form label { display: grid; gap: 0.25rem; color: #475467; font-size: 0.75rem; }
+.denoise-form input { padding: 0.4rem 0.5rem; border: 1px solid #cfd6e1; border-radius: 4px; font-size: 0.8rem; }
+.denoise-form small { color: #98a2b3; font-size: 0.65rem; }
+.denoise-preview { min-height: 260px; display: grid; place-items: center; padding: 0.5rem; border: 1px solid #d9dee7; border-radius: 6px; background: #f8fafc; overflow: auto; }
+.denoise-preview img { max-width: 100%; max-height: 420px; image-rendering: pixelated; }
+.denoise-stats { display: flex; flex-wrap: wrap; gap: 0.4rem 0.9rem; margin-bottom: 0.5rem; color: #475467; font-size: 0.75rem; }
+.denoise-stats strong { margin-left: 0.25rem; color: #101828; font-variant-numeric: tabular-nums; }
+.denoise-placeholder { padding: 2rem 1rem; color: #98a2b3; font-size: 0.8rem; text-align: center; }
+.denoise-error { grid-column: 1 / -1; color: #b42318; font-size: 0.75rem; }
+@media (max-width: 760px) { .denoise-body { grid-template-columns: 1fr; } }
+
 .loop-review-dialog {
   width: min(1100px, 100%);
   max-height: min(860px, calc(100vh - 2rem));
@@ -3253,4 +4165,139 @@ async function saveCleaner() {
   .cleaner-header, .cleaner-toolbar, .cleaner-footer { padding: 0.6rem; }
   .cleaner-toolbar { gap: 0.5rem; }
 }
+.gate-level { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; }
+.gate-level-A { color: #065f46; background: #d1fae5; }
+.gate-level-B { color: #92400e; background: #fef3c7; }
+.gate-level-C { color: #991b1b; background: #fee2e2; }
+.gate-checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; margin-top: 8px; }
+.gate-check { display: flex; flex-direction: column; gap: 1px; padding: 6px 8px; border-radius: 8px; background: rgba(15, 23, 42, 0.04); border: 1px solid rgba(15, 23, 42, 0.08); font-size: 11px; }
+.gate-check span { color: #475569; display: flex; align-items: center; gap: 4px; }
+.gate-check span small { color: #94a3b8; border: 1px solid #cbd5e1; border-radius: 3px; padding: 0 3px; font-size: 9px; }
+.gate-check b { font-size: 13px; font-variant-numeric: tabular-nums; color: #0f172a; }
+.gate-check small { color: #94a3b8; }
+.gate-check.bad { background: #fef2f2; border-color: #fecaca; }
+.gate-check.bad b { color: #b91c1c; }
+.gate-check.bad small i { font-style: normal; color: #b91c1c; margin-left: 4px; }
+.gate-note { display: block; margin-top: 6px; color: #94a3b8; font-size: 11px; line-height: 1.5; }
+
+/* ---- 地图页 A 版：左列表 + 右详情 ---- */
+.maps-layout { display: grid; grid-template-columns: 352px minmax(0, 1fr); gap: 14px; align-items: start; }
+.maps-layout > .map-full-preview { grid-column: 2; grid-row: 1; margin-bottom: 0; }
+.maps-layout > .map-set-list { grid-column: 2; grid-row: 2; margin-top: 1rem; }
+.maps-layout > .map-list-section { grid-column: 1; grid-row: 1 / span 3; position: sticky; top: 12px; max-height: calc(100vh - 120px); overflow-y: auto; padding-right: 4px; margin-bottom: 0; }
+.maps-layout > .loading { grid-column: 1; grid-row: 2; }
+.map-list-section .map-list-heading { position: sticky; top: 0; z-index: 2; padding: 2px 0 6px; background: #f4f7fb; }
+.map-filter-row { display: flex; flex-direction: column; gap: 8px; margin: 0 0 10px; }
+.map-filter-row input { width: 100%; padding: 8px 10px; border: 1px solid #d7dde5; border-radius: 7px; font-size: 12px; background: #fff; }
+.map-filter-row input:focus { outline: 2px solid rgba(25, 118, 210, .18); border-color: #7fb9f2; }
+.map-filter-chips { display: flex; gap: 5px; }
+.map-filter-chips button { border: 1px solid #d7dde5; background: #fff; color: #475467; border-radius: 999px; padding: 4px 10px; font-size: 11px; cursor: pointer; }
+.map-filter-chips button.active { background: #eaf3ff; border-color: #b9d8fb; color: #1976d2; font-weight: 700; }
+.map-card { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1.5px solid transparent; border-radius: 8px; background: #fff; }
+.map-thumbnail { width: 62px; height: 80px; flex: 0 0 62px; border: 1px solid #dfe5ec; border-radius: 5px; overflow: hidden; background: #e8eef5; }
+.map-thumbnail img { display: block; width: 100%; height: 100%; object-fit: contain; background: #fff; }
+.map-thumbnail .no-thumbnail { display: flex; align-items: center; justify-content: center; height: 100%; font-size: 10px; color: #98a2b3; }
+.map-card-info { min-width: 0; flex: 1; }
+.map-card-info h4 { font-size: 12.5px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.map-group .map-list { display: flex; flex-direction: column; gap: 4px; }
+.map-image-stage { cursor: zoom-in; }
+.map-image-stage img { box-shadow: 0 2px 10px rgba(15, 23, 42, .12); }
+.map-image-stage::after { content: '⤢ 点击查看大图'; position: absolute; top: 8px; right: 8px; padding: 5px 8px; border-radius: 6px; background: rgba(17, 24, 39, .72); color: #fff; font-size: 11px; opacity: 0; transition: opacity .15s; pointer-events: none; }
+.map-image-stage:hover::after, .map-image-stage:focus-visible::after { opacity: 1; }
+.map-detail-tabs { display: flex; gap: 2px; border-bottom: 1px solid #e5e7eb; margin: 12px 0 4px; }
+.map-detail-tabs button { border: 0; background: transparent; padding: 7px 12px; font-size: 12px; color: #667085; border-bottom: 2px solid transparent; cursor: pointer; }
+.map-detail-tabs button.active { color: #1976d2; font-weight: 700; border-bottom-color: #1976d2; }
+.map-lightbox { position: fixed; inset: 0; z-index: 1600; display: flex; flex-direction: column; background: rgba(5, 9, 15, .94); outline: none; }
+.map-lightbox-bar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 18px; background: rgba(10, 14, 22, .9); border-bottom: 1px solid rgba(148, 163, 184, .18); color: #e5e7eb; }
+.map-lightbox-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.map-lightbox-title strong { max-width: 58vw; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.map-lightbox-title span { font-size: 11px; color: #93a4ba; }
+.map-lightbox-tools { display: flex; align-items: center; gap: 6px; flex: none; }
+.map-lightbox-tools button, .map-lightbox-tools a { display: inline-flex; align-items: center; justify-content: center; height: 30px; min-width: 30px; padding: 0 9px; border: 1px solid rgba(148, 163, 184, .28); border-radius: 6px; background: rgba(148, 163, 184, .12); color: #e5e7eb; font-size: 12px; text-decoration: none; cursor: pointer; }
+.map-lightbox-tools .close { background: rgba(185, 28, 28, .22); border-color: rgba(248, 113, 113, .4); color: #fecaca; }
+.map-lightbox-image { flex: 1; min-height: 0; max-width: 92vw; max-height: calc(100vh - 120px); margin: 14px auto; object-fit: contain; transform-origin: center center; cursor: grab; user-select: none; }
+.map-lightbox-image:active { cursor: grabbing; }
+.map-lightbox-hint { flex: none; padding: 0 0 12px; text-align: center; font-size: 11px; color: #8fa2bb; }
+@media (min-width: 1181px) { .maps-layout .map-selector-row { display: none; } }
+@media (max-width: 1180px) {
+  .maps-layout { grid-template-columns: 1fr; }
+  .maps-layout > .map-full-preview,
+  .maps-layout > .map-set-list,
+  .maps-layout > .map-list-section { grid-column: 1; grid-row: auto; }
+  .maps-layout > .map-list-section { position: static; max-height: 360px; }
+}
+
+/* 建图界面：录包传感器分组 / 后处理参数 / 高级诊断折叠 / 审核发布 */
+.mapping-record-groups, .mapping-postprocess { grid-column: 1 / -1; }
+.record-group-list { display: grid; gap: 6px; margin-top: 8px; padding: 8px 10px; border: 1px solid #e5e7eb; border-radius: 8px; background: #fafbfc; }
+.record-group-list.disabled { opacity: 0.55; }
+.record-group-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: 12px; }
+.record-group-name { display: grid; gap: 2px; min-width: 0; }
+.record-group-name strong { font-size: 12px; color: #1f2937; }
+.record-group-name em { margin-left: 6px; padding: 0 5px; border-radius: 4px; font-style: normal; font-size: 10px; color: #1976d2; background: #e8f1fc; }
+.record-group-name small { color: #667085; font-family: monospace; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.record-group-state { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; color: #667085; }
+.record-group-state i { width: 7px; height: 7px; border-radius: 50%; background: #98a2b3; }
+.record-group-state.is-online { color: #16794a; }
+.record-group-state.is-online i { background: #16a34a; }
+.record-group-state.is-warn { color: #b54708; }
+.record-group-state.is-warn i { background: #f59e0b; }
+.record-group-state.is-offline { color: #b42318; }
+.record-group-state.is-offline i { background: #dc2626; }
+.sensor-health-board { margin: 10px 0 12px; padding: 10px 12px; border: 1px solid #e5e7eb; border-radius: 10px; background: #fafbfc; }
+.sensor-health-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; font-size: 12px; }
+.sensor-health-head span.ok { color: #16794a; font-weight: 600; }
+.sensor-health-head span.warn { color: #b54708; font-weight: 600; }
+.sensor-health-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 8px; }
+.sensor-health-item { display: grid; gap: 3px; padding: 7px 9px; border: 1px solid #e5e7eb; border-radius: 8px; background: #fff; font-size: 12px; }
+.sensor-health-item.is-online { border-color: #a6d8b9; }
+.sensor-health-item.is-warn { border-color: #f6d08c; background: #fffcf5; }
+.sensor-health-item.is-offline { border-color: #f5b5b0; background: #fffafa; }
+.sensor-health-title { display: flex; align-items: center; gap: 6px; }
+.sensor-health-title i { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; background: #98a2b3; }
+.sensor-health-item.is-online .sensor-health-title i { background: #16a34a; }
+.sensor-health-item.is-warn .sensor-health-title i { background: #f59e0b; }
+.sensor-health-item.is-offline .sensor-health-title i { background: #dc2626; }
+.sensor-health-item small { color: #475467; font-size: 11px; }
+.sensor-health-warn { margin-top: 8px; padding: 6px 9px; border-radius: 6px; font-size: 12px; color: #b54708; background: #fff4e5; }
+.mapping-postprocess { padding: 8px 10px; border: 1px solid #e5e7eb; border-radius: 8px; }
+.mapping-postprocess summary, .advanced-diag summary { cursor: pointer; font-size: 12px; font-weight: 700; color: #344054; }
+.mapping-postprocess > small { display: block; margin-top: 8px; color: #667085; font-size: 11px; }
+.postprocess-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px 12px; margin-top: 10px; }
+.postprocess-grid label { display: grid; gap: 4px; font-size: 12px; color: #475467; }
+.postprocess-grid input[type="number"] { height: 30px; padding: 0 8px; border: 1px solid #d0d5dd; border-radius: 6px; }
+.postprocess-grid .postprocess-toggle { display: flex; align-items: center; gap: 6px; }
+.advanced-diag { margin-top: 8px; }
+.advanced-diag > :not(summary) { margin-top: 8px; }
+.rosbag-topic-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.rosbag-topic-list span { padding: 1px 6px; border-radius: 4px; font-family: monospace; font-size: 11px; color: #344054; background: #f2f4f7; }
+.review-pending-chip { padding: 1px 8px; border-radius: 999px; font-size: 11px; color: #b54708; background: #fff4e5; }
+.review-stage-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin: 10px 0; }
+.review-stage { border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden; background: #fff; }
+.review-stage.stage-done { border-color: #a6d8b9; }
+.review-stage.stage-failed { border-color: #f5b5b0; }
+.review-stage.stage-unreported { opacity: 0.6; }
+.review-stage-thumb { display: grid; place-items: center; height: 84px; background: #f2f4f7; color: #98a2b3; font-size: 11px; }
+.review-stage-thumb img { width: 100%; height: 100%; object-fit: contain; }
+.review-stage-info { display: grid; gap: 2px; padding: 6px 8px; }
+.review-stage-info strong { font-size: 12px; }
+.review-stage-info small { color: #667085; font-size: 11px; }
+.review-checklist { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.review-checklist span { padding: 2px 8px; border-radius: 6px; font-size: 11px; color: #475467; background: #f2f4f7; }
+.review-checklist span.ok { color: #16794a; background: #e7f6ec; }
+.review-checklist span.warn { color: #b54708; background: #fff4e5; }
+.review-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.offline-modal-hint { margin: 0 0 12px; font-size: 13px; line-height: 1.7; color: #5b6472; }
+.offline-modal-hint code, .offline-upload-row small code { font-family: monospace; font-size: 12px; color: #344054; background: #f2f4f7; padding: 1px 4px; border-radius: 4px; }
+.offline-activate-row label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #344054; }
+.offline-video-wrap { margin: 10px 0; display: grid; gap: 6px; }
+.offline-video-wrap video { width: 100%; max-height: 360px; border-radius: 8px; background: #0b1118; border: 1px solid #e5e7eb; }
+.offline-video-wrap small, .offline-upload-row small { color: #667085; font-size: 12px; line-height: 1.6; }
+.offline-link-row { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 10px 0; font-size: 13px; }
+.offline-link-row a { color: #2563eb; text-decoration: none; }
+.offline-link-row a:hover { text-decoration: underline; }
+.offline-upload-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-top: 10px; }
+.offline-upload-row .btn { cursor: pointer; }
+.offline-upload-row .btn.disabled { opacity: 0.6; pointer-events: none; }
+
 </style>

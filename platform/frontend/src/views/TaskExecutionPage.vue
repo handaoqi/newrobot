@@ -47,10 +47,6 @@ const latestCommand = computed(() => {
   const commands = execution.value?.commands || []
   return commands[commands.length - 1] || null
 })
-const startupCommands = computed(() => {
-  const commands = execution.value?.startup_commands
-  return Array.isArray(commands) && commands.length ? commands : (execution.value?.commands || [])
-})
 const failureInfo = computed(() => buildFailureInfo())
 const failedWaypointIndexes = computed(() => failureInfo.value.waypointIndexes)
 const localizationLossMarkers = computed(() => buildLocalizationLossMarkers(
@@ -74,8 +70,6 @@ const obstacleStageInfo = computed(() => {
   if (!payload || ['CLEAR_CONFIRMED', 'RESUMED'].includes(payload.stage)) return null
   const attempt = Number(payload.recovery_attempt || 0)
   const labels = {
-    body_fused: '本体 IMU 多源融合',
-    body_imu_ins: '本体独立惯导',
     DETECTED_STOP: ['发现障碍物，已停车', '正在等待局部规划绕行'],
     WAITING_PROGRESS: ['发现障碍物，已停车', '连续无进展后将进行受限恢复'],
     RECOVERY_ATTEMPT: [`正在进行第 ${attempt}/3 次后退绕行`, payload.action_result?.success === true ? '动作完成，正在重新规划当前航点' : (payload.action_result?.reason || '动作执行中')],
@@ -98,6 +92,7 @@ function fullUrl(relativeUrl) {
 async function refresh() {
   const data = await fetchTaskExecution(route.params.executionId)
   execution.value = data
+  error.value = ''
   const [status, track] = await Promise.all([
     fetchRobotStatus(data.robot),
     fetchTaskTrajectory(data.id),
@@ -256,13 +251,6 @@ function commandResult(command = latestCommand.value) {
   } catch {
     return {}
   }
-}
-
-function commandIssuedAt(command = {}) {
-  const value = command.issued_at || command.created_at
-  if (!value) return '时间未上报'
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString('zh-CN', { hour12: false })
 }
 
 function parseWaypointIndexes(text = '') {
@@ -438,9 +426,6 @@ function localizationSourceLabel(source) {
 function localizationDecisionBasis(quality = {}) {
   const decision = quality.decision || {}
   const source = decision.active_source || ''
-  if (source === 'body_fused') {
-    return `${decision.phase || '等待'} · ${String(decision.selected_anchor || '无定位源').toUpperCase()} · ${decision.reason || '正常'}`
-  }
   const preferred = String(decision.preferred_source || 'ndt').toLowerCase()
   const correctionPolicy = String(decision.correction_policy || preferred).toUpperCase()
   const rtkUsable = decision.rtk_usable === true
@@ -497,7 +482,6 @@ function localizationDecisionBasis(quality = {}) {
 
 function localizationDecisionTone(decision = {}) {
   const source = decision.active_source || ''
-  if (source === 'body_fused') return decision.ready ? 'ok' : 'bad'
   if (['ndt_imu', 'rtk_imu'].includes(source)) return 'ok'
   if (source === 'lio_imu') {
     return decision.lio_healthy === true
@@ -520,17 +504,6 @@ function localizationDebugItems() {
     ['地图一致', mapMatch ? '是' : `否：页面 ${mapData.value?.id || '—'} / 机器人 ${status.map_id || '—'}`, mapMatch ? 'ok' : 'bad'],
     ['定位状态', status.localization_status || 'unknown', status.localization_status === 'normal' ? 'ok' : 'bad'],
     ['当前定位决策', localizationSourceLabel(decision.active_source), localizationDecisionTone(decision)],
-    ...(decision.navigation_strategy === 'imu_waypoint_auto' ? [
-      ['导航阶段', ({ initializing: '初始化', cruise: 'IMU 巡航', approach: '选源', coarse_approach: '粗靠近', fine_stop: '融合精停', reached: '已到点', safe_hold: '停车等待' })[decision.phase] || decision.phase || '—', decision.ready ? 'ok' : 'warn'],
-      ['最佳定位源', String(decision.selected_anchor || '—').toUpperCase(), 'idle'],
-      ['融合定位源', (decision.fused_sources || []).map(source => source.toUpperCase()).join(' + ') || '—', 'idle'],
-      ['惯导时间窗口', `${Number(decision.inertial_elapsed_seconds || 0).toFixed(1)} / ${Number(decision.inertial_max_seconds || 10).toFixed(1)} s`, decision.inertial_active ? 'warn' : 'idle'],
-      ['惯导行驶窗口', `${Number(decision.inertial_distance_m || 0).toFixed(2)} / ${Number(decision.inertial_max_distance_m || 10).toFixed(1)} m`, decision.inertial_active ? 'warn' : 'idle'],
-      ...['rtk', 'lio', 'real'].map(source => {
-        const health = decision.source_health?.[source] || {}
-        return [source.toUpperCase(), health.ready ? '可用' : (health.reason || '无数据'), health.ready ? 'ok' : 'warn']
-      }),
-    ] : []),
     ['当前决策依据', localizationDecisionBasis(quality), localizationDecisionTone(decision)],
     ['绝对定位确认', decision.absolute_stable ? `稳定（${Number(decision.absolute_stable_samples || 0)}帧）` : `等待（${Number(decision.absolute_stable_samples || 0)}帧）`, decision.absolute_stable ? 'ok' : 'warn'],
     ['航点定位校正方式', String(decision.correction_policy || decision.preferred_source || 'ndt').toUpperCase(), 'idle'],
@@ -548,9 +521,15 @@ function localizationDebugItems() {
 }
 
 onMounted(async () => {
-  await refresh()
+  try {
+    await refresh()
+  } catch (exc) {
+    error.value = exc.message || '执行记录加载失败'
+  }
   connectTaskStream()
-  timer = window.setInterval(refresh, 2000)
+  timer = window.setInterval(() => {
+    refresh().catch(exc => { error.value = exc.message })
+  }, 2000)
   window.addEventListener('resize', refreshImageGeometry)
 })
 onBeforeUnmount(() => {
@@ -630,10 +609,9 @@ onBeforeUnmount(() => {
 
       <div class="panel detail-panel">
         <h3>命令生命周期</h3>
-        <article v-for="command in startupCommands" :key="command.id" class="task-card">
+        <article v-for="command in execution.commands" :key="command.id" class="task-card">
           <strong>{{ command.command_type }}</strong>
           <span>{{ command.status }} · {{ command.error_code || command.ack_reason_code || 'OK' }}</span>
-          <small>下发时间：{{ commandIssuedAt(command) }}</small>
           <small v-if="command.error_message">{{ command.error_message }}</small>
         </article>
       </div>
@@ -692,6 +670,19 @@ onBeforeUnmount(() => {
               <small>yaw {{ Number(point.yaw || 0).toFixed(3) }} rad · {{ lossMarkerTime(point) }} · {{ localizationRecoveryLabel(point.recoveryState) }}</small>
             </div>
           </div>
+        </div>
+      </div>
+    </section>
+  </section>
+  <section v-else class="execution-page">
+    <section class="execution-sidebar">
+      <div class="panel detail-panel">
+        <div class="panel-head">
+          <div>
+            <h3>执行记录无法加载</h3>
+            <p>{{ error || '未找到该执行记录，请从任务列表进入' }}</p>
+          </div>
+          <router-link class="ghost-btn" to="/dashboard/tasks">返回任务列表</router-link>
         </div>
       </div>
     </section>

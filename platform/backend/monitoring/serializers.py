@@ -902,6 +902,32 @@ class RecordedAudioSerializer(serializers.ModelSerializer):
         return request.build_absolute_uri(url) if request else url
 
 
+_MAP_SIDECAR_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def map_sidecar(obj) -> dict:
+    """地图同目录的 <pgm 名>_meta.json：证据摘要与门禁审计（没有就是空）。"""
+    try:
+        path = Path(obj.pgm_file.path)
+    except (ValueError, AttributeError, NotImplementedError):
+        return {}
+    side = path.with_name(path.stem + "_meta.json")
+    try:
+        stamp = side.stat().st_mtime
+    except OSError:
+        return {}
+    cached = _MAP_SIDECAR_CACHE.get(str(side))
+    if cached and cached[0] == stamp:
+        return cached[1]
+    try:
+        data = json.loads(side.read_text(encoding="utf-8"))
+        data = data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        data = {}
+    _MAP_SIDECAR_CACHE[str(side)] = (stamp, data)
+    return data
+
+
 class MapDataSerializer(serializers.ModelSerializer):
     robot_name = serializers.CharField(source="robot.name", read_only=True, allow_null=True)
     robot_code = serializers.CharField(source="robot.code", read_only=True, allow_null=True)
@@ -916,6 +942,14 @@ class MapDataSerializer(serializers.ModelSerializer):
     file_size = serializers.SerializerMethodField()
     optimization_summary = serializers.SerializerMethodField()
     origin_display = serializers.SerializerMethodField()
+    confidence_url = serializers.SerializerMethodField()
+    evidence_summary = serializers.SerializerMethodField()
+    gate_summary = serializers.SerializerMethodField()
+    semantic_layers_url = serializers.SerializerMethodField()
+    semantic_classes_url = serializers.SerializerMethodField()
+    process_video_url = serializers.SerializerMethodField()
+    report_url = serializers.SerializerMethodField()
+    offline_artifacts = serializers.SerializerMethodField()
 
     class Meta:
         model = MapData
@@ -949,6 +983,14 @@ class MapDataSerializer(serializers.ModelSerializer):
             "mapping_metrics",
             "optimization_summary",
             "origin_display",
+            "confidence_url",
+            "evidence_summary",
+            "gate_summary",
+            "semantic_layers_url",
+            "semantic_classes_url",
+            "process_video_url",
+            "report_url",
+            "offline_artifacts",
             "file_size",
             "created_at",
             "updated_at",
@@ -1008,6 +1050,79 @@ class MapDataSerializer(serializers.ModelSerializer):
             return manifest["optimization"]
         return {}
 
+    def get_confidence_url(self, obj):
+        side = map_sidecar(obj)
+        name = side.get("confidence") or ""
+        if not name and obj.pgm_file:
+            try:
+                path = Path(obj.pgm_file.path)
+                conf = path.with_name(path.stem + "_confidence.pgm")
+                if conf.is_file():
+                    name = conf.name
+            except (ValueError, AttributeError, NotImplementedError):
+                name = ""
+        return f"/media/maps/{name}" if name else ""
+
+    def get_evidence_summary(self, obj):
+        ev = map_sidecar(obj).get("evidence") or {}
+        if not isinstance(ev, dict):
+            return {}
+        keys = ("occupied_cells", "single_frame_pct", "single_point_pct",
+                "low_conf_pct", "mean_confidence", "free_island_pct")
+        return {key: ev[key] for key in keys if ev.get(key) is not None}
+
+    def get_gate_summary(self, obj):
+        gate = map_sidecar(obj).get("gate") or {}
+        if not isinstance(gate, dict):
+            return {}
+        checks = [c for c in (gate.get("checks") or []) if isinstance(c, dict)]
+        return {
+            "level": gate.get("level"),
+            "passed": gate.get("passed"),
+            "publishable": gate.get("publishable"),
+            "preset": gate.get("preset"),
+            "checked_at": gate.get("checked_at"),
+            "failed": gate.get("failed") or [],
+            "failed_hard": gate.get("failed_hard") or [],
+            "checks": checks,
+            "notes": map_sidecar(obj).get("gate_notes") or [],
+        }
+
+    def _offline_artifact_url(self, obj, suffixes):
+        try:
+            pgm_path = Path(obj.pgm_file.path)
+        except (ValueError, AttributeError, NotImplementedError):
+            return ""
+        for suffix in suffixes:
+            candidate = pgm_path.with_name(pgm_path.stem + suffix)
+            if candidate.is_file():
+                return f"/media/maps/{candidate.name}"
+        return ""
+
+    def get_semantic_layers_url(self, obj):
+        return self._offline_artifact_url(obj, ("_semantic_layers.json",))
+
+    def get_semantic_classes_url(self, obj):
+        return self._offline_artifact_url(obj, ("_semantic_classes.png",))
+
+    def get_process_video_url(self, obj):
+        return self._offline_artifact_url(obj, ("_process.mp4", "_process.webm", "_process.mov"))
+
+    def get_report_url(self, obj):
+        return self._offline_artifact_url(obj, ("_report.json",))
+
+    def get_offline_artifacts(self, obj):
+        side = map_sidecar(obj)
+        return {
+            "meta": bool(side.get("gate") or side.get("evidence")),
+            "confidence": bool(self.get_confidence_url(obj)),
+            "semantic_layers": bool(self.get_semantic_layers_url(obj)),
+            "semantic_classes": bool(self.get_semantic_classes_url(obj)),
+            "report": bool(self.get_report_url(obj)),
+            "process_video": bool(self.get_process_video_url(obj)),
+            "mapping_trace": bool(obj.mapping_trace),
+        }
+
     def get_origin_display(self, obj):
         def finite(value, default=None):
             try:
@@ -1060,7 +1175,8 @@ class MapDataSummarySerializer(MapDataSerializer):
             "id", "name", "robot", "robot_name", "robot_code", "thumbnail", "thumbnail_url",
             "resolution", "width", "height", "origin", "active", "parent_map", "coordinate_mode",
             "scene_scope", "localization_mode", "origin_status", "map_completeness", "file_size",
-            "origin_display",
+            "origin_display", "confidence_url", "semantic_layers_url", "semantic_classes_url",
+            "process_video_url", "report_url", "gate_summary", "evidence_summary", "offline_artifacts",
             "created_at", "updated_at",
         ]
 

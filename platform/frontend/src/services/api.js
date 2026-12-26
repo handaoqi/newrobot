@@ -1,19 +1,6 @@
 import { API_BASE, listCache, request } from './api/client.js'
 
 export { API_BASE, listCache, request }
-
-export function fetchDevelopmentTerminal(robotId) {
-  return request(`/development/robots/${encodeURIComponent(robotId)}/terminal/`)
-}
-
-export function fetchTerminalSessions(robotId, { view = 'online', page = 1 } = {}) {
-  const params = new URLSearchParams({ view, page: String(page) })
-  return request(`/development/robots/${encodeURIComponent(robotId)}/terminal/sessions/?${params}`)
-}
-
-export function fetchTerminalCommands(robotId, sessionId, page = 1) {
-  return request(`/development/robots/${encodeURIComponent(robotId)}/terminal/sessions/${encodeURIComponent(sessionId)}/commands/?page=${page}`)
-}
 const ROBOT_LIST_TIMEOUT_MS = 8_000
 const NAVIGATION_STATUS_SUMMARY_TIMEOUT_MS = 8_000
 
@@ -381,7 +368,6 @@ export async function executePatrolTask(taskId, {
   loopExecution = false,
   loopSessionId = null,
   roundNumber = 1,
-  traceId = '',
 } = {}) {
   const payload = {
     loop_execution: loopExecution,
@@ -392,7 +378,6 @@ export async function executePatrolTask(taskId, {
   return request(`/patrol-tasks/${taskId}/execute/`, {
     method: 'POST',
     body: JSON.stringify(payload),
-    traceId,
   })
 }
 
@@ -639,6 +624,20 @@ export async function startRobotMappingSlam(robotId, payload) {
   })
 }
 
+export async function startRobotMappingRosbag(robotId, payload = {}) {
+  return request(`/robots/${robotId}/mapping/rosbag/start/`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function stopRobotMappingRosbag(robotId, payload = {}) {
+  return request(`/robots/${robotId}/mapping/rosbag/stop/`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
 export async function beginRobotMapping(robotId, payload = {}) {
   return request(`/robots/${robotId}/mapping/begin/`, {
     method: 'POST',
@@ -770,6 +769,29 @@ export async function createMap(payload) {
   return result
 }
 
+export async function uploadOfflineMap(formData) {
+  const result = await request('/maps/offline-upload/', {
+    method: 'POST',
+    body: formData,
+    headers: {},
+    timeoutMs: 10 * 60 * 1000,
+  })
+  listCache.invalidate('maps-summary')
+  listCache.invalidate('map-sets-summary')
+  return result
+}
+
+export async function uploadMapArtifacts(mapId, formData) {
+  const result = await request(`/maps/${mapId}/offline-artifacts/`, {
+    method: 'POST',
+    body: formData,
+    headers: {},
+    timeoutMs: 10 * 60 * 1000,
+  })
+  listCache.invalidate('maps-summary')
+  return result
+}
+
 export async function updateMap(mapId, payload) {
   const result = await request(`/maps/${mapId}/`, {
     method: 'PUT',
@@ -803,22 +825,9 @@ export async function downloadMap(mapId) {
   return response.blob()
 }
 
-export async function setActiveMap(mapId, {
-  traceId,
-  sceneScope,
-  coordinateMode,
-  localizationMode,
-  waypoints,
-} = {}) {
-  const body = {}
-  if (sceneScope) body.scene_scope = sceneScope
-  if (coordinateMode) body.coordinate_mode = coordinateMode
-  if (localizationMode) body.localization_mode = localizationMode
-  if (Array.isArray(waypoints) && waypoints.length) body.waypoints = waypoints
+export async function setActiveMap(mapId, { traceId } = {}) {
   const result = await request(`/maps/${mapId}/set_active/`, {
-    method: 'POST',
-    traceId,
-    ...(Object.keys(body).length ? { body: JSON.stringify(body) } : {}),
+    method: 'POST', traceId,
   })
   listCache.invalidate('maps-summary')
   return result
@@ -830,6 +839,29 @@ export async function manuallyCleanMap(mapId, payload) {
     body: JSON.stringify(payload),
   })
   listCache.invalidate('maps-summary')
+  return result
+}
+
+export async function fetchMapGridQuality(mapId, { signal } = {}) {
+  return request(`/maps/${mapId}/grid-quality/`, { signal })
+}
+
+export async function previewMapDenoise(mapId, payload) {
+  return request(`/maps/${mapId}/denoise/preview/`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 120 * 1000,
+  })
+}
+
+export async function createMapDenoise(mapId, payload) {
+  const result = await request(`/maps/${mapId}/denoise/`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 180 * 1000,
+  })
+  listCache.invalidate('maps-summary')
+  listCache.invalidate('map-sets-summary')
   return result
 }
 

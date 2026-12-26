@@ -63,10 +63,6 @@ export default defineConfig(({ mode }) => {
           target: 'ws://127.0.0.1:8765',
           ws: true,
         },
-        '/webterm-ws': {
-          target: 'ws://127.0.0.1:8766',
-          ws: true,
-        },
         '/api': {
           target: 'http://127.0.0.1:8000',
           changeOrigin: true,

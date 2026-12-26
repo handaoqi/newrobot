@@ -29,6 +29,8 @@ COMMAND_TYPES = {
     "mapping.origin_extract_global",
     "mapping.slam_start",
     "mapping.begin",
+    "mapping.rosbag_start",
+    "mapping.rosbag_stop",
     "nav.status",
     "nav.start",
     "nav.restart",

@@ -120,39 +120,3 @@ class ObstacleEvidenceApiTests(APITestCase):
         self.assertEqual(event.event_id, event_id)
         self.assertIsNotNone(event.snapshot_asset_id)
         self.assertEqual(event.snapshot_url, response.data["url"])
-
-    def low_battery_payload(self, event_id):
-        return {
-            "event_id": str(event_id),
-            "event_type": "low_battery_alert",
-            "severity": "high",
-            "occurred_at": timezone.now(),
-            "task_execution_id": str(self.execution.id),
-            "source": {"component": "charge_control_adapter", "code": "LOW_BATTERY_ALERT"},
-            "detection": {"label": "Low battery", "class": "low_battery", "confidence": 1.0},
-        }
-
-    def test_low_battery_snapshot_is_linked_when_image_arrives_first(self):
-        event_id = uuid.uuid4()
-        response = self.upload(event_id)
-        self.assertEqual(response.status_code, 201)
-
-        event, created = AlertService.ingest_edge_alert(self.robot, self.low_battery_payload(event_id))
-
-        self.assertTrue(created)
-        self.assertIsNotNone(event.snapshot_asset_id)
-        self.assertEqual(event.snapshot_url, response.data["url"])
-        duplicate, created = AlertService.ingest_edge_alert(self.robot, self.low_battery_payload(event_id))
-        self.assertFalse(created)
-        self.assertEqual(duplicate.pk, event.pk)
-
-    def test_low_battery_snapshot_is_linked_when_alert_arrives_first(self):
-        event, _ = AlertService.ingest_edge_alert(self.robot, self.low_battery_payload(uuid.uuid4()))
-        self.assertIsNone(event.snapshot_asset_id)
-
-        response = self.upload(event.event_id)
-
-        self.assertEqual(response.status_code, 201)
-        event.refresh_from_db()
-        self.assertIsNotNone(event.snapshot_asset_id)
-        self.assertEqual(event.snapshot_url, response.data["url"])

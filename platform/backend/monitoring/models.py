@@ -1160,6 +1160,8 @@ class RemoteCommand(BaseTimestampModel):
         ("mapping.origin_extract_global", "提取全局 ENU"),
         ("mapping.slam_start", "启动 SLAM 预热"),
         ("mapping.begin", "确认并开始正式建图"),
+        ("mapping.rosbag_start", "纯录包开始"),
+        ("mapping.rosbag_stop", "纯录包停止"),
         ("nav.status", "查询导航状态"),
         ("nav.start", "启动导航栈"),
         ("nav.restart", "重启导航栈"),

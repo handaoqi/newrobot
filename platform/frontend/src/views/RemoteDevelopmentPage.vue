@@ -1,7 +1,5 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { SquareTerminal } from '@lucide/vue'
-import { webtermPageUrl } from '../services/webterm.js'
 
 import {
   API_BASE,
@@ -13,6 +11,7 @@ import {
   fetchVoiceRecognitions,
   fetchRobots,
 } from '../services/api'
+import { webtermUrl } from '../services/webterm'
 
 const robots = ref([])
 const agents = ref([])
@@ -58,13 +57,15 @@ const activeTask = computed(() => (
 ))
 
 const currentTurn = computed(() => (
-  turns.value.find(turn => turn.task.id === activeTask.value?.id)
+  turns.value.find(item => item.task.id === activeTask.value?.id)
   || turns.value.at(-1)
   || null
 ))
 
 const currentTurnNumber = computed(() => (
-  currentTurn.value ? turns.value.findIndex(turn => turn.task.id === currentTurn.value.task.id) + 1 : 0
+  currentTurn.value
+    ? turns.value.findIndex(item => item.task.id === currentTurn.value.task.id) + 1
+    : 0
 ))
 
 const statusText = computed(() => (
@@ -302,11 +303,18 @@ onBeforeUnmount(() => {
         <a
           v-if="selectedRobotId"
           class="remote-login-btn"
-          :href="webtermPageUrl(selectedRobotId)"
+          :href="webtermUrl(selectedRobotId)"
           target="_blank"
           rel="noopener noreferrer"
           title="在新标签页打开机器狗 SSH 终端"
-        ><SquareTerminal :size="18" aria-hidden="true" />远程登录</a>
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m7 11 2-2-2-2" />
+            <path d="M11 13h4" />
+            <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
+          </svg>
+          远程登录
+        </a>
         <div class="agent-state" :class="selectedAgent?.status === 'online' ? 'online' : 'offline'">
           <i></i>
           <span>Dev Agent {{ selectedAgent?.status === 'online' ? '在线' : '离线' }}</span>
@@ -473,10 +481,10 @@ onBeforeUnmount(() => {
 .dev-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 22px 26px; }
 .dev-toolbar h3 { margin: 4px 0 5px; font-size: 24px; }
 .dev-toolbar p { margin: 0; color: var(--muted); }
+.dev-kicker { color: var(--cyan); font-size: 11px; font-weight: 800; letter-spacing: .16em; }
 .dev-toolbar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 .remote-login-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 42px; padding: 0 14px; border: 1px solid var(--line); border-radius: 6px; color: var(--text); background: var(--panel-soft); text-decoration: none; white-space: nowrap; }
 .remote-login-btn:hover { border-color: var(--cyan); color: var(--cyan); }
-.dev-kicker { color: var(--cyan); font-size: 11px; font-weight: 800; letter-spacing: .16em; }
 .agent-state { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel-soft); }
 .agent-state i { width: 9px; height: 9px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 12px var(--danger); }
 .agent-state.online i { background: var(--green); box-shadow: 0 0 12px var(--green); }

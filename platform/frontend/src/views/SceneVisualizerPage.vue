@@ -1,15 +1,15 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 
 import SceneViewport from '../components/scene/SceneViewport.vue'
+import MapReplayViewport from '../components/scene/MapReplayViewport.vue'
 import AmapSatelliteViewport from '../components/scene/AmapSatelliteViewport.vue'
 import SystemLogPanel from '../components/SystemLogPanel.vue'
 import {
-  fetchMapScene, fetchMapSceneCloud, fetchMapSummaries, fetchRobotNavigationStatus,
+  fetchMapScene, fetchMapSceneCloud, fetchMapMappingTrace, fetchMapSummaries, fetchRobotNavigationStatus,
   fetchRobotCommand, fetchRobotPersonDetections, fetchRobotStatus, fetchRobots, fetchRouteDetail, reviewMapSceneSemantics,
   fetchMapSceneSemanticsStatus, fetchRouteSummaries, startRobotSceneSemantics,
-  fetchCurrentMapSceneBuild, startMapSceneBuild, uploadMapSceneInput,
-  reviewMapSceneBuild, fetchTaskExecutions,
+  fetchTaskExecutions, updateMap,
 } from '../services/api'
 import { openLiveMessageSource, scanBagMessages } from '../services/rosStream'
 import {
@@ -31,18 +31,11 @@ const selectedRouteId = ref('')
 const selectedTaskExecutionId = ref('')
 const liveUrl = ref(localStorage.getItem(LIVE_URL_KEY) || `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/foxglove/ws`)
 const manifest = ref(null)
+let sceneRequestSeq = 0
 const cloudBuffer = ref(null)
-const assetInference = ref({ status: 'unavailable', pointCount: 0, source: 'semantic_artifact' })
+const mappingTrace = ref(null)
 const semanticJob = ref({ status: 'unavailable', message: '' })
 const semanticCommandId = ref('')
-const sceneInput = ref(null)
-const sceneBuild = ref({ state: 'unavailable', stage: '', progress_percent: 0 })
-const scenePointCloud = ref(null)
-const sceneCalibration = ref(null)
-const sceneTrajectory = ref(null)
-const sceneReferences = ref([])
-const sceneUploadBusy = ref(false)
-const sceneUsePtv3 = ref(false)
 const liveCloud = ref(null)
 const obstacles = ref(null)
 const streamPose = ref(null)
@@ -62,6 +55,14 @@ const recentTaskExecutionsLoading = ref(false)
 const recentTaskExecutionsError = ref('')
 const sceneLoading = ref(false)
 const error = ref('')
+const cloudHeight = ref({ minZ: null, maxZ: null, count: 0 })
+const renameOpen = ref(false)
+const renameDraft = ref('')
+const renameSaving = ref(false)
+const renameError = ref('')
+const renameNotice = ref('')
+const renameInput = ref(null)
+let renameNoticeTimer = null
 const connectionState = ref('idle')
 const viewMode = ref('2d')
 const mapMode = ref('scene')
@@ -78,7 +79,6 @@ const bagEvents = ref([])
 let liveSource = null
 let pollTimer = null
 let semanticTimer = null
-let sceneBuildTimer = null
 let pollController = null
 let lastLiveCloudAt = -Infinity
 let pendingCloud = null
@@ -102,24 +102,14 @@ const dataAge = computed(() => {
 })
 const sourceLabel = computed(() => ({ live: '实时机器狗', map: '平台离线地图包', bag: '本地 MCAP' }[sourceMode.value]))
 const staticAssets = computed(() => filterStaticSceneAssets(manifest.value?.static_assets || []))
-const viewportStaticAssets = computed(() => manifest.value?.street_block?.available ? [] : staticAssets.value)
 const reviewCandidates = computed(() => manifest.value?.semantic_review?.candidates || [])
-const ptv3Reusable = computed(() => (
-  ['ready', 'review'].includes(semanticJob.value?.status)
-  && !scenePointCloud.value
-  && !sceneInput.value?.point_cloud_url
-))
-const precisionAuditItem = computed(() => {
-  const labels = sceneBuild.value?.manifest?.quality?.validation_labels || sceneBuild.value?.config?.validation_labels || {}
-  return (sceneBuild.value?.manifest?.nodes || []).find(item => !String(item.id || '').startsWith('road-link-') && !(item.id in labels)) || null
-})
 const robotMoving = computed(() => isRobotMoving({
   ...status.value,
   speed_mps: Number.isFinite(Number(status.value.speed_mps)) ? status.value.speed_mps : streamPose.value?.speed_mps,
 }))
 const dynamicObjects = computed(() => filterDynamicSceneObjects(semanticObjects.value, { robotMoving: robotMoving.value }))
 const visibleObjects = computed(() => [
-  ...viewportStaticAssets.value.map((item, index) => normalizeSceneAssetInstance({ ...item, dynamic: false }, index)),
+  ...staticAssets.value.map((item, index) => normalizeSceneAssetInstance({ ...item, dynamic: false }, index)),
   ...dynamicObjects.value,
 ].map(item => ({ ...item, asset: assetForClass(item.className || item.assetId) })))
 const viewerRejection = computed(() => Object.values(viewerStatus.value).filter(Boolean).join('；'))
@@ -275,20 +265,80 @@ async function loadScene() {
   if (semanticTimer) { window.clearInterval(semanticTimer); semanticTimer = null }
   cloudBuffer.value = null
   manifest.value = null
-  assetInference.value = { status: 'unavailable', pointCount: 0, source: 'semantic_artifact' }
+  mappingTrace.value = null
   semanticJob.value = { status: 'unavailable', message: '' }
   semanticCommandId.value = ''
   if (!selectedMapId.value) return
+  const mapId = selectedMapId.value
+  const requestId = ++sceneRequestSeq
   sceneLoading.value = true
+  error.value = ''
   try {
-    manifest.value = await fetchMapScene(selectedMapId.value)
-    semanticJob.value = { ...(manifest.value.semantic_build || {}) }
-    sceneBuild.value = { ...(manifest.value.scene_build || { state: 'unavailable', progress_percent: 0 }) }
-    if (manifest.value.cloud?.available) cloudBuffer.value = await fetchMapSceneCloud(selectedMapId.value)
+    const loaded = await fetchMapScene(mapId)
+    if (requestId !== sceneRequestSeq) return
+    manifest.value = loaded
+    semanticJob.value = { ...(loaded.semantic_build || {}) }
+    let trace = null
+    try {
+      trace = await fetchMapMappingTrace(mapId)
+    } catch {
+      trace = null
+    }
+    if (requestId !== sceneRequestSeq) return
+    mappingTrace.value = trace
+    if (loaded.cloud?.available) {
+      const cloud = await fetchMapSceneCloud(mapId)
+      if (requestId !== sceneRequestSeq) return
+      cloudBuffer.value = cloud
+    }
   } catch (cause) {
-    error.value = cause.message || '地图场景加载失败'
+    if (requestId === sceneRequestSeq) error.value = cause.message || '地图场景加载失败'
   } finally {
-    sceneLoading.value = false
+    if (requestId === sceneRequestSeq) sceneLoading.value = false
+  }
+}
+
+async function openRenameDialog() {
+  if (!selectedMap.value) return
+  renameDraft.value = selectedMap.value.name || ''
+  renameError.value = ''
+  renameOpen.value = true
+  if (renameNoticeTimer) { window.clearTimeout(renameNoticeTimer); renameNoticeTimer = null }
+  renameNotice.value = ''
+  await nextTick()
+  renameInput.value?.focus()
+  renameInput.value?.select()
+}
+
+function closeRenameDialog() {
+  if (renameSaving.value) return
+  renameOpen.value = false
+  renameError.value = ''
+}
+
+async function submitRename() {
+  const map = selectedMap.value
+  if (!map || renameSaving.value) return
+  const name = renameDraft.value.trim()
+  if (!name) { renameError.value = '地图名称不能为空'; return }
+  if (name.length > 128) { renameError.value = '地图名称不能超过 128 个字符'; return }
+  renameSaving.value = true
+  renameError.value = ''
+  try {
+    const updated = await updateMap(map.id, { name })
+    const nextName = updated?.name || name
+    map.name = nextName
+    renameOpen.value = false
+    renameNotice.value = `地图已重命名为「${nextName}」`
+    if (renameNoticeTimer) window.clearTimeout(renameNoticeTimer)
+    renameNoticeTimer = window.setTimeout(() => {
+      renameNotice.value = ''
+      renameNoticeTimer = null
+    }, 3200)
+  } catch (cause) {
+    renameError.value = cause.message || '地图重命名失败'
+  } finally {
+    renameSaving.value = false
   }
 }
 
@@ -345,83 +395,6 @@ async function runSemanticBuild(force = false) {
   } catch (cause) {
     semanticJob.value = { status: 'failed', message: cause.message || 'PTv3 任务提交失败' }
     error.value = semanticJob.value.message
-  }
-}
-
-async function uploadSceneMaterial() {
-  if (!selectedMapId.value) return null
-  if (!scenePointCloud.value && !sceneCalibration.value && !sceneTrajectory.value && !sceneReferences.value.length) {
-    error.value = '请选择点云、参考图片/视频或轨迹文件'
-    return null
-  }
-  sceneUploadBusy.value = true
-  try {
-    sceneInput.value = await uploadMapSceneInput(selectedMapId.value, {
-      pointCloud: scenePointCloud.value,
-      calibration: sceneCalibration.value,
-      trajectory: sceneTrajectory.value,
-      references: sceneReferences.value,
-    })
-    return sceneInput.value
-  } catch (cause) {
-    error.value = cause.message || '场景资料上传失败'
-    return null
-  } finally {
-    sceneUploadBusy.value = false
-  }
-}
-
-async function refreshStreetBlockBuild() {
-  if (!selectedMapId.value) return
-  try {
-    sceneBuild.value = await fetchCurrentMapSceneBuild(selectedMapId.value)
-    if (['ready', 'review', 'failed'].includes(sceneBuild.value.state)) {
-      if (sceneBuildTimer) { window.clearInterval(sceneBuildTimer); sceneBuildTimer = null }
-      if (sceneBuild.value.state !== 'failed') {
-        await loadScene()
-        selectMapMode('street-block')
-      }
-    }
-  } catch (cause) {
-    error.value = cause.message || '街区构建状态读取失败'
-  }
-}
-
-async function startStreetBlockBuild() {
-  if (!selectedMapId.value || ['queued', 'running'].includes(sceneBuild.value.state)) return
-  let input = sceneInput.value
-  if (scenePointCloud.value || sceneCalibration.value || sceneTrajectory.value || sceneReferences.value.length) {
-    input = await uploadSceneMaterial()
-    if (!input) return
-  }
-  try {
-    sceneBuild.value = await startMapSceneBuild(selectedMapId.value, input?.id || '', {
-      usePtv3: sceneUsePtv3.value && ptv3Reusable.value,
-    })
-    if (sceneBuildTimer) window.clearInterval(sceneBuildTimer)
-    sceneBuildTimer = window.setInterval(refreshStreetBlockBuild, 2000)
-  } catch (cause) {
-    error.value = cause.message || '街区地图任务提交失败'
-  }
-}
-
-function selectSingleFile(event, target) {
-  const file = event.target.files?.[0] || null
-  if (target === 'pointCloud') scenePointCloud.value = file
-  else if (target === 'trajectory') sceneTrajectory.value = file
-  else if (target === 'calibration') sceneCalibration.value = file
-}
-
-function selectReferenceFiles(event) {
-  sceneReferences.value = Array.from(event.target.files || [])
-}
-
-async function auditPublishedNode(action) {
-  if (!precisionAuditItem.value || !sceneBuild.value.id) return
-  try {
-    sceneBuild.value = await reviewMapSceneBuild(selectedMapId.value, sceneBuild.value.id, precisionAuditItem.value.id, action)
-  } catch (cause) {
-    error.value = cause.message || '发布实例抽检失败'
   }
 }
 
@@ -546,13 +519,7 @@ function selectMapMode(mode) {
   if (mode === 'satellite') {
     viewMode.value = '2d'
     cameraPreset.value = 'overview'
-  } else if (mode === 'street-block') {
-    viewMode.value = '3d'
   }
-}
-
-function handleAssetInference(result) {
-  assetInference.value = result || { status: 'unavailable', pointCount: 0, source: 'semantic_artifact' }
 }
 
 async function reviewCandidate(candidate, action) {
@@ -625,12 +592,6 @@ function locateLog(item) {
 }
 
 watch(selectedMapId, () => {
-  sceneInput.value = null
-  scenePointCloud.value = null
-  sceneCalibration.value = null
-  sceneTrajectory.value = null
-  sceneReferences.value = []
-  sceneUsePtv3.value = false
   loadScene()
   refreshSemanticStatus()
   const currentRoute = routes.value.find(item => String(item.id) === String(selectedRouteId.value))
@@ -661,7 +622,7 @@ onBeforeUnmount(() => {
   pollController?.abort()
   if (pollTimer) window.clearInterval(pollTimer)
   if (semanticTimer) window.clearInterval(semanticTimer)
-  if (sceneBuildTimer) window.clearInterval(sceneBuildTimer)
+  if (renameNoticeTimer) window.clearTimeout(renameNoticeTimer)
   document.removeEventListener('fullscreenchange', syncViewportFullscreen)
 })
 </script>
@@ -681,6 +642,24 @@ onBeforeUnmount(() => {
 
     <div v-if="error" class="error-banner"><span>{{ error }}</span><button @click="error = ''">×</button></div>
 
+    <div v-if="renameNotice" class="rename-toast" role="status">{{ renameNotice }}</div>
+
+    <div v-if="renameOpen" class="rename-mask" @click.self="closeRenameDialog">
+      <form class="rename-dialog" role="dialog" aria-modal="true" aria-labelledby="rename-title" @submit.prevent="submitRename" @keydown.esc.stop.prevent="closeRenameDialog">
+        <h3 id="rename-title">重命名地图</h3>
+        <p class="rename-map-id">当前地图 ID：{{ selectedMapId }}{{ selectedMap?.active ? ' · 当前活动地图' : '' }}</p>
+        <label>地图名称
+          <input ref="renameInput" v-model="renameDraft" type="text" maxlength="128" autocomplete="off" :disabled="renameSaving" placeholder="输入新的地图名称" @keydown.esc.stop.prevent="closeRenameDialog" />
+        </label>
+        <p class="rename-hint">只修改平台里的地图名称，不改动地图文件和已发布数据。</p>
+        <p v-if="renameError" class="rename-error" role="alert">{{ renameError }}</p>
+        <div class="rename-actions">
+          <button type="button" class="rename-cancel" :disabled="renameSaving" @click="closeRenameDialog">取消</button>
+          <button type="submit" class="rename-save" :disabled="renameSaving || !renameDraft.trim()">{{ renameSaving ? '保存中…' : '保存名称' }}</button>
+        </div>
+      </form>
+    </div>
+
     <section class="control-bar">
       <label>机器人<select v-model="selectedRobotId"><option v-for="robot in robots" :key="robot.id" :value="String(robot.id)">{{ robot.code }} · {{ robot.name }}</option></select></label>
       <label>世界/场景地图<select v-model="selectedMapId"><option v-for="map in maps" :key="map.id" :value="String(map.id)">{{ map.active ? '● ' : '' }}{{ map.name }}</option></select></label>
@@ -693,21 +672,27 @@ onBeforeUnmount(() => {
     <section class="scene-workspace">
       <article class="viewport-card">
         <div class="viewport-toolbar">
-          <div v-if="mapMode !== 'satellite'" class="segmented"><button :class="{ active: viewMode === '2d' }" @click="viewMode = '2d'">2D</button><button :class="{ active: viewMode === '3d' }" @click="viewMode = '3d'">3D</button><span>滚轮/双指自动切换</span></div>
-          <div v-if="mapMode !== 'satellite'" class="segmented"><button v-for="item in [['overview','俯视'],['follow','跟随'],['dog','机器狗视角']]" :key="item[0]" :class="{ active: cameraPreset === item[0] }" @click="selectCamera(item[0])">{{ item[1] }}</button></div>
-          <span v-if="viewMode === '3d' && mapMode !== 'satellite'" class="mode-hint">3D：左键旋转 · 右键平移 · 滚轮缩放 · W/A/S/D 平移 · Q/E 升降 · 方向键旋转 · Shift 加速</span>
+          <div v-if="mapMode !== 'satellite' && mapMode !== 'replay'" class="segmented"><button :class="{ active: viewMode === '2d' }" @click="viewMode = '2d'">2D</button><button :class="{ active: viewMode === '3d' }" @click="viewMode = '3d'">3D</button><span>滚轮/双指自动切换</span></div>
+          <div v-if="mapMode !== 'satellite' && mapMode !== 'replay'" class="segmented"><button v-for="item in [['overview','俯视'],['follow','跟随'],['dog','机器狗视角']]" :key="item[0]" :class="{ active: cameraPreset === item[0] }" @click="selectCamera(item[0])">{{ item[1] }}</button></div>
+          <span v-if="mapMode === 'replay'" class="mode-hint">建图回放：左键旋转 · 右键平移 · 滚轮缩放 · 底部播放条回放建图轨迹</span>
+          <span v-else-if="viewMode === '3d' && mapMode !== 'satellite'" class="mode-hint">3D：左键旋转 · 右键平移 · 滚轮缩放 · W/A/S/D 平移 · Q/E 升降 · 方向键旋转 · Shift 加速</span>
           <span v-else-if="mapMode !== 'satellite'" class="mode-hint">2D：左键/右键拖动平移 · 滚轮缩放 · 方向键平移</span>
           <span v-else class="mode-hint">卫星图：左键拖动平移 · 滚轮或＋/－缩放 · 方向键平移</span>
-          <span v-if="mapMode === 'street-block'" class="mode-hint">点云识别 → GLB静态资产拼接 · 实时目标</span>
-          <span v-else-if="mapMode === 'satellite'" class="mode-hint">高德卫星来源</span>
+          <span v-if="mapMode === 'satellite'" class="mode-hint">高德卫星来源</span>
           <span class="render-stats">{{ renderStats.fps }} FPS · {{ renderStats.points.toLocaleString() }} 点</span>
         </div>
         <div ref="viewportStageRef" class="viewport-wrap" :class="{ fullscreen: viewportFullscreen }">
-          <SceneViewport v-if="mapMode !== 'satellite'" :manifest="manifest" :cloud-buffer="cloudBuffer" :live-cloud="liveCloud" :obstacles="obstacles" :trail="trail" :correction="correction" :robot-pose="robotPose" :waypoints="routeWaypoints" :static-assets="viewportStaticAssets" :dynamic-objects="dynamicObjects" :layers="layers" :mode="viewMode" :map-mode="mapMode" :camera-preset="cameraPreset" @mode-change="viewMode = $event" @camera-preset-change="cameraPreset = $event" @stats="renderStats = $event" @error="error = $event" @asset-inference="handleAssetInference" />
+          <MapReplayViewport v-if="mapMode === 'replay'" :manifest="manifest" :map-meta="selectedMap" :cloud-buffer="cloudBuffer" :mapping-trace="mappingTrace" :map-name="selectedMap?.name || ''" @stats="renderStats = $event" @error="error = $event" @rename-map="openRenameDialog" />
+          <SceneViewport v-else-if="mapMode !== 'satellite'" :manifest="manifest" :cloud-buffer="cloudBuffer" :live-cloud="liveCloud" :obstacles="obstacles" :trail="trail" :correction="correction" :robot-pose="robotPose" :waypoints="routeWaypoints" :static-assets="staticAssets" :dynamic-objects="dynamicObjects" :layers="layers" :mode="viewMode" :map-mode="mapMode" :camera-preset="cameraPreset" @mode-change="viewMode = $event" @camera-preset-change="cameraPreset = $event" @stats="renderStats = $event" @error="error = $event" @cloud-height="cloudHeight = $event" />
           <AmapSatelliteViewport v-else :geo-reference="manifest?.geo_reference" :robot-pose="robotPose" :trail="trail" :waypoints="routeWaypoints" />
+          <div v-if="mapMode !== 'replay' && mapMode !== 'satellite' && layers.globalCloud && cloudHeight.count" class="cloud-height-legend">
+            <span>地图点云高度</span>
+            <i class="cloud-height-bar"></i>
+            <div class="cloud-height-range"><small>低 {{ number(cloudHeight.minZ, 2) }} m</small><small>高 {{ number(cloudHeight.maxZ, 2) }} m</small></div>
+          </div>
           <button type="button" class="scene-fullscreen-button" :title="viewportFullscreen ? '退出全屏（也可按 Esc）' : '全屏查看场景'" @click="toggleViewportFullscreen">{{ viewportFullscreen ? '退出全屏' : '全屏' }}</button>
           <div v-if="loading || sceneLoading" class="scene-loading">{{ loading ? '正在加载设备与地图…' : '正在生成/加载三维点云预览…' }}</div>
-          <div class="scene-legend"><span><i class="robot"></i>机器狗</span><span><i class="route"></i>规划路线</span><span><i class="cloud"></i>局部点云</span><span><i class="object"></i>{{ mapMode === 'street-block' ? '街区静态/实时资产' : '识别资产' }}</span></div>
+          <div v-if="mapMode !== 'replay'" class="scene-legend"><span><i class="robot"></i>机器狗</span><span><i class="route"></i>规划路线</span><span><i class="cloud"></i>局部点云</span><span><i class="object"></i>识别资产</span></div>
         </div>
         <div v-if="sourceMode === 'bag'" class="bag-timeline"><strong>{{ bagName || '请选择MCAP' }}</strong><input v-model.number="bagTime" type="range" min="0" :max="bagDuration || 1" step="0.1" :disabled="!bagDuration"/><span>{{ number(bagTime,1,'s') }} / {{ number(bagDuration,1,'s') }}</span><small v-if="bagProgress < 1">解析 {{ Math.round(bagProgress * 100) }}%</small></div>
       </article>
@@ -764,31 +749,11 @@ onBeforeUnmount(() => {
           <div class="readonly-note boundary-note">边界仅用于可视化核对：草稿 v{{ manifest?.boundary?.revision || 0 }} / 生效 v{{ manifest?.boundary?.active_revision || 0 }} · {{ manifest?.boundary?.apply_status || '未配置' }}。编辑、校验和发布请到<a href="/dashboard/tasks/routes">路径规划</a>。</div>
           <div class="readonly-note visual-map-note">彩色回放：{{ manifest?.visual_artifacts?.available ? '已生成 RGB 正射图（仅供人类查看）' : '未生成' }} · 导航仍使用 2D 栅格 / 3D 稀疏点云</div>
           <h3>基础资产与当前识别</h3>
-          <div v-if="mapMode === 'street-block'" class="readonly-note asset-inference-note">
-            静态资产 {{ viewportStaticAssets.length }} 个 · {{ manifest?.semantic_build?.status === 'ready' ? '高置信度语义清单' : manifest?.semantic_build?.status === 'processing' ? '语义识别处理中' : '未生成可靠语义模型' }}<span v-if="assetInference.pointCount"> · {{ assetInference.pointCount.toLocaleString() }} 点</span>
-          </div>
           <div class="semantic-build-box">
             <div><strong>PTv3 语义建图</strong><span :class="statusTone(semanticJob.status)">{{ semanticStatusLabel(semanticJob.status) }}</span></div>
             <small v-if="semanticJob.model_version">模型 {{ semanticJob.model_version }} · {{ semanticJob.instance_count || 0 }} 个资产</small>
             <small v-if="semanticJob.message" class="semantic-message">{{ semanticJob.message }}</small>
             <div class="semantic-actions"><button type="button" :disabled="['queued','running','processing'].includes(semanticJob.status)" @click="runSemanticBuild(false)">{{ ['queued','running','processing'].includes(semanticJob.status) ? 'PTv3 推理中…' : '运行 PTv3' }}</button><button type="button" class="secondary" @click="runSemanticBuild(true)">强制重跑</button><button type="button" class="secondary" @click="refreshSemanticStatus">刷新</button></div>
-          </div>
-          <div class="street-build-box">
-            <div class="street-build-head"><strong>服务器代码生成街区地图</strong><span :class="statusTone(sceneBuild.state === 'ready' ? 'ok' : sceneBuild.state === 'failed' ? 'unavailable' : '')">{{ {unavailable:'未生成',queued:'排队中',running:'生成中',review:'待审核',ready:'已完成',failed:'失败'}[sceneBuild.state] || sceneBuild.state }}</span></div>
-            <p>服务器根据点云自动提取连续道路、独立建筑和树木；图片/视频仅提供近似材质色，不修改导航地图。</p>
-            <div class="scene-upload-grid">
-              <label>3D点云（可选，默认使用地图包）<input type="file" accept=".pcd" @change="selectSingleFile($event, 'pointCloud')" /></label>
-              <label>参考图片/视频（可选、多选）<input type="file" multiple accept="image/*,video/mp4,video/quicktime" @change="selectReferenceFiles" /></label>
-              <label>相机位姿轨迹 CSV（可选）<input type="file" accept=".csv" @change="selectSingleFile($event, 'trajectory')" /></label>
-              <label class="ptv3-option"><input v-model="sceneUsePtv3" type="checkbox" :disabled="!ptv3Reusable" /><span><strong>使用已有 PTv3 结果</strong><small>{{ ptv3Reusable ? '只辅助判断类别，几何仍由代码生成' : '请先对当前地图运行 PTv3；独立上传的 PCD 暂不复用' }}</small></span></label>
-            </div>
-            <div v-if="sceneBuild.state === 'running'" class="build-progress"><i :style="{width:`${sceneBuild.progress_percent || 0}%`}"></i><span>{{ sceneBuild.stage || 'processing' }} · {{ sceneBuild.progress_percent || 0 }}%</span></div>
-            <small v-if="sceneInput">已上传 {{ sceneInput.references?.length || 0 }} 个参考媒体<span v-if="sceneInput.point_cloud_url"> · 独立点云</span></small>
-            <small v-for="warning in (sceneBuild.warnings || [])" :key="warning" class="semantic-warning">{{ warning }}</small>
-            <small v-if="sceneBuild.error_message" class="semantic-message">{{ sceneBuild.error_message }}</small>
-            <div v-if="sceneBuild.metrics?.publish_precision_verified" class="precision-pass">抽检精确率 {{ number(sceneBuild.metrics.publish_precision * 100, 1, '%') }} · 已达到 &gt;90%</div>
-            <div v-else-if="precisionAuditItem" class="precision-audit"><span>高置信实例抽检：{{ precisionAuditItem.category }} · {{ precisionAuditItem.id }}</span><small>{{ sceneBuild.metrics?.publish_precision_samples || 0 }} / {{ sceneBuild.metrics?.publish_precision_required_samples || '待计算' }}</small><div><button type="button" @click="auditPublishedNode('correct')">识别正确</button><button type="button" class="reject" @click="auditPublishedNode('incorrect')">识别错误</button></div></div>
-            <div class="semantic-actions"><button type="button" :disabled="sceneUploadBusy || ['queued','running'].includes(sceneBuild.state)" @click="startStreetBlockBuild">{{ sceneUploadBusy ? '上传中…' : ['queued','running'].includes(sceneBuild.state) ? '服务器生成中…' : '生成街区地图' }}</button><button type="button" class="secondary" @click="refreshStreetBlockBuild">刷新</button></div>
           </div>
           <div class="asset-grid"><span v-for="(asset,key) in ASSET_REGISTRY" :key="key"><i :style="{background:asset.color}"></i>{{ asset.label }}</span></div>
           <div v-if="reviewCandidates.length" class="review-box">
@@ -829,6 +794,28 @@ onBeforeUnmount(() => {
 .scene-upload-grid .ptv3-option { display:flex;align-items:center;gap:7px }.scene-upload-grid .ptv3-option input { width:auto }.ptv3-option span { display:grid;gap:2px }.ptv3-option small { color:var(--muted);font-size:8px }.semantic-warning { color:#facc15!important }
 .precision-pass { padding:7px;border-radius:6px;color:#86efac;background:rgba(34,197,94,.12);font-size:10px }.precision-audit { display:grid;gap:5px;padding:7px;border:1px solid #7c5b22;border-radius:7px;font-size:9px }.precision-audit small { color:var(--muted) }.precision-audit button { margin-right:5px;padding:4px 7px;border:0;border-radius:5px;color:#fff;background:#087aa0;font-size:9px }.precision-audit button.reject { background:#6b3440 }
 @media (max-width: 1250px) { .scene-workspace { grid-template-columns: minmax(0,1.35fr) minmax(330px,.85fr); }.control-bar { grid-template-columns: repeat(2,1fr); } }
+.cloud-height-legend { position: absolute; z-index: 4; top: 12px; right: 12px; display: grid; gap: 4px; width: 172px; padding: 8px 10px; border: 1px solid #29415a; border-radius: 9px; color: #dbeafe; background: rgba(5, 15, 28, .82); font-size: 10px; pointer-events: none; }
+.cloud-height-legend > span { font-weight: 600; letter-spacing: .02em; }
+.cloud-height-bar { display: block; height: 7px; border-radius: 4px; background: linear-gradient(90deg, #4c86ff, #35d0c0, #ffb347); }
+.cloud-height-range { display: flex; justify-content: space-between; gap: 8px; color: #9fb0c4; font-variant-numeric: tabular-nums; }
+.rename-toast { position: fixed; z-index: 90; top: 78px; right: 22px; padding: 9px 14px; border: 1px solid rgba(37, 136, 255, .42); border-radius: 10px; color: var(--text); background: var(--panel); box-shadow: var(--shadow); font-size: 12px; backdrop-filter: blur(8px); }
+.rename-mask { position: fixed; z-index: 80; inset: 0; display: grid; place-items: center; padding: 20px; background: rgba(4, 12, 23, .55); backdrop-filter: blur(3px); }
+.rename-dialog { display: grid; gap: 9px; width: min(420px, 100%); padding: 18px; border: 1px solid var(--line); border-radius: 14px; color: var(--text); background: var(--panel); box-shadow: var(--shadow); }
+.rename-dialog h3 { margin: 0; font-size: 16px; }
+.rename-map-id { margin: 0; color: var(--muted); font-size: 11px; }
+.rename-dialog label { display: grid; gap: 5px; color: var(--muted); font-size: 11px; }
+.rename-dialog input { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; color: var(--text); background: var(--input-bg); font: inherit; font-size: 13px; }
+.rename-dialog input:focus { outline: 2px solid var(--cyan); outline-offset: 1px; border-color: var(--cyan); }
+.rename-dialog input:disabled { opacity: .6; }
+.rename-hint { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.rename-error { margin: 0; color: #ff8a8a; font-size: 11px; }
+.rename-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 3px; }
+.rename-actions button { padding: 7px 14px; border-radius: 8px; font-size: 12px; cursor: pointer; }
+.rename-actions button:disabled { cursor: not-allowed; opacity: .55; }
+.rename-cancel { border: 1px solid var(--line); color: var(--muted); background: var(--panel-soft); }
+.rename-cancel:hover:not(:disabled) { color: var(--text); }
+.rename-save { border: 1px solid var(--cyan); color: #fff; background: #087aa0; }
+.rename-save:hover:not(:disabled) { background: #0d6a91; }
 @media (max-width: 900px) { .scene-head { align-items:stretch;flex-direction:column }.source-tabs { align-self:flex-start }.scene-workspace { grid-template-columns:1fr;min-height:0 }.viewport-wrap { min-height:430px }.diagnostic-card { max-height:600px }.control-bar { grid-template-columns:1fr 1fr }.runtime-state { grid-column:1/-1 } }
 .scene-workspace {
   height: clamp(480px, calc(100vh - 250px), 720px);

@@ -988,7 +988,7 @@ onBeforeUnmount(() => {
         <div class="detail-card management-control-card">
           <strong>扬声器音量</strong>
           <label class="volume-control">
-            <span><b>3588告警对讲音响</b><small>{{ audio?.speaker_3588?.online ? '在线' : '离线' }}</small></span>
+            <span><b>3588 告警音响</b><small>{{ audio?.speaker_3588?.online ? '在线' : '离线' }}</small></span>
             <input
               v-model.number="speaker3588Volume"
               type="range"
@@ -1005,7 +1005,7 @@ onBeforeUnmount(() => {
             </span>
           </label>
           <label class="volume-control">
-            <span><b>NX扩音扬声器</b><small>{{ audio?.speaker_nx?.online ? '在线' : '离线' }}</small></span>
+            <span><b>NX 扬声器</b><small>{{ audio?.speaker_nx?.online ? '在线' : '离线' }}</small></span>
             <input
               v-model.number="speakerNxVolume"
               type="range"

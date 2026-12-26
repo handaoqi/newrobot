@@ -36,6 +36,7 @@ const personDetectionChanging = ref(false)
 const manualAssistActive = ref(false)
 let manualAssistTaskId = ''
 let manualAssistPromise = null
+let directModeWarned = false
 
 const statusPoller = useAsyncPoller((signal) => refreshStatus({ signal }), { intervalMs: 1_000 })
 const personDetectionPoller = useAsyncPoller((signal) => refreshPersonDetections({ signal }), { intervalMs: 350 })
@@ -86,9 +87,9 @@ const navigationStatus = computed(() => status.value?.navigation || {})
 const canControl = computed(() => (
   !followActive.value
   && Boolean(selectedRobot.value?.id)
-  && Boolean(taskId.value)
   && !commandSending.value
 ))
+const directControlMode = computed(() => Boolean(selectedRobot.value?.id) && !taskId.value)
 const motionControlState = computed(() => {
   const service = liveStatus.value?.status?.power_mode?.services?.controller_motion
   if (!service?.available) return '状态未知'
@@ -192,8 +193,6 @@ const expectedSpeedText = computed(() => {
 })
 const taskId = computed(() => status.value?.task_execution_id || liveStatus.value?.task_execution_id || '')
 const localizationSourceLabels = {
-  body_fused: '本体 IMU 多源融合',
-  body_imu_ins: '本体独立惯导',
   ndt_imu: 'NDT + IMU',
   rtk_imu: 'RTK + IMU',
   imu_odom_bridge: 'IMU + 里程计兜底',
@@ -243,7 +242,14 @@ function qualityValue(key) {
 async function dispatchRobotAction(action, payload = {}, source = 'remote_control') {
   const robot = selectedRobot.value
   if (!robot?.id) return false
-  if (SHARED_CONTROL_ACTIONS.has(action)) await ensureManualAssist()
+  if (SHARED_CONTROL_ACTIONS.has(action)) {
+    if (taskId.value) {
+      await ensureManualAssist()
+    } else if (!directModeWarned) {
+      directModeWarned = true
+      showToast('直接遥控模式：当前无导航任务，指令不经过导航辅助，请注意现场安全', { duration: 6000 })
+    }
+  }
   return sendRobotCommand(robot.id, {
     action,
     payload: {
@@ -706,9 +712,10 @@ watch(taskId, (next, previous) => {
           <div>
             <h3>远程视频操控</h3>
             <p>人工辅助模式：导航保持运行，按住方向键短时辅助移动，松开立即停止。</p>
+                  <p v-if=directControlMode class=direct-control-hint>当前无导航任务：按键将直接下发到机器狗（不经过导航辅助）。请先点「启动运控」，并确认周围环境安全后再操作。</p>
           </div>
           <span :class="['remote-state', manualAssistActive ? 'ok' : 'warn']">
-            {{ manualAssistActive ? '人工辅助已接入' : (taskId ? '待进入人工辅助' : '无运行任务') }}
+            {{ manualAssistActive ? '人工辅助已接入' : (taskId ? '待进入人工辅助' : '直接遥控模式') }}
           </span>
         </div>
 
@@ -1609,4 +1616,6 @@ watch(taskId, (next, previous) => {
     grid-template-columns: 1fr;
   }
 }
+.direct-control-hint { margin: 6px 0 0; color: #b54708; font-size: 0.78rem; }
+
 </style>

@@ -3,11 +3,13 @@ import hashlib
 import io
 import json
 import logging
+import shutil
 import math
 import time
 import uuid
 import zipfile
 import yaml
+from pathlib import Path
 from collections.abc import Mapping
 from datetime import datetime, time as datetime_time, timedelta
 from urllib.error import HTTPError, URLError
@@ -78,6 +80,7 @@ from .services.patrol_loop_service import PatrolLoopError, PatrolLoopService
 from .services.task_service import TaskExecutionService, TaskStateError
 from .services.navigation_boundary_service import boundary_payload, normalize_boundary_payload, point_allowed_by_boundary
 from .services.map_scene_service import SceneArtifactError, build_scene_manifest, scene_cloud_path
+from .services.map_grid_tools import denoise_package, grid_quality, preview_payload
 from .services.system_log_service import emit_center_log
 from .services import asr_service, tts_service
 from .services.alert_skill_service import resolve_alert_template
@@ -434,6 +437,82 @@ def _map_references(map_data: MapData) -> dict[str, int]:
     }
 
 
+OFFLINE_ARTIFACT_SUFFIXES = {
+    "meta": "_meta.json",
+    "confidence": "_confidence.pgm",
+    "semantic_layers": "_semantic_layers.json",
+    "semantic_png": "_semantic_classes.png",
+    "report": "_report.json",
+}
+OFFLINE_VIDEO_EXTS = (".mp4", ".webm", ".mov")
+
+
+def _offline_file_kind(filename: str) -> str:
+    """Classify an offline-mapping artifact by filename (server-side, preview only)."""
+    base = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    low = base.lower()
+    ext = Path(low).suffix
+    if ext in OFFLINE_VIDEO_EXTS:
+        return "process_video"
+    if ext == ".pgm":
+        if "confidence" in low or "conf" in low:
+            return "confidence"
+        if "raw" in low:
+            return "raw_pgm"
+        return "pgm"
+    if ext in {".yaml", ".yml"}:
+        return "yaml"
+    if ext == ".pcd":
+        return "pcd"
+    if ext in {".png", ".jpg", ".jpeg", ".webp"}:
+        if any(token in low for token in ("topdown", "semantic", "class")):
+            return "semantic_png"
+        return "image"
+    if ext in {".txt", ".csv"}:
+        return "txt"
+    if ext == ".json":
+        if "trace" in low:
+            return "trace"
+        if "manifest" in low:
+            return "manifest"
+        if "meta" in low:
+            return "meta"
+        if "semantic_layers" in low:
+            return "semantic_layers"
+        if "semantic" in low:
+            return "scene_semantics"
+        if "report" in low:
+            return "report"
+        return "json"
+    return "other"
+
+
+def _collect_offline_uploads(request) -> dict:
+    buckets: dict[str, list] = {}
+    for field_name in request.FILES.keys():
+        for upload in request.FILES.getlist(field_name):
+            kind = _offline_file_kind(getattr(upload, "name", ""))
+            buckets.setdefault(kind, []).append(upload)
+    return buckets
+
+
+def _first_offline_upload(buckets: dict, *kinds):
+    for kind in kinds:
+        items = buckets.get(kind) or []
+        if items:
+            return items[0]
+    return None
+
+
+def _read_upload_bytes(upload) -> bytes:
+    try:
+        upload.seek(0)
+    except Exception:
+        pass
+    data = upload.read()
+    return data if isinstance(data, bytes) else bytes(data or b"")
+
+
 def _map_activation_payload(map_data: MapData, request) -> dict:
     description = {}
     if map_data.description:
@@ -518,6 +597,21 @@ def _file_sha256(path: str) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _inherit_confidence_layer(source: MapData, target: MapData) -> str:
+    """派生图沿用源图的逐格置信度（同网格、同原点）。返回复制出的文件名，没有则空串。"""
+    try:
+        source_path = Path(source.pgm_file.path)
+        target_path = Path(target.pgm_file.path)
+    except (ValueError, AttributeError, NotImplementedError):
+        return ""
+    layer = source_path.with_name(source_path.stem + "_confidence.pgm")
+    if not layer.is_file():
+        return ""
+    dest = target_path.with_name(target_path.stem + "_confidence.pgm")
+    shutil.copyfile(layer, dest)
+    return dest.name
 
 
 def _parse_map_description(map_data: MapData) -> dict:
@@ -2194,7 +2288,14 @@ class TelemetryIngestView(APIView):
             robot.name = payload["robot_name"]
         robot.location = payload["position"]["name"]
         robot.area = payload["position"]["name"]
-        robot.battery_level = payload["power"]["battery_level"]
+        # 优先写入 Edge BMS 真实电量，避免 bike-bot 遗留配置里的常量 78% 覆盖遥测历史
+        _bms_bat = (
+            RobotStatusLatest.objects.filter(robot=robot)
+            .values_list("battery_percent", flat=True)
+            .first()
+        )
+        _effective_bat = int(_bms_bat) if _bms_bat is not None else payload["power"]["battery_level"]
+        robot.battery_level = _effective_bat
         robot.network_strength = payload["network"]["signal_strength"]
         robot.mode = payload["runtime"]["mode"]
         robot.status = payload["runtime"]["status"]
@@ -2216,7 +2317,7 @@ class TelemetryIngestView(APIView):
             longitude=payload["position"].get("longitude"),
             heading=payload["motion"].get("heading"),
             speed=payload["motion"].get("speed"),
-            battery_level=payload["power"]["battery_level"],
+            battery_level=_effective_bat,
             network_strength=payload["network"]["signal_strength"],
             video=video,
             raw_payload=request.data,
@@ -2946,6 +3047,7 @@ class MapDataManualCleanView(APIView):
                 cleaned.thumbnail.save(f"{cleaned.id}_preview.png", ContentFile(preview_content), save=False)
                 cleaned.active = True
                 cleaned.save()
+                _inherit_confidence_layer(source, cleaned)
 
                 MapData.objects.filter(robot=source.robot, active=True).exclude(pk=cleaned.pk).update(active=False)
                 migrated = {
@@ -2981,6 +3083,152 @@ class MapDataManualCleanView(APIView):
         return Response(data, status=status.HTTP_201_CREATED)
 
 
+class MapDataGridQualityView(APIView):
+    """Connected-component quality report for a 2D navigation grid."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request, pk):
+        map_data = get_object_or_404(MapData.objects.select_related("parent_map"), pk=pk)
+        try:
+            payload = grid_quality(map_data)
+        except (OSError, ValueError) as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(payload)
+
+
+class MapDataDenoisePreviewView(APIView):
+    """Compute a denoised grid and point cloud without persisting anything."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, pk):
+        source = get_object_or_404(MapData.objects.select_related("robot"), pk=pk)
+        try:
+            result = denoise_package(source, request.data or {})
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(preview_payload(result))
+
+
+class MapDataDenoiseView(APIView):
+    """Create a derived, inactive map from a grid/point-cloud denoise pass."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, pk):
+        source = get_object_or_404(MapData.objects.select_related("robot"), pk=pk)
+        if not source.robot:
+            return Response({"detail": "地图未关联机器狗"}, status=status.HTTP_409_CONFLICT)
+        if MapSetMember.objects.filter(map_data=source).exists():
+            return Response({"detail": "地图集子图暂不支持降噪"}, status=status.HTTP_409_CONFLICT)
+        if TaskExecution.objects.filter(robot=source.robot, state__in=TaskExecution.ACTIVE_STATES).exists():
+            return Response({"detail": "机器人正在执行任务，不能生成地图版本"}, status=status.HTTP_409_CONFLICT)
+        if not source.package_file:
+            return Response(
+                {"detail": "地图没有完整地图包（含 map.pcd），无法降噪"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        try:
+            result = denoise_package(source, request.data or {})
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        name = str(request.data.get("name") or "").strip()
+        if not name:
+            name = f"{source.name}-降噪-{timezone.localtime():%m%d-%H%M}"
+        if len(name) > 128:
+            return Response({"detail": "地图名称不能超过 128 个字符"}, status=status.HTTP_400_BAD_REQUEST)
+
+        source_description = _parse_map_description(source)
+        source_map_dir = str(source_description.get("source_map_dir") or "")
+        if not source_map_dir and source.name:
+            source_map_dir = f"/home/dogrobot/runtime/nx-edge/data/jszr/map/{source.name}"
+        base_map_id = source.edit_metadata.get("base_map_id") if isinstance(source.edit_metadata, dict) else None
+        base_map_id = base_map_id or source.id
+        cleaning = result["manifest"]["cleaning"]
+        description = {
+            "source": "grid_denoise",
+            "source_map_dir": source_map_dir,
+            "parent_map_id": source.id,
+            "base_map_id": base_map_id,
+            "route_hint": source_description.get("route_hint", ""),
+            "map_version": source_description.get("map_version", ""),
+            "coordinate_mode": source.coordinate_mode or source_description.get("coordinate_mode", ""),
+            "scene_scope": source.scene_scope or source_description.get("scene_scope", ""),
+            "localization_mode": source.localization_mode or source_description.get("localization_mode", ""),
+            "origin_status": source.origin_status or source_description.get("origin_status", ""),
+            "gnss_origin_yaml": source_description.get("gnss_origin_yaml", ""),
+            "map_manifest": result["manifest"],
+            "files": result["member_names"],
+            "mapping_metrics": {
+                "keyframe_count": (source.mapping_metrics or {}).get("keyframe_count"),
+                "trajectory_m": (source.mapping_metrics or {}).get("trajectory_m"),
+                **cleaning,
+            },
+        }
+        edit_metadata = {
+            "mode": "grid_denoise",
+            "parent_map_id": source.id,
+            "base_map_id": base_map_id,
+            "params": result["params"],
+            "cleaning": cleaning,
+            "created_at": timezone.now().isoformat(),
+        }
+        derived = None
+        try:
+            with transaction.atomic():
+                derived = MapData.objects.create(
+                    name=name,
+                    robot=source.robot,
+                    resolution=source.resolution,
+                    width=source.width,
+                    height=source.height,
+                    origin=source.origin,
+                    description=json.dumps(description, ensure_ascii=False),
+                    coordinate_mode=source.coordinate_mode,
+                    scene_scope=source.scene_scope,
+                    localization_mode=source.localization_mode,
+                    origin_status=source.origin_status,
+                    map_completeness=source.map_completeness,
+                    parent_map=source,
+                    edit_metadata=edit_metadata,
+                    mapping_metrics=description["mapping_metrics"],
+                    active=False,
+                )
+                derived.pgm_file.save(f"{derived.id}_map.pgm", ContentFile(result["pgm"]), save=False)
+                with source.yaml_file.open("rb") as yaml_stream:
+                    derived.yaml_file.save(f"{derived.id}_map.yaml", ContentFile(yaml_stream.read()), save=False)
+                if source.trajectory_file:
+                    with source.trajectory_file.open("rb") as trace_stream:
+                        derived.trajectory_file.save(f"{derived.id}_map.txt", ContentFile(trace_stream.read()), save=False)
+                if source.mapping_trace:
+                    with source.mapping_trace.open("rb") as trace_stream:
+                        derived.mapping_trace.save(f"{derived.id}_mapping_trace.json", ContentFile(trace_stream.read()), save=False)
+                derived.thumbnail.save(f"{derived.id}_preview.png", ContentFile(result["preview"]), save=False)
+                derived.package_file.save(f"{derived.id}_map_package.zip", ContentFile(result["package"]), save=False)
+                derived.save()
+                _inherit_confidence_layer(source, derived)
+        except Exception:
+            if derived:
+                for field in (
+                    derived.pgm_file,
+                    derived.yaml_file,
+                    derived.thumbnail,
+                    derived.trajectory_file,
+                    derived.mapping_trace,
+                    derived.package_file,
+                ):
+                    if field:
+                        field.delete(save=False)
+            raise
+
+        data = MapDataSerializer(derived, context={"request": request}).data
+        data["denoise"] = result["stats"]
+        data["detail"] = "降噪版地图已生成，尚未激活；请核对回放与质量报告后手动切换。"
+        return Response(data, status=status.HTTP_201_CREATED)
+
+
 class MapDataPreviewView(APIView):
     """PGM地图预览视图 - 将PGM文件转换为可预览的PNG图像"""
     permission_classes = [permissions.AllowAny]
@@ -2993,6 +3241,16 @@ class MapDataPreviewView(APIView):
     def get(self, request, pk):
         try:
             map_data = MapData.objects.get(pk=pk)
+            width_param = request.query_params.get("w")
+            if width_param and request.query_params.get("raw") not in {"1", "true"}:
+                try:
+                    width = max(64, min(int(width_param), 1200))
+                except (TypeError, ValueError):
+                    width = 320
+                response = HttpResponse(self._cached_thumbnail(map_data, width), content_type="image/png")
+                response["Cache-Control"] = "public, max-age=86400"
+                return response
+
             
             if map_data.thumbnail and request.query_params.get("raw") not in {"1", "true"}:
                 with open(map_data.thumbnail.path, 'rb') as f:
@@ -3013,6 +3271,53 @@ class MapDataPreviewView(APIView):
         except Exception as e:
             print(f"Error generating preview: {e}")
             return self._png_response(self._generate_placeholder_image())
+
+    def _cached_thumbnail(self, map_data, width):
+        """Resize preview to `width` px and cache it on disk (media/maps/thumbnails)."""
+        import os
+        from io import BytesIO
+        from PIL import Image
+
+        src_path = map_data.thumbnail.path if map_data.thumbnail else None
+        cache_dir = os.path.join(settings.MEDIA_ROOT, "maps", "thumbnails")
+        os.makedirs(cache_dir, exist_ok=True)
+        suffix = "crop" if width <= 400 else "full"
+        cache_path = os.path.join(cache_dir, "%s_w%s_%s.png" % (map_data.id, width, suffix))
+
+        if os.path.exists(cache_path) and (
+            not src_path or os.path.getmtime(cache_path) >= os.path.getmtime(src_path)
+        ):
+            with open(cache_path, "rb") as fh:
+                return fh.read()
+
+        if src_path and os.path.exists(src_path):
+            image = Image.open(src_path)
+        elif map_data.pgm_file:
+            image = Image.open(BytesIO(self._pgm_to_png(map_data.pgm_file.path, max_size=None)))
+        else:
+            return self._generate_placeholder_image()
+
+        image = image.convert("RGB")
+        if width <= 400:
+            gray = image.convert("L")
+            mask = gray.point(lambda value: 255 if value < 245 else 0)
+            bbox = mask.getbbox()
+            if bbox:
+                pad = max(2, int(max(bbox[2] - bbox[0], bbox[3] - bbox[1]) * 0.03))
+                image = image.crop((
+                    max(0, bbox[0] - pad), max(0, bbox[1] - pad),
+                    min(image.width, bbox[2] + pad), min(image.height, bbox[3] + pad),
+                ))
+        image.thumbnail((width, width), Image.Resampling.NEAREST)
+        buffer = BytesIO()
+        image.save(buffer, format="PNG", optimize=True)
+        content = buffer.getvalue()
+        try:
+            with open(cache_path, "wb") as fh:
+                fh.write(content)
+        except OSError:
+            pass
+        return content
 
     def _pgm_to_png(self, pgm_path, max_size=1200):
         """将PGM文件转换为浏览器兼容的RGB PNG格式。"""
@@ -3743,6 +4048,31 @@ class RobotMappingStatusView(APIView):
             }
             mapping_state = status_map.get(command.status, command.status)
 
+        if isinstance(live_mapping, dict) and isinstance(live_mapping.get("sensor_groups"), dict):
+            mapping_result = dict(mapping_result or {})
+            mapping_result["sensor_groups"] = live_mapping.get("sensor_groups")
+
+        # Guard against Edge Agent returning stale live wall-clock duration
+        # (now - started_at_unix) on stopped rosbag sessions (e.g. 2808 min).
+        rb_cur = mapping_result.get("rosbag") if isinstance(mapping_result, dict) else None
+        if isinstance(rb_cur, dict) and rb_cur.get("bag_dir") and not rb_cur.get("running"):
+            cur_bag_dir = str(rb_cur.get("bag_dir") or "").strip()
+            stop_cmd = (
+                robot.remote_commands.filter(command_type="mapping.rosbag_stop", status="succeeded")
+                .order_by("-issued_at")
+                .first()
+            )
+            stop_rb = (stop_cmd.result_payload or {}).get("rosbag") if (stop_cmd and isinstance(stop_cmd.result_payload, dict)) else None
+            if (
+                isinstance(stop_rb, dict)
+                and str(stop_rb.get("bag_dir") or "").strip() == cur_bag_dir
+                and int(stop_rb.get("duration_seconds") or 0) > 0
+            ):
+                mapping_result = dict(mapping_result)
+                rb_fixed = dict(rb_cur)
+                rb_fixed["duration_seconds"] = int(stop_rb["duration_seconds"])
+                mapping_result["rosbag"] = rb_fixed
+
         robot_current_map = {}
         if latest_status and latest_status.raw_payload:
             robot_current_map = latest_status.raw_payload.get("current_map") or {}
@@ -3974,6 +4304,25 @@ class RobotMappingCancelView(RobotMappingCommandView):
             "reason": request.data.get("reason", "operator_cancel"),
             "mapping_session_id": request.data.get("mapping_session_id", ""),
         }
+
+
+class RobotMappingRosbagStartView(RobotMappingCommandView):
+    command_type = "mapping.rosbag_start"
+    expiry_seconds = 60
+
+    def build_payload(self, request, robot: Robot) -> dict:
+        return {
+            "map_name": request.data.get("map_name") or f"{robot.name} 纯录包",
+            "label": request.data.get("label") or request.data.get("map_name") or "rosbag",
+        }
+
+
+class RobotMappingRosbagStopView(RobotMappingCommandView):
+    command_type = "mapping.rosbag_stop"
+    expiry_seconds = 60
+
+    def build_payload(self, request, robot: Robot) -> dict:
+        return {"reason": request.data.get("reason", "operator_stop")}
 
 
 class RobotMappingSyncView(RobotMappingCommandView):
@@ -4908,6 +5257,251 @@ class DeviceMapUploadView(APIView):
             else "地图已上传。"
         )
         return Response(data, status=status.HTTP_201_CREATED)
+
+
+def _offline_description_dict(map_data) -> dict:
+    if not map_data.description:
+        return {}
+    try:
+        value = json.loads(map_data.description)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _write_offline_artifacts(map_data, payload_by_kind: dict, video_upload=None) -> list:
+    """Write sidecar artifacts next to <id>_map.pgm (naming shared with map_sidecar)."""
+    written = []
+    if not map_data.pgm_file:
+        return written
+    try:
+        pgm_path = Path(map_data.pgm_file.path)
+    except (ValueError, NotImplementedError):
+        return written
+    stem = pgm_path.stem
+    parent = pgm_path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    for kind, suffix in OFFLINE_ARTIFACT_SUFFIXES.items():
+        content = payload_by_kind.get(kind)
+        if content is None:
+            continue
+        (parent / f"{stem}{suffix}").write_bytes(content)
+        written.append(kind)
+    if video_upload is not None:
+        ext = Path(str(getattr(video_upload, "name", "") or "")).suffix.lower()
+        if ext not in OFFLINE_VIDEO_EXTS:
+            ext = ".mp4"
+        for other_ext in OFFLINE_VIDEO_EXTS:
+            other = parent / f"{stem}_process{other_ext}"
+            if other_ext != ext and other.exists():
+                other.unlink()
+        target = parent / f"{stem}_process{ext}"
+        with open(target, "wb") as handle:
+            for chunk in video_upload.chunks():
+                handle.write(chunk)
+        written.append("process_video")
+    return written
+
+
+def _build_offline_package(blobs: dict) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        mapping = (
+            ("yaml", "map.yaml"),
+            ("pgm", "map.pgm"),
+            ("pcd", "map.pcd"),
+            ("txt", "map.txt"),
+            ("trace", "mapping_trace.json"),
+            ("manifest", "map_manifest.json"),
+            ("meta", "map_meta.json"),
+            ("confidence", "confidence.pgm"),
+            ("semantic_layers", "semantic_layers.json"),
+            ("semantic_png", "semantic_classes.png"),
+            ("report", "report.json"),
+            ("scene_semantics", "scene_semantics.json"),
+            ("image", "map_preview.png"),
+        )
+        for kind, name in mapping:
+            content = blobs.get(kind)
+            if content is not None:
+                archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+class MapOfflineUploadView(APIView):
+    """离线建图成果上传：地图栅格/点云 + 质量评估(map_meta.json)/置信度/语义分层/过程视频等。"""
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        buckets = _collect_offline_uploads(request)
+        robot_code = str(request.data.get("robot_code") or "").strip()
+        robot = Robot.objects.filter(code=robot_code).first() if robot_code else None
+        if robot is None:
+            return Response(
+                {"detail": "请提供有效的 robot_code（例如 ZSL-1A-07）"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        yaml_upload = _first_offline_upload(buckets, "yaml")
+        pgm_upload = _first_offline_upload(buckets, "pgm", "raw_pgm")
+        if yaml_upload is None or pgm_upload is None:
+            return Response({"detail": "离线地图上传至少需要 map.yaml 与 map.pgm"}, status=status.HTTP_400_BAD_REQUEST)
+        blobs: dict = {}
+        for kind, items in buckets.items():
+            if kind in {"yaml", "process_video", "other", "json"} or not items:
+                continue
+            blobs[kind] = _read_upload_bytes(items[0])
+        yaml_bytes = _read_upload_bytes(yaml_upload)
+        pgm_bytes = _read_upload_bytes(pgm_upload)
+        blobs["yaml"] = yaml_bytes
+        blobs["pgm"] = pgm_bytes
+        yaml_metadata = _parse_simple_map_yaml(yaml_bytes)
+        width, height = _read_pgm_dimensions(pgm_bytes)
+        if width <= 0 or height <= 0:
+            return Response({"detail": "map.pgm 不是合法的 P2/P5 PGM 文件"}, status=status.HTTP_400_BAD_REQUEST)
+
+        manifest = {}
+        if blobs.get("manifest"):
+            try:
+                parsed = json.loads(blobs["manifest"].decode("utf-8", errors="ignore"))
+                manifest = parsed if isinstance(parsed, dict) else {}
+            except (ValueError, UnicodeDecodeError):
+                manifest = {}
+        meta = {}
+        if blobs.get("meta"):
+            try:
+                parsed = json.loads(blobs["meta"].decode("utf-8", errors="ignore"))
+                meta = parsed if isinstance(parsed, dict) else {}
+            except (ValueError, UnicodeDecodeError):
+                meta = {}
+        scene_semantics = {}
+        if blobs.get("scene_semantics"):
+            try:
+                candidate = json.loads(blobs["scene_semantics"].decode("utf-8", errors="ignore"))
+                if isinstance(candidate, dict) and candidate.get("schema") == "roamerx.scene-semantics.v1":
+                    scene_semantics = candidate
+            except (ValueError, UnicodeDecodeError):
+                scene_semantics = {}
+        metadata = request.data.get("metadata")
+        if isinstance(metadata, str) and metadata.strip():
+            try:
+                metadata = json.loads(metadata)
+            except json.JSONDecodeError:
+                metadata = {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        map_name = str(
+            request.data.get("map_name") or metadata.get("map_name") or yaml_metadata.get("name") or f"{robot.name} 离线地图"
+        ).strip()[:128]
+        activate_raw = request.data.get("activate", metadata.get("activate", False))
+        activate = activate_raw if isinstance(activate_raw, bool) else str(activate_raw).strip().lower() in {"1", "true", "yes", "on"}
+        parent_map = None
+        parent_id = metadata.get("parent_map_id") or request.data.get("parent_map_id")
+        if str(parent_id or "").isdigit():
+            parent_map = MapData.objects.filter(pk=int(parent_id), robot=robot).first()
+
+        description = {
+            "source": "offline_upload",
+            "map_version": str(metadata.get("map_version") or manifest.get("version") or meta.get("version") or ""),
+            "files": sorted(name for items in buckets.values() for name in [getattr(item, "name", "") for item in items] if name),
+            "image": yaml_metadata.get("image", ""),
+            "map_manifest": manifest,
+            "scene_manifest": {"scene_semantics": scene_semantics} if scene_semantics else {},
+            "coordinate_mode": str(manifest.get("coordinate_mode") or metadata.get("coordinate_mode") or meta.get("coordinate_mode") or ""),
+            "scene_scope": str(manifest.get("scene_scope") or metadata.get("scene_scope") or meta.get("scene_scope") or ""),
+            "localization_mode": str(manifest.get("localization_mode") or metadata.get("localization_mode") or meta.get("localization_mode") or ""),
+            "origin_status": str(manifest.get("origin_status") or metadata.get("origin_status") or meta.get("origin_status") or ""),
+            "mapping_metrics": manifest.get("mapping_metrics") if isinstance(manifest.get("mapping_metrics"), dict) else (metadata.get("mapping_metrics") or {}),
+            "offline_artifacts": [],
+        }
+        with transaction.atomic():
+            map_data = MapData.objects.create(
+                name=map_name,
+                robot=robot,
+                resolution=float(yaml_metadata.get("resolution") or metadata.get("resolution") or 0.05),
+                width=width,
+                height=height,
+                origin=yaml_metadata.get("origin") or [],
+                description=json.dumps(description, ensure_ascii=False),
+                coordinate_mode=description["coordinate_mode"][:32],
+                scene_scope=description["scene_scope"][:32],
+                localization_mode=description["localization_mode"][:32],
+                origin_status=description["origin_status"][:32],
+                map_completeness=str(manifest.get("completeness") or "")[:32],
+                mapping_metrics=description["mapping_metrics"] if isinstance(description["mapping_metrics"], dict) else {},
+                parent_map=parent_map,
+            )
+            map_data.yaml_file.save(f"{map_data.id}_map.yaml", ContentFile(yaml_bytes), save=False)
+            map_data.pgm_file.save(f"{map_data.id}_map.pgm", ContentFile(pgm_bytes), save=False)
+            if blobs.get("txt"):
+                map_data.trajectory_file.save(f"{map_data.id}_map.txt", ContentFile(blobs["txt"]), save=False)
+            if blobs.get("trace"):
+                map_data.mapping_trace.save(f"{map_data.id}_mapping_trace.json", ContentFile(blobs["trace"]), save=False)
+            if blobs.get("image"):
+                thumb_upload = _first_offline_upload(buckets, "image")
+                suffix = ".jpg" if str(getattr(thumb_upload, "name", "") or "").lower().endswith((".jpg", ".jpeg")) else ".png"
+                map_data.thumbnail.save(f"{map_data.id}_preview{suffix}", ContentFile(blobs["image"]), save=False)
+            package_bytes = _build_offline_package(blobs)
+            map_data.package_file.save(f"{map_data.id}_map_package.zip", ContentFile(package_bytes), save=False)
+            map_data.save()
+            written = _write_offline_artifacts(
+                map_data, blobs, video_upload=_first_offline_upload(buckets, "process_video")
+            )
+            description["offline_artifacts"] = sorted(set(written))
+            map_data.description = json.dumps(description, ensure_ascii=False)
+            map_data.save(update_fields=["description", "updated_at"])
+            command = None
+            if activate:
+                MapData.objects.filter(robot=robot, active=True).exclude(pk=map_data.pk).update(active=False)
+                map_data.active = True
+                map_data.save(update_fields=["active", "updated_at"])
+                command = CommandService.create_robot_command(
+                    robot=robot,
+                    command_type="map.activate",
+                    payload=_map_activation_payload(map_data, request),
+                    operator=request.user if request.user.is_authenticated else None,
+                    expiry_seconds=120,
+                    trace_id=_request_trace_id(request),
+                )
+        data = MapDataSerializer(map_data, context={"request": request}).data
+        data["activation_command"] = RemoteCommandSerializer(command).data if command else None
+        data["detail"] = "离线地图已上传" + ("，并已设为活动地图。" if activate else "。")
+        return Response(data, status=status.HTTP_201_CREATED)
+
+
+class MapOfflineArtifactsView(APIView):
+    """为已有地图更新离线成果 sidecar（质量评估/置信度/语义分层/证据报告/过程视频/轨迹）。"""
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request, pk):
+        map_data = get_object_or_404(MapData, pk=pk)
+        return Response(MapDataSerializer(map_data, context={"request": request}).data)
+
+    def post(self, request, pk):
+        map_data = get_object_or_404(MapData, pk=pk)
+        buckets = _collect_offline_uploads(request)
+        sidecar_kinds = {"meta", "confidence", "semantic_layers", "semantic_png", "report", "trace", "txt"}
+        if not any(buckets.get(kind) for kind in sidecar_kinds | {"process_video"}):
+            return Response(
+                {"detail": "没有识别到可更新的离线成果文件（map_meta.json / confidence.pgm / semantic_layers.json / topdown_classes.png / report.json / 过程 mp4 / mapping_trace.json 等）"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        blobs = {}
+        for kind in ("meta", "confidence", "semantic_layers", "semantic_png", "report", "trace", "txt"):
+            upload = _first_offline_upload(buckets, kind)
+            if upload is not None:
+                blobs[kind] = _read_upload_bytes(upload)
+        video = _first_offline_upload(buckets, "process_video")
+        if blobs.get("trace"):
+            map_data.mapping_trace.save(f"{map_data.id}_mapping_trace.json", ContentFile(blobs["trace"]), save=False)
+        if blobs.get("txt") and map_data.trajectory_file is None:
+            map_data.trajectory_file.save(f"{map_data.id}_map.txt", ContentFile(blobs["txt"]), save=False)
+        written = _write_offline_artifacts(map_data, blobs, video_upload=video)
+        description = _offline_description_dict(map_data)
+        description.setdefault("source", "offline_upload")
+        description["offline_artifacts"] = sorted(set(list(description.get("offline_artifacts") or []) + written))
+        map_data.description = json.dumps(description, ensure_ascii=False)
+        map_data.save()
+        return Response(MapDataSerializer(map_data, context={"request": request}).data)
 
 
 class PatrolRouteListView(APIView):
@@ -5876,3 +6470,250 @@ class AlertTimelineView(APIView):
         event = get_object_or_404(InspectionEvent, event_id=event_id)
         payload = AlertService.build_timeline(event)
         return Response(AlertTimelineSerializer(payload).data)
+
+
+# ---------------------------------------------------------------------------
+# Pending-map rosbag list & lightweight operator status registry
+# ---------------------------------------------------------------------------
+_ROSBAG_REGISTRY_PATH = Path("/opt/roamerx/shared/rosbag_registry.json")
+_ROSBAG_ALLOWED_STATUS = {"pending", "processing", "mapped", "archived"}
+
+
+def _load_rosbag_registry() -> dict:
+    try:
+        if _ROSBAG_REGISTRY_PATH.exists():
+            data = json.loads(_ROSBAG_REGISTRY_PATH.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_rosbag_registry(data: dict) -> None:
+    _ROSBAG_REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _ROSBAG_REGISTRY_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(_ROSBAG_REGISTRY_PATH)
+
+
+def _collect_robot_rosbags(robot: Robot) -> dict:
+    import math as _math
+    from datetime import datetime as _dt, timezone as _tz
+
+    registry = _load_rosbag_registry()
+    cmds = list(
+        robot.remote_commands.filter(
+            command_type__in=(
+                "mapping.rosbag_start",
+                "mapping.rosbag_stop",
+                "mapping.start",
+                "mapping.slam_start",
+                "mapping.begin",
+                "mapping.save",
+            )
+        ).order_by("issued_at")
+    )
+
+    sessions: dict[str, dict] = {}
+    for c in cmds:
+        rb = (c.result_payload or {}).get("rosbag") if isinstance(c.result_payload, dict) else None
+        if not isinstance(rb, dict):
+            continue
+        bag_dir = str(rb.get("bag_dir") or "").strip()
+        if not bag_dir:
+            continue
+        rec = sessions.setdefault(
+            bag_dir,
+            {
+                "bag_dir": bag_dir,
+                "bag_name": bag_dir.rstrip("/").rsplit("/", 1)[-1],
+                "robot_id": robot.id,
+                "robot_name": robot.name,
+                "label": "",
+                "mode": "在线建图",
+                "started_at": None,
+                "started_at_unix": 0,
+                "finished_at": None,
+                "duration_seconds": 0,
+                "size_bytes": 0,
+                "running": False,
+                "sensor_coverage_complete": None,
+                "missing_required_topics": [],
+                "missing_sensor_groups": [],
+                "zero_message_topics": [],
+                "recording_stop_reason": None,
+                "_has_stop_duration": False,
+            },
+        )
+        req = c.payload if isinstance(c.payload, dict) else {}
+        if c.command_type == "mapping.rosbag_start":
+            rec["mode"] = "纯录包"
+            lbl = str(req.get("map_name") or req.get("label") or "").strip()
+            if lbl:
+                rec["label"] = lbl
+        elif c.command_type in ("mapping.start", "mapping.slam_start", "mapping.begin") and not rec["label"]:
+            lbl = str(req.get("map_name") or req.get("label") or "").strip()
+            if lbl:
+                rec["label"] = lbl
+
+        ts_unix = int(rb.get("started_at_unix") or 0)
+        if ts_unix > 0 and (rec["started_at_unix"] == 0 or ts_unix < rec["started_at_unix"]):
+            rec["started_at_unix"] = ts_unix
+            rec["started_at"] = _dt.fromtimestamp(ts_unix, tz=_tz.utc).isoformat()
+        elif not rec["started_at"] and c.issued_at:
+            rec["started_at"] = c.issued_at.isoformat()
+
+        sz = int(rb.get("size_bytes") or 0)
+        if sz > rec["size_bytes"]:
+            rec["size_bytes"] = sz
+
+        dur = int(rb.get("duration_seconds") or 0)
+        if c.command_type == "mapping.rosbag_stop" and dur > 0:
+            rec["duration_seconds"] = dur
+            rec["_has_stop_duration"] = True
+            rec["finished_at"] = c.issued_at.isoformat() if c.issued_at else None
+        elif not rec["_has_stop_duration"] and 0 < dur < 86400 and dur > rec["duration_seconds"]:
+            rec["duration_seconds"] = dur
+            if c.command_type == "mapping.save" and c.issued_at:
+                rec["finished_at"] = c.issued_at.isoformat()
+
+        integ = rb.get("recording_integrity")
+        if isinstance(integ, dict):
+            rec["sensor_coverage_complete"] = bool(integ.get("sensor_coverage_complete"))
+            rec["missing_required_topics"] = list(integ.get("missing_required_topics") or [])
+            rec["missing_sensor_groups"] = list(integ.get("missing_sensor_groups") or [])
+            rec["zero_message_topics"] = list(integ.get("zero_message_topics") or [])
+        if rb.get("recording_stop_reason"):
+            rec["recording_stop_reason"] = rb.get("recording_stop_reason")
+
+    # Overlay live rosbag status from RobotStatusLatest
+    latest_status = RobotStatusLatest.objects.filter(robot=robot).first()
+    live_rb = ((latest_status.raw_payload or {}).get("mapping") or {}).get("rosbag") if (latest_status and isinstance(latest_status.raw_payload, dict)) else None
+    if isinstance(live_rb, dict) and live_rb.get("bag_dir"):
+        bag_dir = str(live_rb["bag_dir"]).strip()
+        rec = sessions.setdefault(
+            bag_dir,
+            {
+                "bag_dir": bag_dir,
+                "bag_name": bag_dir.rstrip("/").rsplit("/", 1)[-1],
+                "robot_id": robot.id,
+                "robot_name": robot.name,
+                "label": "",
+                "mode": "纯录包",
+                "started_at": None,
+                "started_at_unix": 0,
+                "finished_at": None,
+                "duration_seconds": 0,
+                "size_bytes": 0,
+                "running": False,
+                "sensor_coverage_complete": None,
+                "missing_required_topics": [],
+                "missing_sensor_groups": [],
+                "zero_message_topics": [],
+                "recording_stop_reason": None,
+                "_has_stop_duration": False,
+            },
+        )
+        if int(live_rb.get("size_bytes") or 0) > rec["size_bytes"]:
+            rec["size_bytes"] = int(live_rb["size_bytes"])
+        if int(live_rb.get("started_at_unix") or 0) > 0 and rec["started_at_unix"] == 0:
+            rec["started_at_unix"] = int(live_rb["started_at_unix"])
+            rec["started_at"] = _dt.fromtimestamp(rec["started_at_unix"], tz=_tz.utc).isoformat()
+        if bool(live_rb.get("running")) and robot.effective_connection_status() == "online":
+            rec["running"] = True
+            rec["duration_seconds"] = max(rec["duration_seconds"], int(live_rb.get("duration_seconds") or 0))
+
+    items = []
+    for bag_dir, rec in sessions.items():
+        rec.pop("_has_stop_duration", None)
+        meta = registry.get(bag_dir) or {}
+        if meta.get("label"):
+            rec["label"] = str(meta["label"])
+        if not rec["label"]:
+            rec["label"] = rec["bag_name"]
+        rec["note"] = str(meta.get("note") or "")
+        rec["updated_at"] = meta.get("updated_at")
+        sz = int(rec["size_bytes"] or 0)
+        rec["volume_count_est"] = int(_math.ceil(sz / (2 * 1024 ** 3))) if sz > 0 else 0
+        rec["zero_message_count"] = len(rec.get("zero_message_topics") or [])
+        _dur = max(0, int(rec.get("duration_seconds") or 0))
+        if meta.get("distance_m") is not None:
+            rec["estimated_distance_m"] = float(meta["distance_m"])
+            rec["distance_source"] = "measured"
+        else:
+            # 含转弯/停顿的综合巡检均速估算（0.75 m/s）；出图后可覆盖为实测里程
+            rec["estimated_distance_m"] = int(round(_dur * 0.75)) if _dur > 0 else 0
+            rec["distance_source"] = "estimated"
+        if rec["running"]:
+            rec["status"] = "recording"
+        elif meta.get("status") in _ROSBAG_ALLOWED_STATUS:
+            rec["status"] = meta["status"]
+        elif sz <= 0:
+            rec["status"] = "archived"
+        else:
+            rec["status"] = "pending"
+        items.append(rec)
+
+    items.sort(key=lambda x: (x.get("started_at") or "", x.get("bag_name") or ""), reverse=True)
+    summary = {
+        "total": len(items),
+        "recording": sum(1 for x in items if x["status"] == "recording"),
+        "pending": sum(1 for x in items if x["status"] == "pending"),
+        "processing": sum(1 for x in items if x["status"] == "processing"),
+        "mapped": sum(1 for x in items if x["status"] == "mapped"),
+        "archived": sum(1 for x in items if x["status"] == "archived"),
+        "total_size_bytes": sum(int(x["size_bytes"] or 0) for x in items if x["status"] != "archived"),
+        "total_duration_seconds": sum(int(x["duration_seconds"] or 0) for x in items if x["status"] != "archived"),
+        "total_estimated_distance_m": sum(float(x.get("estimated_distance_m") or 0) for x in items if x["status"] != "archived"),
+    }
+    return {
+        "robot": {
+            "id": robot.id,
+            "name": robot.name,
+            "connection_status": robot.effective_connection_status(),
+            "last_seen": latest_status.sampled_at.isoformat() if latest_status else None,
+        },
+        "summary": summary,
+        "items": items,
+    }
+
+
+class RobotMappingRosbagListView(APIView):
+    """返回机器狗待制图 rosbag 列表及概要统计（离线可用，数据来自云端指令历史与实时状态）。"""
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request, robot_id=None):
+        if robot_id is not None:
+            robot = get_object_or_404(Robot, pk=robot_id)
+        else:
+            rid = request.query_params.get("robot_id")
+            robot = get_object_or_404(Robot, pk=rid) if rid else Robot.objects.order_by("id").first()
+            if not robot:
+                return Response({"robot": None, "summary": {}, "items": []})
+        return Response(_collect_robot_rosbags(robot))
+
+
+class RobotMappingRosbagMetaView(APIView):
+    """更新某个 rosbag 的人工制图状态、展示名称与备注。"""
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, robot_id=None):
+        from datetime import datetime as _dt, timezone as _tz
+        bag_dir = str(request.data.get("bag_dir") or "").strip()
+        if not bag_dir or not bag_dir.startswith("/"):
+            return Response({"detail": "invalid bag_dir"}, status=400)
+        reg = _load_rosbag_registry()
+        entry = dict(reg.get(bag_dir) or {})
+        if "status" in request.data:
+            st = str(request.data.get("status") or "").strip()
+            if st not in _ROSBAG_ALLOWED_STATUS:
+                return Response({"detail": f"status must be one of {sorted(_ROSBAG_ALLOWED_STATUS)}"}, status=400)
+            entry["status"] = st
+        if "label" in request.data:
+            entry["label"] = str(request.data.get("label") or "").strip()[:120]
+        if "note" in request.data:
+            entry["note"] = str(request.data.get("note") or "").strip()[:400]
+        entry["updated_at"] = _dt.now(tz=_tz.utc).isoformat()
+        reg[bag_dir] = entry
+        _save_rosbag_registry(reg)
+        return Response({"ok": True, "bag_dir": bag_dir, "meta": entry})

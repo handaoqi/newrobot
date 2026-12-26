@@ -27,7 +27,7 @@ const props = defineProps({
   mapMode: { type: String, default: 'scene' },
   cameraPreset: { type: String, default: 'overview' },
 })
-const emit = defineEmits(['mode-change', 'camera-preset-change', 'stats', 'error', 'asset-inference'])
+const emit = defineEmits(['mode-change', 'camera-preset-change', 'stats', 'error', 'asset-inference', 'cloud-height'])
 
 const host = ref(null)
 const zoom = ref(props.mode === '3d' ? 0.75 : 0.25)
@@ -55,8 +55,6 @@ let staticRenderToken = 0
 let dynamicRenderToken = 0
 let streetBlockRenderToken = 0
 let mounted = false
-let manualCameraControl = false
-let preserveCameraOnPresetChange = false
 
 function bounds() {
   const value = props.manifest?.bounds || {}
@@ -192,24 +190,60 @@ function pointMaterial(size = 0.07, opacity = 1) {
 function updateCloudBuffer() {
   clearGroup('globalCloud')
   if (!props.cloudBuffer) {
+    emit('cloud-height', { minZ: null, maxZ: null, count: 0 })
     emit('asset-inference', { assets: [], pointCount: 0, source: 'semantic_artifact', status: props.manifest?.semantic_build?.status || 'no_cloud' })
     return
   }
   try {
     const points = new PCDLoader().parse(props.cloudBuffer, '')
     points.material.size = 0.07
-    points.material.vertexColors = Boolean(points.geometry.getAttribute('color'))
-    if (!points.material.vertexColors) points.material.color.set('#5bb8ff')
-    groups.globalCloud.add(points)
     const position = points.geometry.getAttribute('position')
+    const count = position?.count || 0
+    let minZ = Infinity
+    let maxZ = -Infinity
+    for (let index = 0; index < count; index += 1) {
+      const z = position.getZ(index)
+      if (Number.isFinite(z)) { minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z) }
+    }
+    if (count > 0 && Number.isFinite(minZ) && Number.isFinite(maxZ)) {
+      const colors = new Float32Array(count * 3)
+      const cLow = new THREE.Color(0x4c86ff)
+      const cMid = new THREE.Color(0x35d0c0)
+      const cHigh = new THREE.Color(0xffb347)
+      const tmp = new THREE.Color()
+      const span = Math.max(0.01, maxZ - minZ)
+      for (let index = 0; index < count; index += 1) {
+        const z = position.getZ(index)
+        const t = Number.isFinite(z) ? Math.max(0, Math.min(1, (z - minZ) / span)) : 0
+        if (t < 0.5) tmp.copy(cLow).lerp(cMid, t * 2)
+        else tmp.copy(cMid).lerp(cHigh, (t - 0.5) * 2)
+        colors[index * 3] = tmp.r
+        colors[index * 3 + 1] = tmp.g
+        colors[index * 3 + 2] = tmp.b
+      }
+      points.geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+      points.material.vertexColors = true
+      points.material.color.set('#ffffff')
+      points.material.needsUpdate = true
+    } else {
+      points.material.vertexColors = false
+      points.material.color.set('#5bb8ff')
+    }
+    groups.globalCloud.add(points)
+    emit('cloud-height', {
+      minZ: Number.isFinite(minZ) ? minZ : null,
+      maxZ: Number.isFinite(maxZ) ? maxZ : null,
+      count,
+    })
     const semanticAssets = filterStaticSceneAssets(props.staticAssets)
     emit('asset-inference', {
       assets: semanticAssets,
-      pointCount: position?.count || 0,
+      pointCount: count,
       source: 'semantic_artifact',
       status: props.manifest?.semantic_build?.status || 'unavailable',
     })
   } catch (error) {
+    emit('cloud-height', { minZ: null, maxZ: null, count: 0 })
     emit('asset-inference', { assets: [], pointCount: 0, source: 'semantic_artifact', status: 'parse_error' })
     emit('error', `三维地图解析失败：${error.message}`)
   }
@@ -462,22 +496,6 @@ function clearPressedKeys() {
   pressedKeys.clear()
 }
 
-function orbitCamera(yawDelta, pitchDelta) {
-  if (!activeCamera || !controls) return
-  const orbit = new THREE.Spherical().setFromVector3(activeCamera.position.clone().sub(controls.target))
-  orbit.theta += yawDelta
-  orbit.phi = Math.max(0.08, Math.min(Math.PI - 0.08, orbit.phi + pitchDelta))
-  activeCamera.position.copy(controls.target).add(new THREE.Vector3().setFromSpherical(orbit))
-  activeCamera.lookAt(controls.target)
-}
-
-function takeManualCameraControl() {
-  if (props.cameraPreset === 'overview') return
-  manualCameraControl = true
-  preserveCameraOnPresetChange = true
-  emit('camera-preset-change', 'overview')
-}
-
 function moveCamera(deltaSeconds) {
   if (!activeCamera || !pressedKeys.size) return
   const direction = new THREE.Vector3()
@@ -498,12 +516,12 @@ function moveCamera(deltaSeconds) {
     const yaw = (pressedKeys.has('arrowleft') ? 1 : 0) - (pressedKeys.has('arrowright') ? 1 : 0)
     const pitch = (pressedKeys.has('arrowdown') ? 1 : 0) - (pressedKeys.has('arrowup') ? 1 : 0)
     if (yaw || pitch) {
+      const orbit = new THREE.Spherical().setFromVector3(activeCamera.position.clone().sub(controls.target))
       const rotationSpeed = 1.15 * (pressedKeys.has('shift') ? 1.8 : 1)
-      takeManualCameraControl()
-      orbitCamera(
-        yaw * rotationSpeed * Math.min(deltaSeconds, 0.08),
-        pitch * rotationSpeed * Math.min(deltaSeconds, 0.08),
-      )
+      orbit.theta += yaw * rotationSpeed * Math.min(deltaSeconds, 0.08)
+      orbit.phi = Math.max(0.08, Math.min(Math.PI - 0.08, orbit.phi + pitch * rotationSpeed * Math.min(deltaSeconds, 0.08)))
+      activeCamera.position.copy(controls.target).add(new THREE.Vector3().setFromSpherical(orbit))
+      activeCamera.lookAt(controls.target)
       rotating = true
     }
   } else {
@@ -513,7 +531,7 @@ function moveCamera(deltaSeconds) {
     if (pressedKeys.has('arrowdown')) direction.y -= 1
   }
   if (direction.lengthSq() < 1e-6 && !rotating) return
-  if (props.mode === '3d' && props.cameraPreset !== 'overview' && direction.lengthSq() > 1e-6) takeManualCameraControl()
+  if (props.mode === '3d' && props.cameraPreset !== 'overview') emit('camera-preset-change', 'overview')
   if (direction.lengthSq() > 1e-6) {
     direction.normalize()
     const { radius } = centerAndRadius()
@@ -585,7 +603,6 @@ onMounted(() => {
   resizeObserver.observe(host.value)
   host.value.addEventListener('wheel', onWheel, { passive: true })
   host.value.addEventListener('pointerdown', focusViewport)
-  host.value.addEventListener('pointerenter', focusViewport)
   window.addEventListener('keydown', onKeyDown)
   window.addEventListener('keyup', onKeyUp)
   window.addEventListener('blur', clearPressedKeys)
@@ -599,7 +616,7 @@ watch(() => props.liveCloud, updateLiveCloud)
 watch(() => props.obstacles, updateObstacles)
 watch(() => props.trail, updateTrail, { deep: true })
 watch(() => props.correction, updateCorrection, { deep: true })
-watch(() => props.robotPose, () => { updateRobot(); if (!manualCameraControl && ['dog', 'follow'].includes(props.cameraPreset)) setCamera() }, { deep: true })
+watch(() => props.robotPose, () => { updateRobot(); if (['dog', 'follow'].includes(props.cameraPreset)) setCamera() }, { deep: true })
 watch(() => props.waypoints, updateRoute, { deep: true })
 watch(() => props.staticAssets, () => { void updateStaticAssets() }, { deep: true })
 watch(() => props.dynamicObjects, () => { void updateDynamicAssets() }, { deep: true })
@@ -608,12 +625,6 @@ watch(() => props.layers, updateVisibility, { deep: true })
 watch(() => [props.mode, props.cameraPreset], () => {
   zoom.value = props.mode === '3d' ? Math.max(zoom.value, .56) : Math.min(zoom.value, .44)
   updateMouseControls()
-  if (preserveCameraOnPresetChange && props.mode === '3d') {
-    preserveCameraOnPresetChange = false
-    controls?.update()
-    return
-  }
-  manualCameraControl = props.cameraPreset === 'overview' ? false : manualCameraControl
   setCamera()
 })
 
@@ -627,7 +638,6 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   host.value?.removeEventListener('wheel', onWheel)
   host.value?.removeEventListener('pointerdown', focusViewport)
-  host.value?.removeEventListener('pointerenter', focusViewport)
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('keyup', onKeyUp)
   window.removeEventListener('blur', clearPressedKeys)
