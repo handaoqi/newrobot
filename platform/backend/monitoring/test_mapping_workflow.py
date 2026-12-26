@@ -7,6 +7,7 @@ from rest_framework.test import APIClient
 from types import SimpleNamespace
 
 from .models import MapData, RemoteCommand, Robot, RobotStatusLatest
+from .protocol import build_command_message, parse_message
 from .serializers import MapDataSerializer
 from .views import RobotNavigationRelocalizeView
 
@@ -61,6 +62,48 @@ class MappingWorkflowApiTests(TestCase):
             format="json",
         )
         self.assertEqual(response.status_code, 400)
+
+    def test_rosbag_only_commands_keep_the_edge_contract_without_starting_slam(self):
+        start = self.command_for("rosbag/start", {"map_name": "Recording only", "label": "walk-1"})
+        stop = self.command_for("rosbag/stop", {"reason": "operator_stop"})
+
+        self.assertEqual(start.command_type, "mapping.rosbag_start")
+        self.assertEqual(start.payload, {"map_name": "Recording only", "label": "walk-1"})
+        self.assertEqual(stop.command_type, "mapping.rosbag_stop")
+        self.assertEqual(stop.payload, {"reason": "operator_stop"})
+        for command in (start, stop):
+            envelope = parse_message(build_command_message(command))
+            self.assertEqual(envelope.message_type, command.command_type)
+            self.assertEqual(envelope.payload["command"], command.payload)
+        self.assertEqual(RemoteCommand.objects.count(), 2)
+
+    def test_stopped_rosbag_uses_confirmed_duration_without_reopening_mapping(self):
+        now = timezone.now()
+        rosbag = {"running": False, "bag_dir": "/bags/walk-1", "duration_seconds": 120, "size_bytes": 1024}
+        RemoteCommand.objects.create(
+            robot=self.robot,
+            command_type="mapping.rosbag_stop",
+            payload={"reason": "operator_stop"},
+            status="succeeded",
+            issued_at=now - timedelta(seconds=1),
+            expires_at=now + timedelta(minutes=1),
+            result_payload={"state": "idle", "process_alive": False, "rosbag": rosbag},
+        )
+        RobotStatusLatest.objects.create(
+            robot=self.robot,
+            sampled_at=now,
+            raw_payload={"mapping": {
+                "state": "idle", "process_alive": False,
+                "rosbag": {**rosbag, "duration_seconds": 100000},
+            }},
+        )
+
+        response = self.client.get(f"/api/robots/{self.robot.id}/mapping/status/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["mapping_state"], "idle")
+        self.assertFalse(response.data["result"]["process_alive"])
+        self.assertEqual(response.data["result"]["rosbag"], rosbag)
 
     def test_extract_global_origin_builds_edge_command_from_map_metadata(self):
         map_data = MapData.objects.create(
