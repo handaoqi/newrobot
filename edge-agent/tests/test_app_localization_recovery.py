@@ -1,6 +1,8 @@
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 import roamerx_edge.app as app_module
 from roamerx_edge.app import EdgeAgentApplication
 
@@ -623,7 +625,8 @@ def test_terminal_restore_uses_reported_generation_when_edge_restarted():
     assert application._active_fusion_profile_generation == 0
 
 
-def test_low_battery_retained_context_is_force_exited_immediately():
+@pytest.mark.parametrize("capture_fails", [False, True])
+def test_low_battery_retained_context_is_force_exited_immediately(capture_fails):
     application = object.__new__(EdgeAgentApplication)
     context = SimpleNamespace(task_execution_id="task-1", state="failed", docking={})
     calls = []
@@ -651,6 +654,16 @@ def test_low_battery_retained_context_is_force_exited_immediately():
     )
     alerts = []
     application.mqtt = SimpleNamespace(publish_alert=alerts.append)
+    evidence_jobs = []
+
+    def schedule(payload):
+        assert calls == [("force", "task-1", "LOW_BATTERY")]
+        assert alerts[0]["event_id"] == payload["event_id"]
+        evidence_jobs.append(payload)
+        if capture_fails:
+            raise RuntimeError("camera unavailable")
+
+    application.obstacle_evidence = SimpleNamespace(schedule=schedule)
 
     application._handle_low_battery_alert("episode-1", 19)
 
@@ -660,6 +673,9 @@ def test_low_battery_retained_context_is_force_exited_immediately():
     assert alerts[0]["attributes"]["action"] == "force_exited"
     assert alerts[0]["attributes"]["robot_stopped"] is True
     assert alerts[0]["attributes"]["automatic_docking"] is False
+    assert evidence_jobs == [{
+        "event_id": "episode-1", "task_execution_id": "task-1", "sequence_id": "episode-1",
+    }]
 
 
 def test_low_battery_also_stops_continuous_loop_rosbag_locally():
@@ -698,6 +714,7 @@ def test_low_battery_also_stops_continuous_loop_rosbag_locally():
         ),
     )
     application.mqtt = SimpleNamespace(publish_alert=lambda payload: None)
+    application.obstacle_evidence = SimpleNamespace(schedule=lambda payload: None)
 
     application._handle_low_battery_alert("episode-1", 19)
 

@@ -17,7 +17,7 @@ _DIRECT = {"http": None, "https": None}
 
 
 class ObstacleEvidenceManager:
-    """Capture one front-camera image per obstacle episode and upload it safely."""
+    """Capture one front-camera image per alert episode and retry failed uploads."""
 
     def __init__(self, config, media_client: MediaClient) -> None:
         self.config = config
@@ -110,6 +110,7 @@ class ObstacleEvidenceManager:
                 "event_id": event_id,
                 "task_execution_id": payload.get("task_execution_id"),
                 "obstacle_episode_id": payload.get("obstacle_episode_id"),
+                "sequence_id": payload.get("sequence_id") or payload.get("obstacle_episode_id"),
                 "camera_id": camera_id,
                 "captured_at": captured_at,
                 "frame_age_ms": frame_age_ms,
@@ -171,7 +172,7 @@ class ObstacleEvidenceManager:
                 str(metadata["event_id"]),
                 str(metadata.get("task_execution_id") or "") or None,
                 camera_id=str(metadata.get("camera_id") or "front"),
-                sequence_id=str(metadata.get("obstacle_episode_id") or ""),
+                sequence_id=str(metadata.get("sequence_id") or metadata.get("obstacle_episode_id") or ""),
                 event_time=str(metadata.get("captured_at") or "") or None,
             )
         except Exception:

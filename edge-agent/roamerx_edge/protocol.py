@@ -14,7 +14,7 @@ TASK_COMMAND_TYPES = {
 }
 MAPPING_COMMAND_TYPES = {
     "mapping.start", "mapping.save", "mapping.cancel", "mapping.status", "mapping.scene_semantics",
-    "mapping.origin_start", "mapping.origin_cancel", "mapping.origin_extract_global", "mapping.slam_start", "mapping.begin",
+    "mapping.origin_start", "mapping.origin_cancel", "mapping.origin_extract_global", "mapping.slam_start", "mapping.begin", "mapping.rosbag_start", "mapping.rosbag_stop",
 }
 NAV_COMMAND_TYPES = {
     "nav.status", "nav.start", "nav.restart", "nav.recover", "nav.stop",

@@ -140,6 +140,116 @@ async function connectedTerminal(context, page, options = {}) {
   return messages
 }
 
+for (const width of [1440, 390]) {
+  test(`right scrollbar drags through replayed history at ${width}px`, async ({ context, page }) => {
+    await page.setViewportSize({ width, height: 844 })
+    await prepare(context)
+    const input = []
+    let terminalSocket
+    await context.routeWebSocket('**/webterm-ws/', socket => {
+      terminalSocket = socket
+      socket.onMessage(raw => {
+        const message = JSON.parse(String(raw))
+        if (message.type === 'input') input.push(message.data)
+        if (message.type !== 'auth') return
+        socket.send(JSON.stringify({ type: 'ready' }))
+        const history = Array.from({ length: 300 }, (_, index) => `HISTORY-${index}\r\n`).join('')
+        socket.send(Buffer.from(`${history}\u001b[H\u001b[2JLIVE SCREEN\u001b[?1003h\u001b[?1006h`))
+      })
+    })
+    await page.goto('/webterm/1')
+    await expect(page.getByRole('status')).toHaveText('SSH 会话')
+    const viewport = page.locator('.xterm-viewport')
+    await expect.poll(() => viewport.evaluate(element => element.scrollHeight - element.clientHeight)).toBeGreaterThan(1000)
+    const geometry = await viewport.evaluate(element => {
+      const rect = element.getBoundingClientRect()
+      return {
+        right: rect.right, top: rect.top, bottom: rect.bottom,
+        gutter: element.offsetWidth - element.clientWidth,
+        thumb: Math.max(28, element.clientHeight ** 2 / element.scrollHeight),
+      }
+    })
+    expect(geometry.gutter).toBeGreaterThanOrEqual(10)
+    const x = geometry.right - geometry.gutter / 2
+    await page.mouse.move(x, geometry.bottom - geometry.thumb / 2)
+    await page.mouse.down()
+    await page.mouse.move(x, geometry.top, { steps: 12 })
+    await page.mouse.up()
+    await expect.poll(() => viewport.evaluate(element => element.scrollTop)).toBeLessThan(100)
+    const screen = await page.locator('.xterm-screen').boundingBox()
+    await page.mouse.move(screen.x + 30, screen.y + 30, { steps: 5 })
+    await expect.poll(() => viewport.evaluate(element => element.scrollTop)).toBeLessThan(100)
+    await expect(page.locator('.xterm-rows')).toContainText('HISTORY-0')
+    terminalSocket.send(Buffer.from('\u001b[H\u001b[2KLIVE SCREEN UPDATED'))
+    await expect.poll(() => viewport.evaluate(element => element.scrollTop)).toBeLessThan(100)
+    await expect(page.locator('.xterm-rows')).toContainText('HISTORY-0')
+    await page.screenshot({ path: `test-results/webterm-scrollbar-${width}.png` })
+    await page.mouse.move(x, geometry.top + geometry.thumb / 2)
+    await page.mouse.down()
+    await page.mouse.move(x, geometry.bottom, { steps: 12 })
+    await page.mouse.up()
+    await expect.poll(() => viewport.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThan(100)
+    expect(input).toEqual([])
+    await page.mouse.move(screen.x + 50, screen.y + 30)
+    await expect.poll(() => input.join('')).toContain('\u001b[<35;')
+  })
+
+  test(`streamed agent output grows scrollback and follows the live screen at ${width}px`, async ({ context, page }) => {
+    await page.setViewportSize({ width, height: 844 })
+    await prepare(context)
+    let terminalSocket
+    let rows
+    const lines = (start, count) => Array.from({ length: count }, (_, index) => `AGENT-${start + index}\r\n`).join('')
+    await context.routeWebSocket('**/webterm-ws/', socket => {
+      terminalSocket = socket
+      socket.onMessage(raw => {
+        const message = JSON.parse(String(raw))
+        if (message.type !== 'auth') return
+        rows = message.rows
+        socket.send(JSON.stringify({ type: 'ready' }))
+        socket.send(Buffer.from(`\u001b[?1003h\u001b[?1006h${lines(0, 120)}`))
+      })
+    })
+    await page.goto('/webterm/1')
+    await expect(page.getByRole('status')).toHaveText('SSH 会话')
+    const viewport = page.locator('.xterm-viewport')
+    const bottomGap = () => viewport.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)
+    await expect.poll(() => viewport.evaluate(element => element.scrollTop)).toBeGreaterThan(1000)
+    await expect.poll(bottomGap).toBeLessThan(20)
+    const initialHeight = await viewport.evaluate(element => element.scrollHeight)
+
+    // Inline TUIs reserve rows for their composer and scroll the output region.
+    const stream = (start, count) => terminalSocket.send(Buffer.from(`\u001b[1;${rows - 3}r\u001b[${rows - 3};1H${lines(start, count)}\u001b[r`))
+    stream(120, 40)
+    await expect.poll(() => viewport.evaluate(element => element.scrollHeight)).toBeGreaterThan(initialHeight + 400)
+    await expect.poll(bottomGap).toBeLessThan(20)
+    await expect(page.locator('.xterm-rows')).toContainText('AGENT-159')
+
+    await viewport.evaluate(element => { element.scrollTop = 0 })
+    await expect(page.locator('.xterm-rows')).toContainText('AGENT-0')
+    const historyHeight = await viewport.evaluate(element => element.scrollHeight)
+    const screen = await page.locator('.xterm-screen').boundingBox()
+    await page.mouse.move(screen.x + 30, screen.y + 30)
+    stream(160, 40)
+    await expect.poll(() => viewport.evaluate(element => element.scrollHeight)).toBeGreaterThan(historyHeight + 400)
+    await expect.poll(() => viewport.evaluate(element => element.scrollTop)).toBeLessThan(20)
+    await expect(page.locator('.xterm-rows')).toContainText('AGENT-0')
+
+    const geometry = await viewport.evaluate(element => {
+      const rect = element.getBoundingClientRect()
+      return { x: rect.right - (element.offsetWidth - element.clientWidth) / 2, top: rect.top, bottom: rect.bottom,
+        thumb: Math.max(28, element.clientHeight ** 2 / element.scrollHeight) }
+    })
+    await page.mouse.move(geometry.x, geometry.top + geometry.thumb / 2)
+    await page.mouse.down()
+    await page.mouse.move(geometry.x, geometry.bottom, { steps: 12 })
+    await page.mouse.up()
+    await expect.poll(bottomGap).toBeLessThan(20)
+    await expect(page.locator('.xterm-rows')).toContainText('AGENT-199')
+    await page.screenshot({ path: `test-results/webterm-streaming-${width}.png` })
+  })
+}
+
 for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
   test(`session details and history fit ${viewport.width}px viewport`, async ({ context, page }) => {
     await page.setViewportSize(viewport)
@@ -477,4 +587,67 @@ test('keep-alive reconnects after an unexpected drop', async ({ context, page })
   sockets[0].close()
   await expect(page.getByRole('status')).toHaveText('SSH 会话')
   await expect.poll(() => sockets.length).toBe(2)
+})
+
+test('reconnect and page reload resume the same remote session', async ({ context, page }) => {
+  await prepare(context)
+  const sessionId = '6375f913536a4cb0bba81ade55249dc8'
+  const auth = []
+  const sockets = []
+  await context.routeWebSocket('**/webterm-ws/', socket => {
+    sockets.push(socket)
+    socket.onMessage(raw => {
+      const message = JSON.parse(String(raw))
+      if (message.type === 'auth') {
+        auth.push(message)
+        socket.send(JSON.stringify({ type: 'ready', session_id: sessionId }))
+      }
+    })
+  })
+  await page.goto('/webterm/1')
+  await expect(page.getByRole('status')).toHaveText('SSH 会话')
+  sockets[0].close()
+  await expect.poll(() => auth.length).toBe(2)
+  expect(auth[1].session_id).toBe(sessionId)
+  await page.reload()
+  await expect(page.getByRole('status')).toHaveText('SSH 会话')
+  expect(auth.at(-1).session_id).toBe(sessionId)
+})
+
+test('keeps retrying after more than three failed connections', async ({ context, page }) => {
+  await prepare(context)
+  let attempts = 0
+  await context.routeWebSocket('**/webterm-ws/', socket => {
+    attempts += 1
+    socket.onMessage(raw => {
+      if (JSON.parse(String(raw)).type !== 'auth') return
+      if (attempts <= 4) socket.close()
+      else socket.send(JSON.stringify({ type: 'ready' }))
+    })
+  })
+  await page.goto('/webterm/1')
+  await expect.poll(() => attempts, { timeout: 25000 }).toBe(5)
+  await expect(page.getByRole('status')).toHaveText('SSH 会话')
+  expect(attempts).toBe(5)
+})
+
+test('an SSH transport failure retries but a normal shell exit does not', async ({ context, page }) => {
+  await prepare(context)
+  const sockets = []
+  await context.routeWebSocket('**/webterm-ws/', socket => {
+    sockets.push(socket)
+    socket.onMessage(raw => {
+      if (JSON.parse(String(raw)).type === 'auth') socket.send(JSON.stringify({ type: 'ready' }))
+    })
+  })
+  await page.goto('/webterm/1')
+  await expect(page.getByRole('status')).toHaveText('SSH 会话')
+  sockets[0].send(JSON.stringify({ type: 'exit', exit_code: 255 }))
+  sockets[0].close()
+  await expect.poll(() => sockets.length).toBe(2)
+  sockets[1].send(JSON.stringify({ type: 'exit', exit_code: 0 }))
+  sockets[1].close()
+  await expect(page.getByRole('status')).toHaveText('已断开')
+  await page.waitForTimeout(1500)
+  expect(sockets).toHaveLength(2)
 })

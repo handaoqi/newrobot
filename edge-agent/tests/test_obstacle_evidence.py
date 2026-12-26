@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from roamerx_edge.obstacle_evidence import ObstacleEvidenceManager
 
 
@@ -68,7 +70,8 @@ def test_schedule_deduplicates_same_episode_event(tmp_path):
     assert manager._queue.qsize() == 1
 
 
-def test_failed_upload_keeps_snapshot_for_later_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("episode_field", ["obstacle_episode_id", "sequence_id"])
+def test_failed_upload_keeps_snapshot_for_later_retry(tmp_path, monkeypatch, episode_field):
     media = FakeMediaClient()
     media.fail = True
     manager = ObstacleEvidenceManager(config(tmp_path), media)
@@ -76,7 +79,7 @@ def test_failed_upload_keeps_snapshot_for_later_retry(tmp_path, monkeypatch):
     payload = {
         "event_id": "7daec1bc-d466-4f14-bfeb-35f47ad02361",
         "task_execution_id": "aa17b030-c4f0-4faf-94a8-195d7ee09f74",
-        "obstacle_episode_id": "episode-1",
+        episode_field: "episode-1",
     }
 
     manager._capture_and_upload(payload)
@@ -86,4 +89,5 @@ def test_failed_upload_keeps_snapshot_for_later_retry(tmp_path, monkeypatch):
     media.fail = False
     manager._retry_spooled()
     assert len(media.uploads) == 2
+    assert media.uploads[-1][1]["sequence_id"] == "episode-1"
     assert not list(tmp_path.iterdir())

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from pathlib import Path
 
 import logging
 import shlex
@@ -198,7 +199,7 @@ class ChargeControlAdapter:
                 LOGGER.exception("charge-started callback failed")
         return result
 
-    def stop(self, *, manual: bool = True) -> dict:
+    def stop(self, *, manual: bool = True, restore_normal: bool | None = None) -> dict:
         with self._lock:
             self._pending_charge = False
             self._pending_charge_started_at = None
@@ -212,20 +213,41 @@ class ChargeControlAdapter:
                     self.config.manual_disconnect_auto_charge_pause_seconds,
                 )
         self.power_mode.set_auto_charge_enabled(False)
-        self._set_charge_stage("stopping_charge", "正在断开充电并恢复运控")
+        should_restore = bool(manual) if restore_normal is None else bool(restore_normal)
+        if should_restore:
+            self._set_charge_stage("stopping_charge", "正在断开充电并恢复正常工作模式")
+        elif manual:
+            self._set_charge_stage("stopping_charge", "正在断开充电（保持当前模式）")
+        else:
+            self._set_charge_stage("stopping_charge", "已充满，正在断开充电并保持低功耗待机")
         try:
             charge = self._return_legacy_and_restore_arc()
         except ProtocolError as exc:
             self._set_charge_stage("error", "充电桩未确认断开")
+            self._audit("charge_stop_error", manual=manual, restore_normal=should_restore, error=str(exc))
             raise exc
-        mode = self.power_mode.restore_normal()
-        self._set_charge_stage("idle", "")
-        motion = self.start_motion_control()
-        if manual:
-            with self._lock:
-                self._manual_disconnect_inhibit_until = (
-                    time.monotonic() + self.config.manual_disconnect_auto_charge_pause_seconds
-                )
+        if should_restore:
+            mode = self.power_mode.restore_normal()
+            self._set_charge_stage("idle", "")
+            motion = self.start_motion_control()
+            if manual:
+                with self._lock:
+                    self._manual_disconnect_inhibit_until = (
+                        time.monotonic() + self.config.manual_disconnect_auto_charge_pause_seconds
+                    )
+            self._audit("charge_stop_restore_normal", manual=manual, mode=mode.get("mode"))
+        else:
+            # 仅断开充电 / 充满自动停充：保持当前低功耗待机模式
+            mode = self.power_mode.snapshot()
+            detail = "已充满（保持低功耗待机）" if not manual else "已断开充电（保持低功耗待机）"
+            self._set_charge_stage("idle", detail)
+            motion = {"skipped": True, "reason": "keep_current_mode"}
+            if manual:
+                with self._lock:
+                    self._manual_disconnect_inhibit_until = (
+                        time.monotonic() + self.config.manual_disconnect_auto_charge_pause_seconds
+                    )
+            self._audit("charge_stop_keep_standby", manual=manual, mode=mode.get("mode"), power=self._latest_power.get("percent"))
         return {"charge": charge, "power_mode": mode, "motion": motion, "auto_restore_on_full": False}
 
     def _set_legacy_pile_state(self, state: str) -> dict:
@@ -254,6 +276,11 @@ class ChargeControlAdapter:
         with self._lock:
             self._latest_power = dict(power)
         snapshot = self.power_mode.snapshot()
+        _prev_chg = getattr(self, "_last_audited_charging", None)
+        _cur_chg = bool(power.get("charging"))
+        if _prev_chg is None or _cur_chg != _prev_chg:
+            self._last_audited_charging = _cur_chg
+            self._audit("charging_state", charging=_cur_chg, percent=power.get("percent"), available=power.get("available"), mode=snapshot.get("mode"))
         if power.get("charging"):
             self._set_charge_stage("charging", "BMS 正在充电")
         elif snapshot.get("auto_charge_enabled") and power.get("thermal_protection"):
@@ -336,6 +363,34 @@ class ChargeControlAdapter:
                 self._idle_since = now
             return idle, (now - self._idle_since if self._idle_since else 0.0)
 
+
+    def _audit(self, event: str, **fields) -> None:
+        """Append a lightweight diagnostic record to charge_audit.jsonl."""
+        try:
+            import json
+            from datetime import datetime, timezone
+            audit_path = Path("/home/dogrobot/runtime/nx-edge/data/edge-agent/charge_audit.jsonl")
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            if audit_path.exists() and audit_path.stat().st_size > 2 * 1024 * 1024:
+                rot = audit_path.with_suffix(".jsonl.1")
+                if rot.exists():
+                    rot.unlink()
+                audit_path.rename(rot)
+            rec = {"ts": datetime.now(timezone.utc).isoformat(), "event": event}
+            rec.update(fields)
+            with audit_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            LOGGER.debug("charge_audit write failed", exc_info=True)
+
+    def _audit_skip(self, reason: str, **fields) -> None:
+        now = time.monotonic()
+        last = getattr(self, "_last_audit_skip", None)
+        if last is not None and last[0] == reason and (now - last[1]) < 300.0:
+            return
+        self._last_audit_skip = (reason, now)
+        self._audit("auto_charge_skip", reason=reason, **fields)
+
     def _maybe_auto_charge_on_dock(self, power: dict) -> None:
         """低电量且空闲时自动开始充电。
 
@@ -348,6 +403,7 @@ class ChargeControlAdapter:
         if not self.config.auto_charge_on_dock_enabled:
             return
         if not power.get("available") or power.get("percent") is None:
+            self._audit_skip("power_unavailable", available=power.get("available"), percent=power.get("percent"))
             with self._lock:
                 self._auto_charge_samples = 0
             return
@@ -360,6 +416,7 @@ class ChargeControlAdapter:
         dock_confirmed = self._charger_ready(power)
         idle, idle_seconds = self._idle_state(now)
         if not idle:
+            self._audit_skip("not_idle", percent=percent, idle_s=round(idle_seconds, 1))
             with self._lock:
                 self._auto_charge_samples = 0
             return
@@ -369,6 +426,7 @@ class ChargeControlAdapter:
             and idle_seconds >= self.config.auto_charge_idle_seconds
         )
         if not dock_confirmed and not blind:
+            self._audit_skip("waiting_idle_for_blind", percent=percent, idle_s=round(idle_seconds, 1), dock_state=power.get("arc_dock_state"))
             with self._lock:
                 self._auto_charge_samples = 0
             return
@@ -400,6 +458,7 @@ class ChargeControlAdapter:
             self._last_auto_charge_attempt_at = now
             if blind:
                 self._pending_contact_timeout = float(self.config.dock_contact_wait_timeout_seconds)
+            self._audit("auto_charge_attempt", percent=percent, blind=blind, dock_confirmed=dock_confirmed, idle_s=round(idle_seconds, 1))
             self._auto_charge_thread = threading.Thread(
                 target=self._auto_charge_on_dock,
                 args=(percent, blind),
@@ -597,7 +656,7 @@ class ChargeControlAdapter:
 
     def _finish_full_charge(self) -> None:
         try:
-            LOGGER.info("battery full confirmed; stopping charge and restoring normal mode")
+            LOGGER.info("battery full confirmed; stopping charge and keeping cooling_standby")
             self.stop(manual=False)
             if callable(self._full_charge_handler):
                 self._full_charge_handler()

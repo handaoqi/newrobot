@@ -171,6 +171,10 @@ rosbag2_bagfile_information:
 
     manifest = write_recording_manifest(bag, tmp_path / "recording_manifest.yaml")
 
-    assert manifest["missing_required_topics"] == []
-    assert {topic["name"] for topic in manifest["topics"]} == set(REQUIRED_TOPICS)
+    assert "/camera/color/image_raw" in manifest["missing_required_topics"]
+    assert "/imu/bmi088" in manifest["missing_required_topics"]
+    assert "/front_lidar" not in manifest["missing_required_topics"]
+    assert manifest["sensor_coverage_complete"] is False
+    recorded = {topic["name"] for topic in manifest["topics"]}
+    assert recorded | set(manifest["missing_required_topics"]) == set(REQUIRED_TOPICS)
     assert (tmp_path / "recording_manifest.yaml").exists()

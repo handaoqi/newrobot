@@ -43,6 +43,7 @@ rsync -aR --exclude='__pycache__/' --exclude='*.pyc' \
   backend/requirements.txt \
   deploy/nginx/roamerx-webterm.conf \
   deploy/systemd/roamerx-webterm.service \
+  deploy/systemd/roamerx-webterm@.service \
   deploy/systemd/roamerx-ssh-source.service \
   "$CLOUD_HOST:$REMOTE_ROOT/"
 
@@ -57,6 +58,7 @@ set +a
 cd "$remote_root"
 /root/miniconda/envs/py310/bin/python backend/manage.py migrate --noinput
 install -m 0644 "$remote_root/deploy/systemd/roamerx-webterm.service" /etc/systemd/system/roamerx-webterm.service
+install -m 0644 "$remote_root/deploy/systemd/roamerx-webterm@.service" /etc/systemd/system/roamerx-webterm@.service
 install -D -m 0644 "$remote_root/backend/monitoring/ssh_source_proxy.py" /usr/local/lib/roamerx/ssh_source.py
 install -m 0644 "$remote_root/deploy/systemd/roamerx-ssh-source.service" /etc/systemd/system/roamerx-ssh-source.service
 install -D -m 0644 "$remote_root/deploy/nginx/roamerx-webterm.conf" /etc/nginx/snippets/roamerx-webterm.conf
@@ -70,12 +72,12 @@ systemctl daemon-reload
 if [ -f /etc/roamerx/ssh-source-webterm.env ]; then
   systemctl restart roamerx-ssh-source.service
 fi
-systemctl enable roamerx-webterm.service
-systemctl restart roamerx-webterm.service
+systemctl enable roamerx-webterm@8770.service
+systemctl restart roamerx-webterm@8770.service
 systemctl restart roamerx-center-api.service
 systemctl restart roamerx-device-worker.service roamerx-patrol-scheduler.service
 systemctl reload nginx
-systemctl is-active roamerx-webterm.service roamerx-center-api.service
+systemctl is-active roamerx-webterm@8770.service roamerx-center-api.service
 INSTALL
 
 rsync -a --exclude='foxglove/' frontend/dist/ "$CLOUD_HOST:$REMOTE_ROOT/frontend/dist/"

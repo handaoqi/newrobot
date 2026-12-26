@@ -1,0 +1,4 @@
+# Full camera streams need a realtime compression budget, not Zstd/Slow.
+compression: "Zstd"
+compressionLevel: "Fastest"
+chunkSize: 4194304

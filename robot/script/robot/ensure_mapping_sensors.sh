@@ -16,6 +16,15 @@ if [ "${MAPPING_SENSOR_LOCK_HELD:-0}" != "1" ]; then
     env MAPPING_SENSOR_LOCK_HELD=1 "$0" "$@"
 fi
 
+# Reuse the existing camera configuration and body-IMU services, never replace
+# their calibration. Missing auxiliary sensors must be visible, not silent.
+if ! "${SCRIPT_DIR}/ensure_body_imu.sh" >/tmp/roamerx_mapping_body_imu.log 2>&1; then
+  echo "WARNING: body IMU preparation failed; see /tmp/roamerx_mapping_body_imu.log" >&2
+fi
+if ! "${SCRIPT_DIR}/ensure_realsense_sensors.sh" >/tmp/roamerx_mapping_realsense.log 2>&1; then
+  echo "WARNING: RealSense preparation failed; see /tmp/roamerx_mapping_realsense.log" >&2
+fi
+
 set +u
 source /opt/ros/humble/setup.bash
 source /opt/robot-driver/install/setup.bash
@@ -58,6 +67,8 @@ wait_for_message() {
 
 wait_for_message /front_lidar LiDAR
 wait_for_message /front_lidar/imu IMU
+wait_for_message /imu/body "3588 body IMU"
+wait_for_message /imu/bmi088 BMI088
 
 # Mapping can continue on LiDAR+IMU when GNSS quality is poor, but the RTK
 # bridge must be running so every keyframe can record coordinates and quality.

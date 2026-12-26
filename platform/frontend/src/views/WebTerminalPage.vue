@@ -42,6 +42,20 @@ let fatalError = false
 let reconnectAttempts = 0
 let reconnectTimer = null
 let heartbeatTimer = null
+let persistentSession = readSession()
+
+function readSession() {
+  try { return sessionStorage.getItem(`webterm_session:${route.params.robotId}`) || '' } catch { return '' }
+}
+
+function saveSession(value) {
+  persistentSession = value
+  try {
+    const key = `webterm_session:${route.params.robotId}`
+    if (value) sessionStorage.setItem(key, value)
+    else sessionStorage.removeItem(key)
+  } catch { /* storage can be unavailable */ }
+}
 
 function send(message) {
   if (socket?.readyState !== WebSocket.OPEN) return false
@@ -121,26 +135,24 @@ function toggleKeepAlive() {
     reconnectTimer = null
     reconnectAttempts = 0
   }
+  if (keepAlive.value && !connected.value) scheduleReconnect()
 }
 
 function scheduleReconnect() {
-  if (!keepAlive.value || disposed || manualClose || fatalError) return
-  if (reconnectAttempts >= 3) {
-    state.value = 'error'
-    error.value = '连接中断，无法自动恢复'
-    return
-  }
+  if (!keepAlive.value || disposed || manualClose || fatalError || reconnectTimer) return
   reconnectAttempts += 1
   state.value = 'connecting'
   error.value = ''
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null
     connect()
-  }, 1000 * reconnectAttempts)
+  }, Math.min(30000, 1000 * 2 ** Math.min(reconnectAttempts - 1, 5)))
 }
 
 function disconnect() {
   manualClose = true
+  clearTimeout(reconnectTimer)
+  reconnectTimer = null
   connectionVersion += 1
   const previous = socket
   socket = null
@@ -173,6 +185,7 @@ async function connect() {
       send({
         type: 'auth', token: localStorage.getItem('inspection_token') || '',
         robot_id: details.robot, cols: terminal.cols, rows: terminal.rows,
+        session_id: persistentSession || undefined,
       })
     }
     current.onmessage = (event) => {
@@ -183,6 +196,7 @@ async function connect() {
       }
       const message = JSON.parse(event.data)
       if (message.type === 'ready') {
+        if (message.session_id) saveSession(message.session_id)
         state.value = 'connected'
         reconnectAttempts = 0
         terminal.options.disableStdin = false
@@ -195,6 +209,12 @@ async function connect() {
       } else if (message.type === 'exit') {
         state.value = 'closed'
         terminal.options.disableStdin = true
+        if (message.exit_code === 255) {
+          scheduleReconnect()
+        } else {
+          manualClose = true
+          saveSession('')
+        }
       }
     }
     current.onerror = () => {
@@ -213,6 +233,17 @@ async function connect() {
     if (disposed || version !== connectionVersion) return
     state.value = 'error'
     error.value = exc.message
+    if (!exc.status || exc.status >= 500) scheduleReconnect()
+    else fatalError = true
+  }
+}
+
+function resumeOnline() {
+  if (!keepAlive.value || disposed || manualClose || fatalError) return
+  if (!socket || socket.readyState === WebSocket.CLOSED) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+    connect()
   }
 }
 
@@ -249,8 +280,22 @@ function updateTerminalSelection() {
   if (text) selectedText.value = text
 }
 
+function preserveScrollbar(event) {
+  const viewport = container.value?.querySelector('.xterm-viewport')
+  if (!viewport || event.target !== viewport) return false
+  const gutter = Math.max(14, viewport.offsetWidth - viewport.clientWidth)
+  if (event.clientX < viewport.getBoundingClientRect().right - gutter) return false
+  // Let the browser drag its scrollbar without xterm consuming the mouse event.
+  event.stopPropagation()
+  return true
+}
+
 function preserveSelection(event) {
-  if (event.buttons === 0 && (event.shiftKey || terminal?.hasSelection())) event.stopPropagation()
+  if (preserveScrollbar(event)) return
+  const buffer = terminal?.buffer.active
+  const readingHistory = buffer && buffer.viewportY < buffer.baseY
+  // Mouse-motion reports count as input in xterm and otherwise jump to live output.
+  if (event.buttons === 0 && (event.shiftKey || terminal?.hasSelection() || readingHistory)) event.stopPropagation()
 }
 
 function terminalKeydown(event) {
@@ -284,13 +329,16 @@ onMounted(async () => {
   terminal.onSelectionChange(updateTerminalSelection)
   document.addEventListener('selectionchange', updateSelection)
   document.addEventListener('keydown', terminalKeydown, true)
+  window.addEventListener('online', resumeOnline)
   await nextTick()
   observer = new ResizeObserver(resize)
   observer.observe(container.value)
   refreshSessions()
   sessionsTimer = setInterval(refreshSessions, 5000)
   heartbeatTimer = setInterval(() => {
-    if (connected.value && keepAlive.value) send({ type: 'keepalive' })
+    if (connected.value && keepAlive.value) {
+      send({ type: 'keepalive', visibility: document.visibilityState })
+    }
   }, 25000)
   await connect()
 })
@@ -299,6 +347,7 @@ onBeforeUnmount(() => {
   disposed = true
   document.removeEventListener('selectionchange', updateSelection)
   document.removeEventListener('keydown', terminalKeydown, true)
+  window.removeEventListener('online', resumeOnline)
   disconnect()
   observer?.disconnect()
   clearInterval(sessionsTimer)
@@ -331,7 +380,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
     <div v-if="error" class="webterm-error" role="alert">{{ error }}</div>
-    <div ref="container" class="webterm-terminal" aria-label="SSH 交互终端" @pointerdown.capture.left="selectedText = ''" @mousemove.capture="preserveSelection"></div>
+    <div ref="container" class="webterm-terminal" aria-label="SSH 交互终端" @pointerdown.capture.left="selectedText = ''" @mousedown.capture="preserveScrollbar" @mousemove.capture="preserveSelection"></div>
     <TerminalInputDialog :open="inputOpen" :connected="connected" @close="closeInput" @send="submitInput" />
     <TerminalSessionsDialog v-if="sessionsOpen" :robot-id="route.params.robotId" @close="sessionsOpen = false" @status="updateSessions" />
   </main>
@@ -357,6 +406,11 @@ onBeforeUnmount(() => {
 .webterm-error { padding: 10px 18px; color: #ffb4b4; background: #41282b; font-size: 13px; overflow-wrap: anywhere; }
 .webterm-terminal { flex: 1; min-height: 0; min-width: 0; margin: 12px; }
 .webterm-terminal :deep(.xterm) { height: 100%; }
+.webterm-terminal :deep(.xterm-viewport) { scrollbar-color: #79858f #202326; }
+.webterm-terminal :deep(.xterm-viewport::-webkit-scrollbar) { width: 14px; }
+.webterm-terminal :deep(.xterm-viewport::-webkit-scrollbar-track) { background: #202326; }
+.webterm-terminal :deep(.xterm-viewport::-webkit-scrollbar-thumb) { min-height: 28px; border: 3px solid #202326; border-radius: 7px; background: #79858f; }
+.webterm-terminal :deep(.xterm-viewport::-webkit-scrollbar-thumb:hover) { background: #a8b2bb; }
 @media (max-width: 540px) {
   .webterm-header { padding: 10px 12px; }
   .webterm-actions { display: grid; width: 100%; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }

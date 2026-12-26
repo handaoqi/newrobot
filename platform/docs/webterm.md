@@ -3,8 +3,39 @@
 The remote AI development toolbar opens `/webterm/<robot-id>` in a new tab.
 The page uses the existing platform token and an xterm.js terminal. The cloud
 service starts OpenSSH in a real PTY, including its normal password prompt;
-the platform does not store SSH passwords. Closing or disconnecting a tab
-terminates that tab's SSH process.
+the platform does not store SSH passwords. Each terminal uses a dedicated
+remote tmux server/session, bound to the platform login, robot and browser-tab
+session ID. Closing or disconnecting a tab terminates its SSH transport but
+leaves the remote shell and running command intact. Reconnection and page
+reload attach to that same terminal. Run `exit` in the shell to end it.
+The robot must have tmux installed. If SSH needs a password, transport recovery
+still requires SSH authentication before the retained terminal can reattach.
+
+Webterm hides tmux's status bar and enables mouse scrolling. Its outer xterm
+screen stays in the normal buffer so the browser scrollbar can retain output;
+tmux also retains 10,000 lines in newly created windows for mouse scrollback
+across transport reconnects. Before attaching, Webterm replays retained tmux
+history into the browser buffer so the right-hand scrollbar also works after
+reconnect and page reload. Full-screen applications receive normal mouse
+events and manage their own scrolling. Hold Shift for browser text selection
+or browser-local wheel scrolling while an application handles the mouse.
+While the browser is showing retained history, Webterm suppresses unpressed
+mouse movement reports so agents using all-motion tracking cannot make xterm
+jump back to the live screen merely by hovering over the terminal. Mouse
+reporting resumes at the bottom; keyboard input retains its normal behavior.
+
+For Codex output to accumulate as terminal history, start it with
+`codex --no-alt-screen`. New output grows the native scrollbar up to the
+10,000-line limit. The screen follows new output while at the bottom; scrolling
+up keeps the historical view fixed until the user returns to the bottom.
+The default alternate-screen mode can redraw existing rows without producing
+scrollback, so it cannot guarantee a growing browser history. Changing modes
+requires restarting the Codex UI; a browser refresh alone does not change a
+running application's screen mode.
+Webterm also disables tmux's `indn` terminal capability: xterm.js 5.5 discards
+lines moved by the corresponding `CSI S` instruction instead of adding them
+to scrollback. Tmux uses line feeds instead, allowing batched output to grow
+the browser's scrollable range.
 
 SSH targets are configured on the cloud host by robot code, never by browser
 parameters. The default target for `ZSL-1A-07` is equivalent to:
@@ -20,7 +51,7 @@ WEBTERM_SSH_TARGETS='{"ZSL-1A-07":{"host":"127.0.0.1","port":9000,"username":"do
 ```
 
 Install backend requirements (including `websockets` and `ptyprocess`) and the
-host's OpenSSH client. Install `deploy/systemd/roamerx-webterm.service`, then
+host's OpenSSH client, and tmux on each target robot. Install `deploy/systemd/roamerx-webterm@.service`, then
 include `deploy/nginx/roamerx-webterm.conf` inside the platform's HTTP and HTTPS
 server blocks. The service must run on the cloud host that owns the reverse SSH
 tunnel; `127.0.0.1:9000` inside an unrelated container is a different endpoint.
@@ -28,7 +59,7 @@ Build and publish the frontend, validate nginx, and enable the service:
 
 ```bash
 systemctl daemon-reload
-systemctl enable --now roamerx-webterm
+systemctl enable --now roamerx-webterm@8770.service
 nginx -t && systemctl reload nginx
 ```
 
@@ -214,7 +245,8 @@ mouse interaction resumes after a new click or keyboard input.
 Keepalive messages receive a JSON acknowledgement and never enter the SSH PTY.
 The transport sends protocol pings every 20 seconds and allows 120 seconds for
 a pong. Connection lifecycle logs in `journalctl -u roamerx-webterm` include a
-session ID, duration, WebSocket close details, and SSH exit or signal status;
+session ID, duration, WebSocket close details, SSH exit/signal status, last
+application-heartbeat age, browser visibility and protocol-ping latency;
 they omit authentication tokens and terminal content.
 
 Paste reads the browser clipboard and uses xterm's normal paste behavior,
@@ -233,13 +265,66 @@ at Unicode character boundaries to fit the terminal WebSocket's frame limit.
 
 The header's keep-alive toggle (`保持连接`) is on by default and persists per browser.
 While on, the page sends a lightweight heartbeat frame over the terminal WebSocket every
-25 seconds and automatically reconnects if the connection drops unexpectedly, retrying a
-few times with a short backoff. This keeps an idle session alive and recovers from brief
+25 seconds and automatically reconnects if the connection drops unexpectedly,
+retrying with exponential backoff capped at 30 seconds without a fixed attempt
+limit. The browser's online event also triggers recovery. This keeps an idle session alive and recovers from brief
 network blips or reverse-tunnel restarts instead of leaving a dead `已断开` screen. The
-backend ignores heartbeat frames, so they never reach the remote shell. Turning the
+backend acknowledges heartbeat frames without forwarding them to the shell. Turning the
 toggle off stops the heartbeat and disables automatic reconnection; the manual
 `断开连接` button always disconnects immediately. Authentication and configuration
 errors are not retried automatically.
+
+## Rolling Recovery Deployment
+
+`deploy/systemd/roamerx-webterm@.service` can start a second listener without
+stopping existing terminal transports. The 2026-11-24 recovery deployment introduced
+`roamerx-webterm@8767.service` and routed new connections to port 8767.
+The old `roamerx-webterm.service` remained on 8766 for its three
+existing connections. Nginx was reloaded gracefully, with those connections
+and the old service PID verified unchanged. Do not stop the old listener until
+those users have finished their sessions. Existing plain-SSH shells cannot be
+retroactively made persistent by updating the frontend.
+
+Backups for that deployment are in
+`/opt/roamerx/shared/backups/webterm-recovery-20261124-081221`. The frontend
+deployment retains old hashed assets so existing pages can continue loading
+their resources. Logs for new connections are available with
+`journalctl -u roamerx-webterm@8769.service`.
+
+The 2026-11-25 scrolling fix routes new connections to
+`roamerx-webterm@8768.service`. Existing listeners and SSH transports are left
+running; existing remote tmux servers receive status-bar and mouse option
+updates without restarting their shells. Reloading the page reattaches the
+same shell using the normal outer screen buffer. The 10,000-line tmux history
+limit applies to new windows; tmux cannot resize an existing pane's history
+buffer without recreating that pane. Previously discarded output cannot be
+recovered. The deployment backup is
+`/opt/roamerx/shared/backups/webterm-scroll-20261125-151903`.
+
+The follow-up right-scrollbar fix uses `roamerx-webterm@8769.service`. It
+replays retained tmux history before attaching, and the frontend keeps native
+scrollbar dragging out of xterm's application mouse reporting. Dragging the
+scrollbar does not send input to the remote application; redraws preserve the
+browser's scroll position while reading history. Its backup is
+`/opt/roamerx/shared/backups/webterm-scrollbar-20261125-153247`.
+
+The 2026-12-12 update keeps history browsing stable with all-motion mouse
+tracking and disables `indn` so batched scrolls add browser history. New
+connections use `roamerx-webterm@8770.service`; the previous listener remains
+running for existing connections. Refresh the terminal page to use the new
+transport configuration. Codex still needs `--no-alt-screen` to accumulate
+output rather than redraw an alternate screen.
+
+The frontend was published through the independent
+`/opt/roamerx/shared/webterm-static/webterm.html` entry, with content-hashed
+assets in the existing frontend assets directory. The main platform entry was
+preserved. The prior webterm entry, service module and nginx snippet are in
+`/opt/roamerx/shared/backups/webterm-frontend-20261212-073951`.
+
+The SSH activity collector counts transport logins, not retained tmux sessions.
+After a shell outlives its original SSH login, the existing collector may be
+unable to attribute subsequent commands to a new login; it does not silently
+assign the detached shell's commands to another active transport.
 
 ## Validation
 
@@ -248,7 +333,7 @@ cd /home/dogrobot/edge-agent
 python3 -m pytest tests/test_ssh_activity.py tests/test_ssh_source.py
 RUN_SSH_SOURCE_INTEGRATION=1 python3 -m pytest tests/test_ssh_source.py -q
 cd /home/dogrobot/platform/backend
-python3 manage.py test monitoring.test_ssh_activity monitoring.test_webterm
+python3 manage.py test monitoring.test_ssh_activity monitoring.test_webterm monitoring.test_webterm_scrollback
 cd /home/dogrobot/platform/frontend
 node --test tests/webtermInput.test.js
 npx playwright test --config playwright.webterm.config.js

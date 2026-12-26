@@ -21,18 +21,14 @@ RESOURCE_INTERVAL_SECONDS="${RESOURCE_INTERVAL_SECONDS:-1}"
 TEGRASTATS_BIN="${TEGRASTATS_BIN:-/usr/bin/tegrastats}"
 PIDSTAT_BIN="${PIDSTAT_BIN:-/usr/bin/pidstat}"
 RESOURCE_SUMMARY_TOOL="${RESOURCE_SUMMARY_TOOL:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/summarize_navigation_resources.py}"
-# mcap writes a far smaller bag than sqlite3. At the configured Zstd/Slow it
-# also costs more CPU: ~41% of a core against sqlite3's measured 20.0%, for
-# ~2.2 vs 5.38 MB/s (8.0 vs 19.4 GB/hour). That trade is deliberate. Recording
-# is opt-in per task (mapping_adapter.py starts with _record_rosbag = False and
-# only flips it on an explicit record_rosbag command), so the CPU is spent only
-# during debug sessions, while the bags are kept and shipped long afterwards.
-# See rosbag_storage_mcap.yaml for the full level sweep and for why the config
-# file is mandatory - `-s mcap` on its own compresses nothing.
-# Set ROSBAG_STORAGE=sqlite3 to fall back; every reader in this repo dispatches
+# Mapping records all sensor streams by default. The full-camera profile uses
+# realtime Zstd/Fastest; the older navigation-only profile used Zstd/Slow.
+# The config file is mandatory: `-s mcap` alone enables no compression.
+# Set ROSBAG_STORAGE=sqlite3 to fall back; readers dispatch
 # on metadata.yaml, so the two formats coexist and old .db3 bags stay readable.
 ROSBAG_STORAGE="${ROSBAG_STORAGE:-mcap}"
-ROSBAG_STORAGE_CONF="${ROSBAG_STORAGE_CONF:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/rosbag_storage_mcap.yaml}"
+ROSBAG_STORAGE_CONF="${ROSBAG_STORAGE_CONF:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/rosbag_storage_mapping_all.yaml}"
+ROSBAG_MAX_BAG_SIZE_BYTES="${ROSBAG_MAX_BAG_SIZE_BYTES:-2147483648}"
 PRUNE_TRIGGER_GB="${PRUNE_TRIGGER_GB:-$((MIN_FREE_GB * 2))}"
 PID_FILE="${STATE_DIR}/recorder.pid"
 SESSION_FILE="${STATE_DIR}/session.env"
@@ -45,6 +41,8 @@ QUOTA_PID_FILE="${STATE_DIR}/quota-monitor.pid"
 # deletions upstream. The leading dot keeps it out of the session scan.
 RETENTION_REPORT="${RETENTION_REPORT:-${BAG_ROOT}/.retention.json}"
 ROSBAG_EXTRA_TOPICS="${ROSBAG_EXTRA_TOPICS:-}"
+ROSBAG_RECORD_ALL="${ROSBAG_RECORD_ALL:-1}"
+RECORDING_MANIFEST_TOOL="${RECORDING_MANIFEST_TOOL:-/home/dogrobot/edge-agent/roamerx_edge/recording_manifest.py}"
 
 mkdir -p "${BAG_ROOT}" "${STATE_DIR}"
 if [ ! -w "${STATE_DIR}" ]; then
@@ -95,6 +93,28 @@ print_status() {
   python3 - "${running}" "${pid}" "${BAG_DIR}" "${STARTED_AT_UNIX:-0}" "${duration}" "${size:-0}" "${LOG_FILE}" "${METRICS_DIR}" "${metrics_running}" <<'PY'
 import json
 import sys
+from pathlib import Path
+
+integrity = None
+quota = None
+if sys.argv[3]:
+    report = Path(sys.argv[3]) / "recording_manifest.yaml"
+    if report.is_file():
+        try:
+            import yaml
+            detail = yaml.safe_load(report.read_text()) or {}
+            integrity = {key: detail.get(key) for key in (
+                "sensor_coverage_complete", "missing_required_topics",
+                "missing_sensor_groups", "zero_message_topics", "drop_detection",
+            )}
+        except Exception as exc:
+            integrity = {"error": str(exc)}
+    quota_path = Path(sys.argv[3]) / "system_metrics" / "recording_quota.json"
+    if quota_path.is_file():
+        try:
+            quota = json.loads(quota_path.read_text())
+        except (ValueError, OSError) as exc:
+            quota = {"error": str(exc)}
 
 print(json.dumps({
     "running": sys.argv[1] == "true",
@@ -106,6 +126,8 @@ print(json.dumps({
     "log_path": sys.argv[7],
     "metrics_dir": sys.argv[8] or None,
     "metrics_running": sys.argv[9] == "true",
+    "recording_integrity": integrity,
+    "recording_stop_reason": quota,
 }, ensure_ascii=False))
 PY
 }
@@ -192,7 +214,6 @@ PY
 }
 
 start_quota_monitor() {
-  [ "${MAX_SESSION_GIB}" != "0" ] || return 0
   local recorder_pid="$1" limit_bytes
   mkdir -p "${METRICS_DIR}"
   limit_bytes="$(python3 - "${MAX_SESSION_GIB}" <<'PY'
@@ -200,11 +221,12 @@ import sys
 print(int(float(sys.argv[1]) * 1024 ** 3))
 PY
 )"
-  python3 - "${recorder_pid}" "${BAG_DIR}" "${limit_bytes}" "${METRICS_DIR}/recording_quota.json" <<'PY' \
+  python3 - "${recorder_pid}" "${BAG_DIR}" "${limit_bytes}" "${METRICS_DIR}/recording_quota.json" "${MIN_FREE_GB}" <<'PY' \
     >"${METRICS_DIR}/quota-monitor.log" 2>&1 &
 import json
 import os
 import signal
+import shutil
 import sys
 import time
 
@@ -212,6 +234,7 @@ pid = int(sys.argv[1])
 bag_dir = sys.argv[2]
 limit = int(sys.argv[3])
 report = sys.argv[4]
+min_free_bytes = int(float(sys.argv[5]) * 1024 ** 3)
 
 def size_bytes():
     total = 0
@@ -228,11 +251,15 @@ while True:
         os.kill(pid, 0)
     except ProcessLookupError:
         break
-    used = size_bytes()
-    if used >= limit:
+    used = size_bytes() if limit else None
+    free_bytes = shutil.disk_usage(bag_dir).free
+    if (limit and used >= limit) or free_bytes < min_free_bytes:
         payload = {
             "schema": "roamerx.navigation-recording-quota.v1",
             "exceeded": True,
+            "reason": "disk_low" if free_bytes < min_free_bytes else "session_limit",
+            "free_bytes": free_bytes,
+            "min_free_bytes": min_free_bytes,
             "limit_bytes": limit,
             "observed_bytes": used,
             "stopped_at_unix": round(time.time(), 3),
@@ -375,6 +402,9 @@ start_recording() {
     /fix
     /rtk_pvh
     /rtk/ntrip_status
+    # Source headers use different clock domains; retain their measured mapping
+    # even when no camera extrinsic file is installed.
+    /navigation/clock_mapping
     /odom/lio_odom
     /odom/localization_odom
     /slam_odom
@@ -398,6 +428,9 @@ start_recording() {
 
   # Only mcap reads this file; passing it with -s sqlite3 makes rosbag2 abort.
   local -a storage_args=(-s "${ROSBAG_STORAGE}")
+  if [ "${ROSBAG_MAX_BAG_SIZE_BYTES}" -gt 0 ] 2>/dev/null; then
+    storage_args+=(--max-bag-size "${ROSBAG_MAX_BAG_SIZE_BYTES}")
+  fi
   if [ "${ROSBAG_STORAGE}" = "mcap" ]; then
     if [ -f "${ROSBAG_STORAGE_CONF}" ]; then
       storage_args+=(--storage-config-file "${ROSBAG_STORAGE_CONF}")
@@ -408,10 +441,24 @@ start_recording() {
     fi
   fi
 
+  # Discover every sensor stream, not unrelated action/debug topics whose
+  # vendor message support may be absent. Raw images supersede transports.
+  local -a selection_args=("${topics[@]}")
+  if [ "${ROSBAG_RECORD_ALL}" = "1" ]; then
+    local explicit_topics_pattern
+    explicit_topics_pattern="$(IFS='|'; printf '%s' "${topics[*]}")"
+    selection_args=(--regex "^(${explicit_topics_pattern})$|^/(camera|front_camera|imu|odom|odometry|gnss|rtk|gps|slam|body_imu_navigation|lio_odometry|localization)(/|$)|^/(uni_heading|uni_best_nav|sensor_health|localization_info|status|laser_scan|laser_scan_raw)$")
+    local exclude_pattern='/(compressed|compressedDepth|theora)(/|$)|/_action/'
+    if [ "${ROSBAG_KEEP_REDUNDANT_CAMERA:-0}" != "1" ]; then
+      # 去掉 4 路离线可重建/冗余的 D435i 大流量话题（省磁盘与内存）
+      exclude_pattern="${exclude_pattern}|^/camera/(depth/color/points|infra1/image_rect_raw|infra2/image_rect_raw|depth/image_rect_raw)$"
+    fi
+    selection_args+=(--exclude "${exclude_pattern}")
+  fi
   setsid ros2 bag record \
     "${storage_args[@]}" \
     -o "${bag_dir}" \
-    "${topics[@]}" \
+    "${selection_args[@]}" \
     >"${LOG_FILE}" 2>&1 < /dev/null &
   local pid=$!
   printf '%s\n' "${pid}" >"${PID_FILE}"
@@ -451,6 +498,21 @@ stop_recording() {
     if kill -0 "${pid}" 2>/dev/null; then
       echo "WARNING: recorder ignored SIGINT for 30s; SIGTERM may truncate ${BAG_DIR}" >&2
       kill -TERM -- "-${pid}" 2>/dev/null || true
+    fi
+  fi
+  # Do not claim a clean recording until rosbag has flushed metadata and exited.
+  if is_running; then
+    echo "ERROR: recorder is still stopping; retain PID for the next status/stop" >&2
+    return 1
+  fi
+  if [ -n "${BAG_DIR}" ] && [ -f "${BAG_DIR}/metadata.yaml" ]; then
+    set +u
+    source /opt/ros/humble/setup.bash
+    source "${PROJECT_DIR}/install/setup.bash"
+    set -u
+    if ! python3 "${RECORDING_MANIFEST_TOOL}" "${BAG_DIR}" >>"${LOG_FILE}" 2>&1; then
+      echo "ERROR: recording integrity report failed; see ${LOG_FILE}" >&2
+      return 1
     fi
   fi
   stop_pid_file "${QUOTA_PID_FILE}" TERM

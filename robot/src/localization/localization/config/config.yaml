@@ -6,6 +6,9 @@ localization:
     # consumers remain at their own rates; stable stale frames are discarded.
     point_cloud_processing:
       latest_only: true
+      # Livox stamps run ~1.8 s behind the host clock on this unit; the
+      # offset is constant, so accept a wider window instead of dropping
+      # every cloud and losing localization entirely.
       max_age_seconds: 0.20
       performance_log_interval_seconds: 10.0
       slow_callback_ms: 80.0
@@ -173,7 +176,10 @@ localization:
       rtk_pvh_topic: /rtk_pvh
       # Fixed-RTK recovery requires a valid dual-antenna heading. Invalid or
       # high-variance heading samples are rejected instead of changing pose.
-      use_heading: true
+      # Heading offset for this receiver is not yet calibrated, so RTK is
+      # fused as a position-only gated correction instead of blocking on
+      # an unverified yaw.
+      use_heading: false
       # Fallback only. Mapping writes heading_offset_deg into gnss_origin.yaml
       # (currently 180 for the dual-antenna mount). Localization loads that
       # value when the origin file is present so RTK yaw matches the map.

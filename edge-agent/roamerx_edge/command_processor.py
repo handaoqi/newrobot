@@ -1821,7 +1821,11 @@ class CommandProcessor:
         if envelope.message_type == "charge.start":
             result_payload = self.charge_control_adapter.start()
         elif envelope.message_type == "charge.stop":
-            result_payload = self.charge_control_adapter.stop()
+            _pl = envelope.payload if isinstance(envelope.payload, dict) else {}
+            _rn = _pl.get("restore_normal")
+            if _rn is not None:
+                _rn = bool(_rn)
+            result_payload = self.charge_control_adapter.stop(restore_normal=_rn)
         else:
             raise ProtocolError("UNSUPPORTED_COMMAND", envelope.message_type)
         return build_result(envelope, status="succeeded", result=result_payload, started_at=started_at)
@@ -1871,6 +1875,10 @@ class CommandProcessor:
             result_payload = self.mapping_adapter.save_mapping(command)
         elif envelope.message_type == "mapping.cancel":
             result_payload = self.mapping_adapter.cancel_mapping(command)
+        elif envelope.message_type == "mapping.rosbag_start":
+            result_payload = self.mapping_adapter.rosbag_start(command)
+        elif envelope.message_type == "mapping.rosbag_stop":
+            result_payload = self.mapping_adapter.rosbag_stop(command)
         elif envelope.message_type == "mapping.status":
             result_payload = self.mapping_adapter.status()
         elif envelope.message_type == "mapping.scene_semantics":

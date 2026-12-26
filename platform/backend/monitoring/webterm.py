@@ -83,6 +83,10 @@ async def copy_input(process: PtyProcess, websocket) -> None:
         if message.get("type") == "resize":
             process.setwinsize(*terminal_size(message))
         elif message.get("type") == "keepalive":
+            websocket.webterm_heartbeat_at = time.monotonic()
+            visibility = message.get("visibility")
+            if visibility in {"visible", "hidden"}:
+                websocket.webterm_visibility = visibility
             await websocket.send(json.dumps({"type": "keepalive"}))
         elif message.get("type") == "input" and isinstance(message.get("data"), str):
             data = memoryview(message["data"].encode("utf-8"))
@@ -115,18 +119,21 @@ async def terminal_connection(websocket, path: str) -> None:
         message = json.loads(await asyncio.wait_for(websocket.recv(), timeout=10))
         if message.get("type") != "auth":
             raise PermissionError("请先登录平台")
-        target = await asyncio.to_thread(
-            authorize_terminal, str(message.get("token", "")), message.get("robot_id"),
-        )
+        token = str(message.get("token", ""))
+        target = await asyncio.to_thread(authorize_terminal, token, message.get("robot_id"))
+        persistent_session = uuid.UUID(str(message.get("session_id") or uuid.uuid4())).hex
         source = browser_source(websocket)
         process = PtyProcess.spawn(
-            target.command,
+            target.session_command(persistent_session, token),
             dimensions=terminal_size(message),
             env={**os.environ, "TERM": "xterm-256color", **source},
         )
         os.set_blocking(process.fd, False)
-        LOGGER.info("Web terminal opened session=%s robot=%s source_ip=%s", session_id, target.robot_code, source["ROAMERX_WEBTERM_SOURCE_IP"])
-        await websocket.send(json.dumps({"type": "ready", "robot_code": target.robot_code}))
+        LOGGER.info("Web terminal opened session=%s persistent_session=%s robot=%s source_ip=%s",
+                    session_id, persistent_session, target.robot_code, source["ROAMERX_WEBTERM_SOURCE_IP"])
+        await websocket.send(json.dumps({
+            "type": "ready", "robot_code": target.robot_code, "session_id": persistent_session,
+        }))
         tasks = [
             asyncio.create_task(copy_output(process, websocket)),
             asyncio.create_task(copy_input(process, websocket)),
@@ -165,8 +172,13 @@ async def terminal_connection(websocket, path: str) -> None:
             await asyncio.to_thread(process.close, force=True)
             LOGGER.info(
                 "Web terminal closed session=%s robot=%s cause=%s duration_seconds=%.1f "
-                "websocket_code=%s websocket_reason=%r transport=%r ssh_exit=%s ssh_signal=%s",
+                "websocket_code=%s websocket_reason=%r transport=%r ssh_exit=%s ssh_signal=%s "
+                "heartbeat_age_seconds=%s browser_visibility=%s ping_latency_seconds=%s",
                 session_id, target.robot_code, end_reason, time.monotonic() - started,
                 websocket.close_code, websocket.close_reason, close_details,
                 process.exitstatus, process.signalstatus,
+                round(time.monotonic() - websocket.webterm_heartbeat_at, 1)
+                if hasattr(websocket, "webterm_heartbeat_at") else None,
+                getattr(websocket, "webterm_visibility", "unknown"),
+                getattr(websocket, "latency", None),
             )

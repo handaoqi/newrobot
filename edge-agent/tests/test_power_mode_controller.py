@@ -201,12 +201,13 @@ def test_cooling_does_not_switch_nx_power_profile(tmp_path):
     assert not any("nvpmodel" in " ".join(command) for command in commands)
 
 
-def test_full_charge_stops_charger_and_restores_normal(tmp_path):
+def test_full_charge_stops_charger_and_keeps_cooling_standby(tmp_path):
     config = PowerModeConfig(
         state_path=str(tmp_path / "power-mode.json"),
         cooling_marker_path=str(tmp_path / "cooling"),
     )
     controller = PowerModeController(config, runner=lambda *_args: result())
+    controller._update(mode="cooling_standby", transition_state="ready")
     controller.set_auto_charge_enabled(True)
     adapter = ChargeControlAdapter(
         ChargeControlConfig(full_battery_percent=95, full_confirmation_samples=3),
@@ -216,16 +217,45 @@ def test_full_charge_stops_charger_and_restores_normal(tmp_path):
     adapter._return_legacy_and_restore_arc = lambda: calls.append("stop")
     controller.restore_normal = lambda: calls.append("normal")
     adapter.start_motion_control = lambda: calls.append("motion") or {"motion_control": "running"}
+    adapter._audit = lambda *_args, **_kwargs: None
 
     sample = {"available": True, "percent": 95, "charger_controller_active": True}
-    for _ in range(3):
+    for _ in range(2):
         adapter.observe_power(sample)
-    for _ in range(50):
-        if calls == ["stop", "normal", "motion"]:
-            break
-        time.sleep(0.01)
+    assert calls == []
+    adapter.observe_power(sample)
+    assert adapter._completion_thread is not None
+    adapter._completion_thread.join(timeout=1)
+
+    assert not adapter._completion_thread.is_alive()
+    assert calls == ["stop"]
+    state = controller.snapshot()
+    assert state["mode"] == "cooling_standby"
+    assert state["auto_charge_enabled"] is False
+    assert state["charge_stage"] == "idle"
+
+
+def test_manual_charge_stop_still_restores_normal_and_motion_control(tmp_path):
+    config = PowerModeConfig(
+        state_path=str(tmp_path / "power-mode.json"),
+        cooling_marker_path=str(tmp_path / "cooling"),
+    )
+    controller = PowerModeController(config, runner=lambda *_args: result())
+    controller._update(mode="cooling_standby", transition_state="ready")
+    controller.set_auto_charge_enabled(True)
+    adapter = ChargeControlAdapter(ChargeControlConfig(), controller)
+    calls = []
+    adapter._return_legacy_and_restore_arc = lambda: calls.append("stop") or {}
+    controller.restore_normal = lambda: calls.append("normal") or {"mode": "normal"}
+    adapter.start_motion_control = lambda: calls.append("motion") or {"motion_control": "running"}
+    adapter._audit = lambda *_args, **_kwargs: None
+
+    response = adapter.stop()
 
     assert calls == ["stop", "normal", "motion"]
+    assert response["power_mode"]["mode"] == "normal"
+    assert response["motion"]["motion_control"] == "running"
+    assert controller.snapshot()["auto_charge_enabled"] is False
 
 
 def test_thermal_recovery_retries_charge_once_after_delay(monkeypatch):

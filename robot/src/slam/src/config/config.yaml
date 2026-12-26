@@ -185,6 +185,6 @@
       max_grid_cells: 200000000
       # Retain sparse structure when nearby 5cm cells support each other, but
       # reject isolated returns. Crop far returns around the driven trajectory.
-      min_points_per_cell: 3
+      min_points_per_cell: 6
       support_radius_cells: 1
       projection_padding_m: 25.0

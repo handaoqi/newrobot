@@ -41,7 +41,12 @@ def make_adapter(tmp_path, **overrides):
     )
     config = MappingConfig(map_dir=str(tmp_path), **overrides)
     media = SimpleNamespace(robot_id="test-dog")
-    return MappingAdapter(config, media)
+    adapter = MappingAdapter(config, media)
+    # Mapping records by default; unit tests must not invoke the real recorder.
+    adapter._rosbag_command = lambda action, label="": {
+        "running": action == "start", "bag_dir": str(tmp_path / "test-bag"),
+    }
+    return adapter
 
 
 def test_scan_context_validation_output_is_structured_for_manual_threshold_review():

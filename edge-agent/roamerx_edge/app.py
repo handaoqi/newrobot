@@ -551,6 +551,8 @@ class EdgeAgentApplication:
                     "mapping.start",
                     "mapping.save",
                     "mapping.cancel",
+                    "mapping.rosbag_start",
+                    "mapping.rosbag_stop",
                     "mapping.status",
                     "nav.status",
                     "nav.start",
@@ -1149,6 +1151,14 @@ class EdgeAgentApplication:
                 },
             }
         )
+        try:
+            self.obstacle_evidence.schedule({
+                "event_id": episode_id,
+                "task_execution_id": execution_id or None,
+                "sequence_id": episode_id,
+            })
+        except Exception:
+            LOGGER.exception("failed to schedule low-battery scene snapshot event_id=%s", episode_id)
 
     def _publish_start_result(self, command_id: str, status: str, result: dict, code: str, message: str) -> None:
         context = self.task_executor.context

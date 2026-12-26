@@ -53,7 +53,8 @@ stdbuf -oL -eL "$MAPPING_BIN" --ros-args \
   -p storage.data_path:="$OUTPUT_ROOT" \
   -p mapping.acc_cov:="$ACC_COV" \
   -p mapping.gyr_cov:="$GYR_COV" \
-  -p odom_guard.enable:=true \
+  -p odom_guard.enable:=false \
+  -p ground_filter.enable:=false \
   >"$LOG_FILE" 2>&1 &
 MAPPING_PID=$!
 
@@ -75,14 +76,14 @@ if [[ "$BAG_SECONDS" != "0" ]]; then
   WALL_SECONDS=$(awk -v duration="$BAG_SECONDS" -v rate="$RATE" 'BEGIN { printf "%d", duration / rate + 8 }')
   timeout --signal=INT --kill-after=10 "${WALL_SECONDS}s" \
     ros2 bag play "$BAG_DIR" --rate "$RATE" --disable-keyboard-controls \
-      --topics /front_lidar /front_lidar/imu /odom/mc_odom || PLAY_STATUS=$?
+      --topics /front_lidar /front_lidar/imu || PLAY_STATUS=$?
   if [[ "$PLAY_STATUS" -ne 0 && "$PLAY_STATUS" -ne 124 ]]; then
     echo "Bag playback failed with status $PLAY_STATUS" >&2
     exit "$PLAY_STATUS"
   fi
 else
   ros2 bag play "$BAG_DIR" --rate "$RATE" --disable-keyboard-controls \
-    --topics /front_lidar /front_lidar/imu /odom/mc_odom
+    --topics /front_lidar /front_lidar/imu
 fi
 
 sleep 5

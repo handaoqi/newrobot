@@ -30,7 +30,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("action", choices=["start", "save", "stop", "restart", "status"])
     parser.add_argument("--config", default=os.environ.get("EDGE_CONFIG", DEFAULT_CONFIG))
     parser.add_argument("--map-name", default="")
-    parser.add_argument("--record-rosbag", action="store_true")
+    parser.add_argument("--record-rosbag", action="store_true", default=True)
+    parser.add_argument("--no-record-rosbag", action="store_false", dest="record_rosbag")
     parser.add_argument("--upload", action="store_true", help="package and upload after save (cloud path)")
     parser.add_argument(
         "--keep-slam",

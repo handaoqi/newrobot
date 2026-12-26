@@ -342,6 +342,10 @@ class AlertService:
         clip = None
         if media.get("snapshot_media_id"):
             snapshot = MediaAsset.objects.filter(media_id=media["snapshot_media_id"], robot=locked_robot).first()
+        if snapshot is None:
+            snapshot = MediaAsset.objects.filter(
+                robot=locked_robot, event_id=payload["event_id"], media_type="snapshot",
+            ).order_by("created_at").first()
         if media.get("clip_media_id"):
             clip = MediaAsset.objects.filter(media_id=media["clip_media_id"], robot=locked_robot).first()
         pose = payload.get("pose") or {}

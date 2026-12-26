@@ -23,6 +23,7 @@ from pathlib import Path
 
 import yaml
 from .visual_companion import VisualMappingCompanion
+from .sensor_group_monitor import SensorGroupMonitor
 
 LOGGER = logging.getLogger(__name__)
 
@@ -178,11 +179,12 @@ class MappingAdapter:
         self.media_client = media_client
         self.map_dir = Path(config.map_dir).expanduser()
         self._visual_companion = VisualMappingCompanion(self.map_dir)
+        self._sensor_monitor = SensorGroupMonitor()
         self.session: MappingSession | None = None
         self._slam_process: subprocess.Popen | None = None
         self._slam_log_handle = None
         self._slam_log_path: Path | None = None
-        self._record_rosbag = False
+        self._record_rosbag = True
         self._rosbag_dir: str | None = None
         self._origin_payload_provider = None
         self._scene_scope = "indoor"
@@ -1191,6 +1193,18 @@ class MappingAdapter:
         result.update(self.status())
         return result
 
+    def rosbag_start(self, command: dict) -> dict:
+        if self._any_slam_process_alive:
+            raise ProtocolError("MAPPING_ALREADY_ACTIVE", "SLAM is active; stop mapping first")
+        label = normalize_text(command.get("map_name") or command.get("label"), "rosbag")
+        self._record_rosbag = True
+        self._start_rosbag(label)
+        return self.status()
+
+    def rosbag_stop(self, command: dict) -> dict:
+        self._stop_rosbag()
+        return self.status()
+
     def status(self) -> dict:
         process_alive = self._any_slam_process_alive
         origin = self._origin_monitor.status()
@@ -1255,6 +1269,7 @@ class MappingAdapter:
                 "optimization": optimization,
                 "post_save_validation": post_save_validation,
                 "rosbag": rosbag,
+                "sensor_groups": self._sensor_monitor.snapshot(origin),
                 "origin": origin,
                 "global_enu": global_enu,
                 "origin_status": origin.get("origin_status", "idle"),
@@ -1315,6 +1330,7 @@ class MappingAdapter:
             "optimization": optimization,
             "post_save_validation": post_save_validation,
             "rosbag": rosbag,
+            "sensor_groups": self._sensor_monitor.snapshot(origin),
             "origin": origin,
             "global_enu": global_enu,
             "origin_status": origin.get("origin_status", "idle"),
@@ -1445,7 +1461,7 @@ class MappingAdapter:
         self.session = None
         self._mapping_type = "indoor"
         self._scene_scope = "indoor"
-        self._record_rosbag = False
+        self._record_rosbag = True
         self._rosbag_dir = None
 
     def _restore_workflow_state(self) -> None:
@@ -1528,7 +1544,7 @@ class MappingAdapter:
         self._rosbag_dir = status.get("bag_dir") or self._rosbag_dir
 
     def _configure_mapping_recording(self, command: dict, label: str) -> None:
-        """Apply the recording checkbox and start the fixed diagnostic bag.
+        """Apply an explicit opt-out, otherwise record all mapping sensors.
 
         The bag must cover the complete workflow, including outdoor RTK
         preparation/origin locking and SLAM warmup. Repeated workflow commands
@@ -1881,6 +1897,8 @@ class MappingAdapter:
         if result.returncode != 0:
             message = (result.stderr or result.stdout or "LiDAR/IMU startup failed").strip()
             raise ProtocolError("MAPPING_SENSOR_NOT_READY", message)
+        if result.stderr.strip():
+            LOGGER.warning("Mapping sensor preparation: %s", result.stderr.strip())
 
     def _echo_topic_once(self, topic: str, timeout_seconds: int = 4) -> dict:
         command = self._shell_prefix() + f"ros2 topic echo --once {topic}"
@@ -2083,9 +2101,12 @@ class MappingAdapter:
             candidates.append(entry)
         if not candidates:
             return None
+        now = time.time()
         capturing = [
             entry for entry in candidates
             if bool(self._read_save_progress(entry).get("mapping_capture_enabled"))
+            and str(self._read_save_progress(entry).get("stage") or "") not in {"completed", "failed", "cancelled"}
+            and (now - self._latest_file_mtime(entry)) <= 10.0
         ]
         return max(capturing or candidates, key=self._latest_file_mtime)
 

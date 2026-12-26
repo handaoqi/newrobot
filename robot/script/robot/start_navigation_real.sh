@@ -629,6 +629,10 @@ case "${MODE}" in
     manage_execution_lifecycle activate
     ;;
   deactivate-execution)
+    if ! is_navigation_running; then
+      echo "Navigation execution is not running; nothing to deactivate."
+      exit 0
+    fi
     manage_execution_lifecycle deactivate
     ;;
   stop)

@@ -3838,7 +3838,7 @@ class RobotMappingStartView(RobotMappingCommandView):
             "map_name": map_name,
             "route_hint": request.data.get("route_hint", ""),
             "operator_note": request.data.get("operator_note", ""),
-            "record_rosbag": bool(request.data.get("record_rosbag", False)),
+            "record_rosbag": bool(request.data.get("record_rosbag", True)),
             "scene_scope": scene_scope,
             "mapping_type": mapping_type,
         }
@@ -3878,7 +3878,7 @@ class RobotMappingOriginStartView(RobotMappingCommandView):
             "mapping_type": "outdoor",
             "scene_scope": scene_scope,
             "mapping_session_id": request.data.get("mapping_session_id", ""),
-            "record_rosbag": bool(request.data.get("record_rosbag", False)),
+            "record_rosbag": bool(request.data.get("record_rosbag", True)),
             "prepare_only": bool(request.data.get("prepare_only", False)),
         }
 
@@ -3929,7 +3929,7 @@ class RobotMappingSlamStartView(RobotMappingCommandView):
         return {
             "map_name": request.data.get("map_name") or f"{robot.name} 现场地图",
             "route_hint": request.data.get("route_hint", ""),
-            "record_rosbag": bool(request.data.get("record_rosbag", False)),
+            "record_rosbag": bool(request.data.get("record_rosbag", True)),
             "mapping_type": mapping_type,
             "scene_scope": scene_scope,
             "mapping_session_id": request.data.get("mapping_session_id", ""),

@@ -6,6 +6,7 @@ import sys
 
 from django.conf import settings
 from django.db import close_old_connections
+from django.utils.crypto import salted_hmac
 from rest_framework.authtoken.models import Token
 
 from monitoring.models import Robot
@@ -36,12 +37,39 @@ class TerminalTarget:
         return [
             "ssh", "-tt", "-p", str(self.port),
             "-o", "ConnectTimeout=10",
-            "-o", "ServerAliveInterval=30",
-            "-o", "ServerAliveCountMax=3",
+            # Keep the SSH transport alive across idle periods and tolerate
+            # brief half-open blips on the 5G link / reverse tunnel. A shorter
+            # interval keeps carrier NAT mappings warm; six misses still give
+            # the same ~90s detection window as before.
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=6",
+            "-o", "TCPKeepAlive=yes",
             "-o", "StrictHostKeyChecking=accept-new",
             *proxy,
             "-l", self.username, "--", self.host,
         ]
+
+    def session_command(self, session_id: str, token: str) -> list[str]:
+        name = salted_hmac(
+            "monitoring.webterm.session",
+            f"{token}:{self.robot_id}:{session_id}",
+            algorithm="sha256",
+        ).hexdigest()
+        tmux = ["tmux", "-u", "-L", f"roamerx-webterm-{name[:32]}"]
+        prepare = [*tmux,
+            "start-server", ";",
+            "set-option", "-g", "status", "off", ";",
+            "set-option", "-g", "mouse", "on", ";",
+            "set-option", "-g", "history-limit", "10000", ";",
+            # Keep xterm's native scrollbar while tmux retains remote history.
+            # xterm.js does not retain lines scrolled out by CSI S (indn).
+            "set-option", "-s", "terminal-overrides", "xterm*:smcup@:rmcup@:indn@", ";",
+            "if-shell", "-F", "#{session_name}", "", "new-session -d -s terminal", ";",
+            # Rebuild browser scrollback before attaching and redrawing the screen.
+            "capture-pane", "-p", "-e", "-S", "-10000", "-t", "terminal",
+        ]
+        attach = ["exec", *tmux, "attach-session", "-t", "terminal"]
+        return [*self.command, f"{shlex.join(prepare)} && {shlex.join(attach)}"]
 
 
 def terminal_target(robot: Robot) -> TerminalTarget:
