@@ -1071,6 +1071,7 @@ class RobotCommandView(APIView):
         "person_follow_status": "teleop.person_follow_status",
         "charge_start": "charge.start",
         "charge_stop": "charge.stop",
+        "power_mode": "power.mode",
         "motion_start": "motion.start",
         "motion_stop": "motion.stop",
         "audio_volume": "audio.volume",
@@ -1097,13 +1098,18 @@ class RobotCommandView(APIView):
                     {"detail": "机器狗 Edge Agent 当前离线，无法远程控制。"},
                     status=status.HTTP_409_CONFLICT,
                 )
-            command = CommandService.create_robot_command(
-                robot=robot,
-                command_type=command_type,
-                payload=payload,
-                operator=request.user if request.user.is_authenticated else None,
-                expiry_seconds=180 if action == "skill" else (30 if action in {"charge_start", "charge_stop", "motion_start", "motion_stop"} else 10),
-            )
+            with transaction.atomic():
+                if action == "power_mode" and payload["mode"] == "cooling_standby":
+                    Robot.objects.select_for_update().get(pk=robot.pk)
+                    for session in PatrolLoopSession.objects.filter(robot=robot, state__in=PatrolLoopSession.ACTIVE_STATES):
+                        PatrolLoopService.stop(session, operator=request.user)
+                command = CommandService.create_robot_command(
+                    robot=robot,
+                    command_type=command_type,
+                    payload=payload,
+                    operator=request.user if request.user.is_authenticated else None,
+                    expiry_seconds=180 if action == "skill" else (30 if action in {"charge_start", "charge_stop", "motion_start", "motion_stop", "power_mode"} else 10),
+                )
             return Response(RemoteCommandSerializer(command).data, status=status.HTTP_202_ACCEPTED)
 
         command = RobotCommand.objects.create(

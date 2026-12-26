@@ -45,6 +45,7 @@ COMMAND_TYPES = {
     "sensor.restart",
     "charge.start",
     "charge.stop",
+    "power.mode",
     "motion.start",
     "motion.stop",
     "audio.volume",

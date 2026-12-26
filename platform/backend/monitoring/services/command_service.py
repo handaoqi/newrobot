@@ -416,6 +416,14 @@ class CommandService:
     def _ensure_battery_allows(cls, robot: Robot, command_type: str, *, allow_docking: bool = False) -> None:
         """Reject only a new non-docking patrol when the battery is critically low."""
         latest = getattr(robot, "latest_status", None)
+        if command_type == "task.start":
+            mode = ((latest.raw_payload if latest else {}) or {}).get("power_mode") or {}
+            pending = RemoteCommand.objects.filter(
+                robot=robot, command_type="power.mode",
+                status__in=["created", "published", "accepted", "executing"],
+            ).order_by("-issued_at").first()
+            if mode.get("mode") == "cooling_standby" or mode.get("transition_state") in {"entering", "restoring"} or (pending and pending.payload.get("mode") == "cooling_standby"):
+                raise PermissionDenied("请先切换到正常工作模式，再启动任务。")
         percent = None
         if latest and latest.power_available and latest.battery_percent is not None:
             percent = int(latest.battery_percent)

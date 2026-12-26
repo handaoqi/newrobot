@@ -165,6 +165,8 @@ def test_normal_mode_reports_every_required_service_as_running(tmp_path):
     )
 
     def runner(command, _timeout):
+        if command == ["systemctl", "is-active", config.standby_audio_service]:
+            return result(returncode=1)
         if command[0] in {"systemctl", "pgrep"}:
             return result()
         if command[0] == "ssh":
@@ -178,7 +180,7 @@ def test_normal_mode_reports_every_required_service_as_running(tmp_path):
     controller = PowerModeController(config, runner=runner)
     services = controller.refresh_service_status({"charger_controller_active": True})["services"]
 
-    assert len(services) == 26
+    assert len(services) == 27
     assert all(service["matches_mode"] for service in services.values())
 
 
@@ -219,7 +221,10 @@ def test_full_charge_stops_charger_and_keeps_cooling_standby(tmp_path):
     adapter.start_motion_control = lambda: calls.append("motion") or {"motion_control": "running"}
     adapter._audit = lambda *_args, **_kwargs: None
 
-    sample = {"available": True, "percent": 95, "charger_controller_active": True}
+    sample = {"available": True, "percent": 96, "charger_controller_active": True}
+    for _ in range(3):
+        adapter.observe_power({**sample, "percent": 95})
+    assert calls == []
     for _ in range(2):
         adapter.observe_power(sample)
     assert calls == []
@@ -235,7 +240,7 @@ def test_full_charge_stops_charger_and_keeps_cooling_standby(tmp_path):
     assert state["charge_stage"] == "idle"
 
 
-def test_manual_charge_stop_still_restores_normal_and_motion_control(tmp_path):
+def test_manual_charge_stop_requires_explicit_normal_mode(tmp_path):
     config = PowerModeConfig(
         state_path=str(tmp_path / "power-mode.json"),
         cooling_marker_path=str(tmp_path / "cooling"),
@@ -252,10 +257,12 @@ def test_manual_charge_stop_still_restores_normal_and_motion_control(tmp_path):
 
     response = adapter.stop()
 
-    assert calls == ["stop", "normal", "motion"]
-    assert response["power_mode"]["mode"] == "normal"
-    assert response["motion"]["motion_control"] == "running"
+    assert calls == ["stop"]
+    assert response["power_mode"]["mode"] == "cooling_standby"
+    assert response["motion"]["skipped"] is True
     assert controller.snapshot()["auto_charge_enabled"] is False
+    adapter.set_work_mode("normal")
+    assert calls == ["stop", "normal"]
 
 
 def test_thermal_recovery_retries_charge_once_after_delay(monkeypatch):
@@ -387,6 +394,9 @@ def test_manual_disconnect_pauses_low_battery_alert():
         def restore_normal(self):
             return {"mode": "normal"}
 
+        def enter_cooling(self):
+            return {"mode": "cooling_standby"}
+
     adapter = ChargeControlAdapter(
         ChargeControlConfig(
             low_battery_start_percent=20,
@@ -395,7 +405,7 @@ def test_manual_disconnect_pauses_low_battery_alert():
         ),
         FakePowerMode(),
     )
-    adapter._stop_remote = lambda: {"disconnect_requested": True}
+    adapter._return_legacy_and_restore_arc = lambda: {"disconnect_requested": True}
     adapter.start_motion_control = lambda: {"motion_control": "running"}
     adapter.stop()
 
@@ -584,4 +594,4 @@ def test_charge_commands_stop_and_restore_3588_runtime_eggs():
     assert commands[3][0] == "legacy_return"
     assert "roamerx-charge-pile-arbiter legacy-return" in restore
     assert "arc_platform" in restore
-    assert commands[4][0] == "motion_start"
+    assert len(commands) == 4

@@ -315,6 +315,9 @@ charge_control:
   low_battery_confirmation_samples: 2
   low_battery_start_cooldown_seconds: 60
   manual_disconnect_auto_charge_pause_seconds: 300
+  auto_charge_on_dock_enabled: false
+  auto_charge_on_dock_percent: 20
+  auto_charge_stand_up_after_full_charge: false
   cooling_stop_eggs: [push_image, spline_daemon, motion_control, dog_task, imu_daemon, ecal2ros, monitor, zenoh_route]
   normal_start_eggs: [arc_platform, monitor, time_sync, spline_daemon, motion_control, zenoh_route, dog_task, push_image, ecal2ros, imu_daemon]
   cooling_stop_services: [rkaiq_3A.service, rknn_server.service, lightdm.service]
@@ -324,6 +327,7 @@ power_mode:
   state_path: /home/dogrobot/runtime/nx-edge/data/edge-agent/power_mode.json
   cooling_marker_path: /home/dogrobot/runtime/nx-edge/data/edge-agent/cooling_standby
   monitoring_service: roamerx-bike-bot.service
+  standby_audio_service: roamerx-standby-audio.service
   navigation_script: /home/dogrobot/robot/script/robot/start_navigation_real.sh
   normal_start_timeout_seconds: 240
   always_on_services: [roamerx-dev-agent.service, roamerx-robot-mcp.service, roamerx-zenoh.service, roamerx-5g-share.service]

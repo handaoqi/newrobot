@@ -176,6 +176,18 @@ class CommandProcessor:
             ):
                 raise ProtocolError("COMMAND_EXPIRED", "command has expired")
             self._validate_expected_state(envelope)
+            if self.charge_control_adapter and envelope.message_type in {
+                "task.start", "task.resume", "task.resume_forward", "nav.start", "nav.restart",
+                "nav.recover", "nav.single_goal", "motion.start", "mapping.start",
+                "mapping.slam_start", "mapping.begin", "mapping.origin_start", "sensor.restart",
+                "camera.config", "realsense.config", "lidar.config",
+            }:
+                self._assert_normal_work_mode()
+            if envelope.message_type.startswith("teleop.") and envelope.message_type not in {
+                "teleop.passive", "teleop.move_stop", "teleop.takeover_exit", "teleop.person_follow_stop",
+                "teleop.person_follow_status", "teleop.skill_status", "teleop.skill_list", "teleop.skill_cancel",
+            }:
+                self._assert_normal_work_mode()
             prepared_task_start = envelope.message_type == "task.start"
             if prepared_task_start:
                 self._ensure_navigation_stack_for_task()
@@ -222,6 +234,7 @@ class CommandProcessor:
                 # as task.started/task.progress.  Previously it reused a
                 # completed task's stale version, causing progress events to be
                 # discarded by the center as out-of-order.
+                self._assert_normal_work_mode()
                 self.task_executor.prepare_task_start(envelope)
             ack = build_ack(
                 envelope,
@@ -316,6 +329,7 @@ class CommandProcessor:
                     },
                 )
                 try:
+                    self._assert_normal_work_mode()
                     self.task_executor.launch_prepared_task()
                 except Exception as exc:
                     navigation_failed_at = now_iso()
@@ -975,6 +989,8 @@ class CommandProcessor:
             return self._execute_realsense_capabilities(envelope, started_at)
         if envelope.message_type.startswith("charge."):
             return self._execute_charge(envelope, started_at)
+        if envelope.message_type == "power.mode":
+            return self._execute_power_mode(envelope, started_at)
         if envelope.message_type.startswith("motion."):
             return self._execute_motion_control(envelope, started_at)
         if envelope.message_type.startswith("audio."):
@@ -1821,14 +1837,50 @@ class CommandProcessor:
         if envelope.message_type == "charge.start":
             result_payload = self.charge_control_adapter.start()
         elif envelope.message_type == "charge.stop":
-            _pl = envelope.payload if isinstance(envelope.payload, dict) else {}
-            _rn = _pl.get("restore_normal")
-            if _rn is not None:
-                _rn = bool(_rn)
-            result_payload = self.charge_control_adapter.stop(restore_normal=_rn)
+            result_payload = self.charge_control_adapter.stop()
         else:
             raise ProtocolError("UNSUPPORTED_COMMAND", envelope.message_type)
         return build_result(envelope, status="succeeded", result=result_payload, started_at=started_at)
+
+    def _assert_normal_work_mode(self) -> None:
+        if not self.charge_control_adapter:
+            return
+        state = self.charge_control_adapter.power_mode.snapshot()
+        if self.charge_control_adapter.work_mode_changing or state.get("mode") == "cooling_standby" or state.get("transition_state") in {"entering", "restoring"}:
+            raise ProtocolError("POWER_MODE_STANDBY", "请先切换到正常工作模式")
+
+    def _prepare_power_standby(self) -> dict:
+        if (
+            self.charge_control_adapter.power_mode.snapshot().get("mode") == "cooling_standby"
+            and self.task_executor.context is None
+        ):
+            return {"robot_stopped": True, "already_standby": True}
+        if self.mapping_adapter and self.mapping_adapter.status().get("state") not in {
+            None, "", "idle", "cancelled", "exited", "completed", "failed",
+        }:
+            raise ProtocolError("MAPPING_ACTIVE", "请先结束建图，再进入省电待机")
+        if self.person_follow_controller:
+            self.person_follow_controller.stop()
+        context = self.task_executor.context
+        loop_id = str(getattr(context, "loop_session_id", "") or "") if context else ""
+        result = self.task_executor.force_exit(
+            context.task_execution_id if context else "",
+            reason_code="POWER_STANDBY", reason_message="操作员切换省电待机",
+        )
+        if loop_id:
+            result["loop_rosbag"] = self.task_executor.stop_loop_rosbag(loop_id)
+        if not result.get("robot_stopped"):
+            raise ProtocolError("ROBOT_NOT_STOPPED", "停车尚未确认，未进入省电待机", result)
+        return result
+
+    def _execute_power_mode(self, envelope: MessageEnvelope, started_at: str) -> dict:
+        if not self.charge_control_adapter:
+            raise ProtocolError("POWER_MODE_UNAVAILABLE", "work mode control is not configured")
+        command = envelope.payload.get("command") or {}
+        result = self.charge_control_adapter.set_work_mode(
+            command.get("mode"), prepare_standby=self._prepare_power_standby,
+        )
+        return build_result(envelope, status="succeeded", result=result, started_at=started_at)
 
     def _execute_motion_control(self, envelope: MessageEnvelope, started_at: str) -> dict:
         if not self.charge_control_adapter:

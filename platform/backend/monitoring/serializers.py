@@ -744,6 +744,12 @@ class RobotCommandCreateSerializer(serializers.Serializer):
     payload = serializers.DictField(required=False, default=dict)
 
     def validate(self, attrs):
+        if attrs["action"] == "power_mode":
+            payload = attrs.get("payload") or {}
+            if payload.get("mode") not in ("normal", "cooling_standby"):
+                raise serializers.ValidationError({"payload": "工作模式必须为 normal 或 cooling_standby"})
+            attrs["payload"] = {"mode": payload["mode"]}
+            return attrs
         if attrs["action"] == "audio_volume":
             payload = attrs.get("payload") or {}
             if str(payload.get("target") or "") not in {"speaker_3588", "speaker_nx"}:

@@ -278,16 +278,23 @@ def _queue_mapping_divergence_speech(robot: Robot, payload: dict):
 
 
 def _queue_low_battery_alert_speech(robot: Robot, payload: dict):
-    episode_id = str((payload.get("attributes") or {}).get("low_battery_episode_id") or payload.get("event_id") or "")
+    attributes = payload.get("attributes") or {}
+    episode_id = str(attributes.get("low_battery_episode_id") or payload.get("event_id") or "")
+    threshold = int(attributes.get("threshold_percent") or 20)
+    skill_key, template_name = {
+        10: ("low_battery_10", "低电量告警（低于10%）"),
+        6: ("low_battery_6", "低电量告警（低于6%）"),
+    }.get(threshold, ("low_battery_return_charge", "低电量停车告警"))
     duplicate_filter = {
         "robot": robot,
         "action": "play_audio",
         "payload__source": "low_battery_alert_speech",
         "payload__low_battery_episode_id": episode_id,
+        "payload__alert_skill": skill_key,
     }
     if RobotCommand.objects.filter(**duplicate_filter).exists():
         return None
-    template = resolve_alert_template("low_battery_return_charge", "低电量停车告警")
+    template = resolve_alert_template(skill_key, template_name)
     if not template:
         LOGGER.warning("low-battery alert speech skill is disabled or has no template robot=%s", robot.code)
         return None
@@ -314,13 +321,14 @@ def _queue_low_battery_alert_speech(robot: Robot, payload: dict):
             "audio_name": template.name,
             "text": template.text,
             "source": "low_battery_alert_speech",
-            "alert_skill": "low_battery_return_charge",
+            "alert_skill": skill_key,
             "dual_output": True,
             "allow_single_fallback": True,
             "priority": "critical",
             "content_type": "audio/mpeg",
             "tts_cache_hit": cache_hit,
             "low_battery_episode_id": episode_id,
+            "threshold_percent": threshold,
             "alert_event_id": payload.get("event_id", ""),
         },
     )

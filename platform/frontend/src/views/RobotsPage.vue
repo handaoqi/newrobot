@@ -1,12 +1,13 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { RefreshCw, Save } from '@lucide/vue'
+import { Power, RefreshCw, Save } from '@lucide/vue'
 import { cacheRobotImuSettings, refreshRobotImuCapabilities, refreshRobotLidarCapabilities, saveRobotLidarSettings } from '../services/api'
 
 import { fetchMapSummaries, fetchRobotCommand, fetchRobotDetail, fetchRobots, fetchRobotSessions, fetchRobotStatus, fetchRoutes, fetchTaskExecution, refreshRobotCameraCapabilities, refreshRobotRealsenseCapabilities, saveRobotCameraSettings, saveRobotRealsenseSettings, sendRobotCommand, startRobotChargingDock } from '../services/api'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
 import { resolveChargingStatus } from '../utils/chargingStatus.js'
+import { waitForWorkMode } from '../services/workModeControl.js'
 
 const router = useRouter()
 const robots = ref([])
@@ -24,6 +25,8 @@ const refreshing = ref(false)
 const refreshingRobotId = ref(null)
 const chargeTogglePending = ref(false)
 const modeAlignPending = ref(false)
+const modeTogglePending = ref(false)
+let controlVersion = 0
 const dockDialogOpen = ref(false)
 const dockRobot = ref(null)
 const dockMaps = ref([])
@@ -87,7 +90,13 @@ const powerMode = computed(() => status.value?.power_mode || null)
 const navigation = computed(() => status.value?.navigation || null)
 const sensors = computed(() => status.value?.sensors || {})
 const chargeControlMode = computed(() => (
-  powerMode.value?.mode === 'cooling_standby' ? 'stop' : 'start'
+  power.value?.charging || power.value?.charging_requested || powerMode.value?.auto_charge_enabled
+    || ['waiting_for_dock', 'starting_charge', 'waiting_current', 'charging', 'thermal_protection', 'stopping_charge'].includes(powerMode.value?.charge_stage)
+    ? 'stop' : 'start'
+))
+const powerControlPending = computed(() => (
+  Boolean(commandBusy.value) || chargeTogglePending.value || modeAlignPending.value || modeTogglePending.value
+  || ['entering', 'restoring'].includes(powerMode.value?.transition_state)
 ))
 const motionControlService = computed(() => {
   const services = powerMode.value?.services || {}
@@ -111,7 +120,7 @@ const chargeStageText = computed(() => ({
   waiting_current: '等待充电电流',
   charging: '正在充电',
   thermal_protection: '温度保护',
-  stopping_charge: '正在断开充电并恢复运控',
+  stopping_charge: '正在断开充电',
   error: '充电流程异常',
 })[powerMode.value?.charge_stage] || '状态未知')
 const activeTask = computed(() => (
@@ -146,7 +155,7 @@ const chargingEtaText = computed(() => {
   if (!power.value?.charging || power.value?.thermal_protection) return ''
   const percent = Number(power.value?.percent)
   if (!Number.isFinite(percent)) return '预计时间未知'
-  if (percent >= 95) return '已达到 95%'
+  if (percent > 95) return '已达到停充阈值'
   const samples = batterySamples.value
   if (samples.length < 2) return '充电速率采集中'
   const first = samples[0]
@@ -155,8 +164,8 @@ const chargingEtaText = computed(() => {
   const growth = latest.percent - first.percent
   if (elapsedMinutes < 1 || growth <= 0) return '充电速率采集中'
   const growthPerMinute = growth / elapsedMinutes
-  const remainingMinutes = Math.ceil((95 - percent) / growthPerMinute)
-  return `预计 ${Math.max(1, remainingMinutes)} 分钟到 95%（+${growthPerMinute.toFixed(2)}%/分钟）`
+  const remainingMinutes = Math.ceil((96 - percent) / growthPerMinute)
+  return `预计 ${Math.max(1, remainingMinutes)} 分钟到 95% 以上（+${growthPerMinute.toFixed(2)}%/分钟）`
 })
 
 const chargingEtaShortText = computed(() => chargingEtaText.value.replace(/\s*（.*$/, ''))
@@ -178,13 +187,13 @@ const batteryCurrentText = computed(() => {
 })
 
 const powerModeText = computed(() => {
-  if (powerMode.value?.mode === 'cooling_standby') return '冷却待机'
+  if (powerMode.value?.mode === 'cooling_standby') return '省电待机'
   if (powerMode.value?.mode === 'normal') return '正常工作'
   return '状态未知'
 })
 
 const powerModeStateText = computed(() => ({
-  entering: '正在进入冷却待机',
+  entering: '正在进入省电待机',
   restoring: '正在恢复所有服务',
   ready: '模式切换完成',
   error: '模式切换异常',
@@ -245,6 +254,9 @@ function recordBatterySample(powerSnapshot, sampledAt) {
 }
 
 async function chooseRobot(robotId) {
+  controlVersion += 1
+  chargeTogglePending.value = modeAlignPending.value = modeTogglePending.value = false
+  chargeCommandMessage.value = modeAlignMessage.value = ''
   if (String(selectedRobot.value?.id || '') !== String(robotId || '')) batterySamples.value = []
   selectedRobot.value = await fetchRobotDetail(robotId)
   cameraSettings.value = normalizeSettings(CAMERA_SETTINGS_DEFAULTS, selectedRobot.value?.camera_settings)
@@ -345,81 +357,66 @@ async function sendManagementCommand(action, payload = {}) {
 }
 
 async function toggleChargeControl() {
-  if (chargeTogglePending.value) return
+  if (powerControlPending.value) return
+  const version = controlVersion
+  const robotId = selectedRobot.value?.id
+  if (!robotId) return
   const action = chargeControlMode.value === 'start' ? 'charge_start' : 'charge_stop'
   const expectedChargeRequested = action === 'charge_start'
   chargeTogglePending.value = true
   chargeCommandMessage.value = ''
+  modeAlignMessage.value = ''
   try {
-    if (!await sendManagementCommand(action)) {
-      chargeCommandMessage.value = commandMessage.value
-      commandMessage.value = ''
-      return
-    }
-    commandMessage.value = ''
+    const command = await sendRobotCommand(robotId, { action, payload: {} })
+    if (version !== controlVersion) return
     chargeCommandMessage.value = action === 'charge_start'
       ? '正在上报充电准备状态并检查蓝牙、极片和正负极'
-      : '正在断开充电并恢复正常工作服务'
-    let latestState = null
-    for (let attempt = 0; attempt < 60; attempt += 1) {
-      await new Promise((resolve) => window.setTimeout(resolve, 2000))
-      latestState = await refreshChargeStatus()
-      const expectedMode = action === 'charge_start' ? 'cooling_standby' : 'normal'
-      if (
-        latestState?.power
-        && Boolean(latestState.power.charging_requested) === expectedChargeRequested
-        && latestState.powerMode?.mode === expectedMode
-        && latestState.powerMode?.transition_state === 'ready'
-      ) break
-    }
-    if (latestState?.power) {
-      chargeCommandMessage.value = latestState.powerMode?.transition_state === 'error'
-        ? `模式切换异常：${latestState.powerMode.last_error || '请检查设备日志'}`
-        : '充电与工作模式状态已刷新'
-    } else {
-      chargeCommandMessage.value = '状态刷新失败，请点击机器人卡片刷新按钮重试'
-    }
+      : '正在断开充电并保持省电待机'
+    const latest = await waitForWorkMode({
+      initialCommand: command,
+      fetchCommand: id => fetchRobotCommand(robotId, id),
+      fetchStatus: refreshChargeStatus,
+      expectedMode: action === 'charge_stop' ? 'cooling_standby' : undefined,
+      expectedChargeRequested,
+      isCurrent: () => version === controlVersion,
+    })
+    if (latest) chargeCommandMessage.value = action === 'charge_stop'
+      ? '充电已断开，保持省电待机'
+      : latest.powerMode.charge_stage === 'waiting_for_dock' ? '充电请求已接受，等待充电桩接触' : '充电状态已确认'
+  } catch (error) {
+    if (version === controlVersion) chargeCommandMessage.value = error.message || '充电控制失败'
   } finally {
-    chargeTogglePending.value = false
+    if (version === controlVersion) chargeTogglePending.value = false
+  }
+}
+
+async function setWorkMode(expectedMode, align = false) {
+  if (powerControlPending.value || !selectedRobot.value?.id) return
+  const robotId = selectedRobot.value.id
+  const version = controlVersion
+  const pending = align ? modeAlignPending : modeTogglePending
+  pending.value = true
+  modeAlignMessage.value = expectedMode === 'normal' ? '正在断开充电并恢复正常工作' : '正在停车并进入省电待机'
+  try {
+    const command = await sendRobotCommand(robotId, { action: 'power_mode', payload: { mode: expectedMode } })
+    const latest = await waitForWorkMode({
+      initialCommand: command,
+      fetchCommand: id => fetchRobotCommand(robotId, id),
+      fetchStatus: refreshChargeStatus,
+      expectedMode,
+      requireServices: align,
+      isCurrent: () => version === controlVersion,
+    })
+    if (latest) modeAlignMessage.value = expectedMode === 'normal' ? '正常工作模式已恢复' : '已进入省电待机'
+  } catch (error) {
+    if (version === controlVersion) modeAlignMessage.value = error.message || '工作模式切换失败'
+  } finally {
+    if (version === controlVersion) pending.value = false
   }
 }
 
 async function forceModeAlignment() {
-  if (modeAlignPending.value || !['cooling_standby', 'normal'].includes(powerMode.value?.mode)) return
-  const expectedMode = powerMode.value.mode
-  const action = expectedMode === 'cooling_standby' ? 'charge_start' : 'charge_stop'
-  modeAlignPending.value = true
-  modeAlignMessage.value = ''
-  try {
-    if (!await sendManagementCommand(action)) {
-      modeAlignMessage.value = commandMessage.value
-      commandMessage.value = ''
-      return
-    }
-    commandMessage.value = ''
-    modeAlignMessage.value = `正在强制对齐${powerModeText.value}模式服务`
-    let latestState = null
-    let aligned = false
-    for (let attempt = 0; attempt < 60; attempt += 1) {
-      await new Promise((resolve) => window.setTimeout(resolve, 2000))
-      latestState = await refreshChargeStatus()
-      const services = Object.values(latestState?.powerMode?.services || {})
-      aligned = latestState?.powerMode?.mode === expectedMode
-        && latestState.powerMode.transition_state === 'ready'
-        && services.length > 0
-        && services.every((service) => service.matches_mode)
-      if (aligned || latestState?.powerMode?.transition_state === 'error') break
-    }
-    if (aligned) {
-      modeAlignMessage.value = `${powerModeText.value}模式状态对齐完成`
-    } else if (latestState?.powerMode?.transition_state === 'error') {
-      modeAlignMessage.value = `状态对齐失败：${latestState.powerMode.last_error || '请检查设备日志'}`
-    } else {
-      modeAlignMessage.value = '状态对齐未完成，服务状态仍存在不一致'
-    }
-  } finally {
-    modeAlignPending.value = false
-  }
+  return setWorkMode(powerMode.value?.mode, true)
 }
 
 function queueSpeakerVolume(target, volume) {
@@ -804,6 +801,7 @@ onMounted(async () => {
 onBeforeUnmount(() => window.clearInterval(dockProgressTimer))
 
 onBeforeUnmount(() => {
+  controlVersion += 1
   if (chargeRefreshTimer) window.clearInterval(chargeRefreshTimer)
   Object.values(volumeDebounceTimers).forEach((timer) => window.clearTimeout(timer))
 })
@@ -881,7 +879,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 :class="[chargeControlMode === 'start' ? 'primary-btn' : 'ghost-btn', 'compact-command', { 'danger-command': chargeControlMode === 'stop' }]"
-                :disabled="Boolean(commandBusy) || chargeTogglePending || !power?.available"
+                :disabled="powerControlPending || !power?.available"
                 @click="toggleChargeControl"
               >{{ chargeTogglePending ? '状态刷新中' : chargeControlMode === 'start' ? '开始充电' : '断开充电' }}</button>
               <small v-if="chargeCommandMessage" class="charge-command-feedback">
@@ -920,6 +918,13 @@ onBeforeUnmount(() => {
             <strong>{{ powerModeText }}</strong>
             <span>工作模式</span>
             <small>{{ powerModeStateText }}</small>
+            <button
+              type="button"
+              class="primary-btn compact-command work-mode-button"
+              :disabled="powerControlPending || !['normal', 'cooling_standby'].includes(powerMode?.mode) || liveStatus?.connection_status !== 'online'"
+              @click="setWorkMode(powerMode.mode === 'normal' ? 'cooling_standby' : 'normal')"
+            ><Power :size="14" />{{ modeTogglePending ? '切换中' : powerMode?.mode === 'normal' ? '省电待机' : '正常工作' }}</button>
+            <small v-if="modeAlignMessage" role="status">{{ modeAlignMessage }}</small>
           </div>
         </div>
 
@@ -944,10 +949,10 @@ onBeforeUnmount(() => {
             <span>BMS 状态码 <b>{{ power?.error_code ?? '未知' }}</b></span>
             <span>工作模式 <b>{{ powerModeText }}</b></span>
             <span>模式状态 <b>{{ powerModeStateText }}</b></span>
-            <span>3588 运控 <b>{{ motionControlText }}（{{ motionControlService?.expected_active ? '正常模式应启动' : '冷却待机应停止' }}）</b></span>
+            <span>3588 运控 <b>{{ motionControlText }}（{{ motionControlService?.expected_active ? '正常模式应启动' : '省电待机应停止' }}）</b></span>
             <span>充电流程 <b>{{ chargeStageText }}</b></span>
             <span v-if="powerMode?.charge_stage_detail">充电条件 <b>{{ powerMode.charge_stage_detail }}</b></span>
-            <span>满电自动恢复 <b>{{ powerMode?.auto_charge_enabled ? '已启用' : '未启用' }}</b></span>
+            <span>充电管理 <b>{{ powerMode?.auto_charge_enabled ? '已启用' : '未启用' }}</b></span>
             <span v-if="powerMode?.last_warning">模式告警 <b>{{ powerMode.last_warning }}</b></span>
           </div>
           <div class="service-state-head">
@@ -959,7 +964,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="primary-btn compact-command service-align-button"
-                :disabled="modeAlignPending || Boolean(commandBusy) || !['cooling_standby', 'normal'].includes(powerMode?.mode)"
+                :disabled="powerControlPending || !['cooling_standby', 'normal'].includes(powerMode?.mode)"
                 @click="forceModeAlignment"
               >{{ modeAlignPending ? '状态对齐中' : '强制对齐' }}</button>
             </div>
@@ -1287,6 +1292,15 @@ onBeforeUnmount(() => {
 .sensor-parameter-fields input, .sensor-parameter-fields select { width: 100%; min-width: 0; box-sizing: border-box; }
 .sensor-settings-group .status-facts b, [data-testid="lidar-settings"] .status-facts b { overflow-wrap: anywhere; }
 .icon-command { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.work-mode-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; max-width: 100%; white-space: normal; }
+@media (max-width: 900px) {
+  :global(.dashboard-shell:has(.robot-management-grid)) { grid-template-columns: minmax(0, 1fr); }
+  :global(.main-layout:has(.robot-management-grid)), .page-section, .detail-panel, .list-panel { min-width: 0; }
+  .robot-management-grid { grid-template-columns: minmax(0, 1fr); min-width: 0; }
+}
+@media (max-width: 680px) {
+  .metrics-grid, .status-facts { grid-template-columns: minmax(0, 1fr); }
+}
 .imu-calibration-details { font-size: 12px; color: var(--muted); }
 .imu-calibration-details summary { cursor: pointer; margin-bottom: 10px; }
 [data-testid="body-imu-settings"] .detail-card-head { flex-wrap: wrap; }

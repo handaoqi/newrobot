@@ -77,6 +77,7 @@ class PowerModeController:
             )
             probes.append((key, name, ["systemctl", "is-active", unit], True))
         probes.extend((
+            ("standby_audio", "NX · 待机告警音频", ["systemctl", "is-active", self.config.standby_audio_service], cooling),
             ("detection_video", "NX · AI识别与视频", ["systemctl", "is-active", self.config.monitoring_service], not cooling),
             ("teleop_bridge", "NX · 遥控运动桥", ["systemctl", "is-active", self.config.teleop_bridge_service], True),
             ("lidar_imu", "NX · Livox LiDAR/IMU", ["pgrep", "-f", "[l]ivox_driver_node"], not cooling),
@@ -131,13 +132,16 @@ class PowerModeController:
 
     def reconcile_startup(self) -> dict:
         state = self.snapshot()
-        if state.get("mode") == "cooling_standby":
+        if state.get("mode") == "cooling_standby" or state.get("auto_charge_enabled") or state.get("charge_stage") not in {None, "idle"}:
+            with self._lock:
+                self._update(mode="cooling_standby")
             self._set_cooling_marker(True)
             self._run_optional(
                 ["sudo", "systemctl", "disable", "--now", self.config.monitoring_service],
                 20,
                 allowed_returncodes={0, 1},
             )
+            self._run_required(["sudo", "systemctl", "start", self.config.standby_audio_service], 20)
             self._stop_sensor_processes()
             self._stop_remote_cooling_services()
             with self._lock:
@@ -158,6 +162,7 @@ class PowerModeController:
             self._set_cooling_marker(True)
             passive_confirmed = self._request_motor_passive()
             self._run_required(["sudo", "systemctl", "disable", "--now", self.config.monitoring_service], 20)
+            self._run_required(["sudo", "systemctl", "start", self.config.standby_audio_service], 20)
             self._run_required([self.config.navigation_script, "full-stop"], 30)
             self._stop_sensor_processes()
             self._stop_remote_cooling_services()
@@ -178,14 +183,20 @@ class PowerModeController:
     def restore_normal(self) -> dict:
         with self._lock:
             self._update(mode="normal", transition_state="restoring", last_error="", last_warning="")
-        self._set_cooling_marker(False)
-        self._run_required(["sudo", "systemctl", "enable", self.config.monitoring_service], 20)
-        return self._start_normal_services()
+        try:
+            self._set_cooling_marker(False)
+            self._run_required(["sudo", "systemctl", "enable", self.config.monitoring_service], 20)
+            return self._start_normal_services()
+        except Exception as exc:
+            with self._lock:
+                self._update(transition_state="error", last_error=str(exc))
+            raise
 
     def _start_normal_services(self, *, skip_arc: bool = False) -> dict:
         # Motion recovery after leaving the dock must not be held hostage by
         # localization readiness. Navigation exposes its own readiness state.
         try:
+            self._run_required(["sudo", "systemctl", "stop", self.config.standby_audio_service], 20)
             local_units = [
                 *self.config.always_on_services,
                 self.config.monitoring_service,

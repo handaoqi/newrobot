@@ -291,7 +291,7 @@ class EdgeAgentApplication:
             self.store,
             power_refresh=self._refresh_charge_power,
         )
-        self.charge_control_adapter.set_low_battery_handler(self._handle_low_battery_alert)
+        self.charge_control_adapter.set_battery_alert_handler(self._handle_low_battery_alert)
         self._docking_undock_pending = False
         self.charge_control_adapter.set_charge_started_handler(self._handle_charge_started)
         self.charge_control_adapter.set_full_charge_handler(self._finish_docking_undock)
@@ -513,27 +513,9 @@ class EdgeAgentApplication:
         )
 
     def _finish_docking_undock(self) -> None:
-        """Leave the dock only for a completed one-key docking operation."""
-        if not self._docking_undock_pending:
-            return
+        """Full charge never initiates motion or restores normal work mode."""
         self._docking_undock_pending = False
-        snapshot = self.power_mode_controller.snapshot()
-        services = list((snapshot.get("services") or {}).values())
-        if snapshot.get("mode") != "normal" or snapshot.get("transition_state") != "ready" or not services or not all(service.get("matches_mode") for service in services):
-            LOGGER.error("full charge restored incompletely; refusing automatic undock: %s", snapshot)
-            return
-        remote_action = getattr(self.navigation, "remote_teleop_action", None)
-        velocity = getattr(self.navigation, "teleop_velocity", None)
-        if not callable(remote_action) or not callable(velocity):
-            LOGGER.error("automatic undock unavailable: remote teleop adapter missing")
-            return
-        remote_action("speed_micro")
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            velocity(vx=-0.60)
-            time.sleep(0.15)
-        velocity()
-        LOGGER.info("full charge automatic undock completed")
+        LOGGER.info("full charge complete; waiting for an explicit normal work mode request")
 
     def _publish_online(self) -> None:
         self.mqtt.publish_presence(
@@ -565,6 +547,7 @@ class EdgeAgentApplication:
                     "sensor.restart",
                     "charge.start",
                     "charge.stop",
+                    "power.mode",
                     "motion.start",
                     "motion.stop",
                     "audio.volume",
@@ -1058,8 +1041,12 @@ class EdgeAgentApplication:
             except Exception:
                 LOGGER.exception("mapping divergence local speech failed command=%s", command)
 
-    def _handle_low_battery_alert(self, episode_id: str, battery_percent: int) -> None:
+    def _handle_low_battery_alert(self, episode_id: str, battery_percent: int, threshold_percent: int | None = None) -> None:
         """Stop patrol motion and report low battery without requesting docking."""
+        threshold_percent = threshold_percent if threshold_percent is not None else self.config.charge_control.low_battery_start_percent
+        event_id = episode_id if threshold_percent == self.config.charge_control.low_battery_start_percent else str(
+            uuid.uuid5(uuid.NAMESPACE_URL, f"roamerx:low-battery:{episode_id}:{threshold_percent}")
+        )
         context = self.task_executor.context
         navigation_context = capture_alert_location(getattr(self, "telemetry", None), self.task_executor)
         occurred_at = now_iso()
@@ -1120,7 +1107,7 @@ class EdgeAgentApplication:
             )
         self.mqtt.publish_alert(
             {
-                "event_id": episode_id,
+                "event_id": event_id,
                 "event_type": "low_battery_alert",
                 "navigation_context": navigation_context,
                 "severity": "high",
@@ -1135,14 +1122,14 @@ class EdgeAgentApplication:
                     "model_version": self.config.robot.agent_version,
                 },
                 "detection": {
-                    "label": "低电量停车告警",
+                    "label": "低电量停车告警" if threshold_percent == self.config.charge_control.low_battery_start_percent else f"低电量告警（低于{threshold_percent}%）",
                     "class": "low_battery",
                     "confidence": 1.0,
                 },
                 "attributes": {
                     "low_battery_episode_id": episode_id,
                     "battery_percent": battery_percent,
-                    "threshold_percent": self.config.charge_control.low_battery_start_percent,
+                    "threshold_percent": threshold_percent,
                     "rearm_percent": self.config.charge_control.low_battery_rearm_percent,
                     "action": action,
                     "robot_stopped": bool(stopped.get("robot_stopped")),
@@ -1153,7 +1140,7 @@ class EdgeAgentApplication:
         )
         try:
             self.obstacle_evidence.schedule({
-                "event_id": episode_id,
+                "event_id": event_id,
                 "task_execution_id": execution_id or None,
                 "sequence_id": episode_id,
             })

@@ -108,8 +108,7 @@ def test_auto_charge_with_confirmed_contact_does_not_lie_down():
     assert posture == []
 
 
-def test_rollback_stands_the_robot_up_again():
-    """盲试失败回滚后必须把狗从趴姿恢复站立。"""
+def test_rollback_does_not_automatically_stand_up():
     adapter, started = make_adapter()
     posture = record_posture(adapter)
     adapter.stop = lambda manual=False: {"ok": True}
@@ -117,7 +116,7 @@ def test_rollback_stands_the_robot_up_again():
 
     adapter._rollback_charge("unit test")
 
-    assert posture == ["stand_up"]
+    assert posture == []
     assert adapter._auto_charge_active is False
 
 
@@ -246,13 +245,13 @@ def test_full_charge_stays_down_when_stand_up_disabled():
     assert adapter._auto_charge_active is False
 
 
-def test_full_charge_stands_up_by_default():
-    """默认行为不变：充满后恢复站立。"""
+def test_full_charge_does_not_stand_up_even_with_legacy_option_enabled():
     adapter, _ = make_adapter()
     posture = record_posture(adapter)
     adapter.stop = lambda manual=False: {"ok": True}
     adapter._auto_charge_active = True
+    adapter.config.auto_charge_stand_up_after_full_charge = True
 
     adapter._finish_full_charge()
 
-    assert posture == ["stand_up"]
+    assert posture == []

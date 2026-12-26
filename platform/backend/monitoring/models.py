@@ -508,6 +508,7 @@ class RobotCommand(BaseTimestampModel):
         ("play_audio", "播放音频"),
         ("charge_start", "开始充电"),
         ("charge_stop", "断开充电"),
+        ("power_mode", "切换工作模式"),
         ("motion_start", "启动运控"),
         ("motion_stop", "停止运控"),
         ("audio_volume", "调节音量"),
@@ -645,6 +646,8 @@ class AlertSkillBinding(BaseTimestampModel):
         ("avoidance", "避障"),
         ("dissuasion", "劝阻"),
         ("low_battery_return_charge", "低电量停车告警"),
+        ("low_battery_10", "低电量告警（低于10%）"),
+        ("low_battery_6", "低电量告警（低于6%）"),
     ]
 
     skill_key = models.CharField(max_length=32, choices=SKILL_CHOICES, unique=True)
@@ -1172,6 +1175,7 @@ class RemoteCommand(BaseTimestampModel):
         ("sensor.restart", "重启传感器"),
         ("charge.start", "开始充电"),
         ("charge.stop", "断开充电"),
+        ("power.mode", "切换工作模式"),
         ("motion.start", "启动运控"),
         ("motion.stop", "停止运控"),
         ("audio.volume", "调节扬声器音量"),

@@ -433,7 +433,7 @@ class ChargeControlConfig:
     # Off by default: enabling it makes the robot lie down and stop motion
     # without an operator pressing the charge button.
     auto_charge_on_dock_enabled: bool = False
-    auto_charge_on_dock_percent: int = 30
+    auto_charge_on_dock_percent: int = 20
     auto_charge_on_dock_confirmation_samples: int = 3
     auto_charge_on_dock_cooldown_seconds: float = 120.0
     auto_charge_idle_seconds: float = 600.0
@@ -441,9 +441,8 @@ class ChargeControlConfig:
     # 接触是"狗身压住极片"的机械结果：盲试前先让机器人趴下，等姿态稳定再起桩。
     auto_charge_lie_down_settle_seconds: float = 12.0
 
-    # 充满后是否把狗恢复站立。False = 无人值守：充满后留在桩上，只在低电量时补电，
-    # 避免站起来空耗把电量耗光（再也不会自己站起来）。
-    auto_charge_stand_up_after_full_charge: bool = True
+    # Legacy configuration compatibility only; full charge never initiates posture changes.
+    auto_charge_stand_up_after_full_charge: bool = False
     dock_status_poll_interval_seconds: float = 1.0
     dock_contact_wait_timeout_seconds: float = 300.0
     cooling_stop_eggs: tuple[str, ...] = (
@@ -468,6 +467,7 @@ class PowerModeConfig:
     state_path: str = "/home/dogrobot/runtime/nx-edge/data/edge-agent/power_mode.json"
     cooling_marker_path: str = "/home/dogrobot/runtime/nx-edge/data/edge-agent/cooling_standby"
     monitoring_service: str = "roamerx-bike-bot.service"
+    standby_audio_service: str = "roamerx-standby-audio.service"
     teleop_bridge_service: str = "roamerx-teleop-bridge.service"
     navigation_script: str = "/home/dogrobot/robot/script/robot/start_navigation_real.sh"
     normal_start_timeout_seconds: int = 240

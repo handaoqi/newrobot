@@ -27,6 +27,7 @@ DIAGNOSTICS_COMMAND_TYPES = {
 }
 SENSOR_COMMAND_TYPES = {"sensor.restart", "lidar.config", "lidar.capabilities", "imu.capabilities"}
 CHARGE_COMMAND_TYPES = {"charge.start", "charge.stop"}
+POWER_COMMAND_TYPES = {"power.mode"}
 MOTION_CONTROL_COMMAND_TYPES = {"motion.start", "motion.stop"}
 AUDIO_COMMAND_TYPES = {"audio.volume"}
 CAMERA_COMMAND_TYPES = {"camera.config", "camera.capabilities", "realsense.config", "realsense.capabilities"}
@@ -66,6 +67,7 @@ COMMAND_TYPES = (
     | DIAGNOSTICS_COMMAND_TYPES
     | SENSOR_COMMAND_TYPES
     | CHARGE_COMMAND_TYPES
+    | POWER_COMMAND_TYPES
     | MOTION_CONTROL_COMMAND_TYPES
     | AUDIO_COMMAND_TYPES
     | CAMERA_COMMAND_TYPES
