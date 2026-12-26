@@ -1,3 +1,4 @@
-#!/usr/bin/env bash
-set -euo pipefail
-exec /usr/bin/python3 /home/firefly/dogrobot-runtime/install/bluetooth/bluetooth_audio.py "$@"
+#!/usr/bin/python3
+import runpy
+
+runpy.run_path('/home/firefly/dogrobot-runtime/install/bluetooth/bluetooth_audio.py', run_name='__main__')
