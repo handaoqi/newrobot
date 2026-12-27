@@ -1,10 +1,17 @@
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from roamerx_edge.charge_control_adapter import ChargeControlAdapter
 from roamerx_edge.config import ChargeControlConfig, PowerModeConfig
 from roamerx_edge.local_store import LocalStore
 from roamerx_edge.power_mode_controller import PowerModeController
+
+
+@pytest.fixture(autouse=True)
+def isolate_charge_audit(monkeypatch):
+    monkeypatch.setattr(ChargeControlAdapter, "_audit", lambda *_args, **_kwargs: None)
 
 
 def result(returncode=0, stdout="", stderr=""):
@@ -203,7 +210,7 @@ def test_cooling_does_not_switch_nx_power_profile(tmp_path):
     assert not any("nvpmodel" in " ".join(command) for command in commands)
 
 
-def test_full_charge_stops_charger_and_keeps_cooling_standby(tmp_path):
+def test_full_charge_stops_charger_and_restores_normal(tmp_path):
     config = PowerModeConfig(
         state_path=str(tmp_path / "power-mode.json"),
         cooling_marker_path=str(tmp_path / "cooling"),
@@ -214,10 +221,15 @@ def test_full_charge_stops_charger_and_keeps_cooling_standby(tmp_path):
     adapter = ChargeControlAdapter(
         ChargeControlConfig(full_battery_percent=95, full_confirmation_samples=3),
         controller,
+        power_refresh=lambda: {"available": True, "charging": False, "charger_controller_mode": "arc_platform"},
     )
     calls = []
     adapter._return_legacy_and_restore_arc = lambda: calls.append("stop")
-    controller.restore_normal = lambda: calls.append("normal")
+    def restore():
+        calls.append("normal")
+        controller._update(mode="normal", transition_state="ready")
+        return controller.snapshot()
+    controller.restore_normal = restore
     adapter.start_motion_control = lambda: calls.append("motion") or {"motion_control": "running"}
     adapter._audit = lambda *_args, **_kwargs: None
 
@@ -233,14 +245,14 @@ def test_full_charge_stops_charger_and_keeps_cooling_standby(tmp_path):
     adapter._completion_thread.join(timeout=1)
 
     assert not adapter._completion_thread.is_alive()
-    assert calls == ["stop"]
+    assert calls == ["stop", "normal"]
     state = controller.snapshot()
-    assert state["mode"] == "cooling_standby"
+    assert state["mode"] == "normal"
     assert state["auto_charge_enabled"] is False
     assert state["charge_stage"] == "idle"
 
 
-def test_manual_charge_stop_requires_explicit_normal_mode(tmp_path):
+def test_manual_charge_stop_restores_normal_mode(tmp_path):
     config = PowerModeConfig(
         state_path=str(tmp_path / "power-mode.json"),
         cooling_marker_path=str(tmp_path / "cooling"),
@@ -248,7 +260,10 @@ def test_manual_charge_stop_requires_explicit_normal_mode(tmp_path):
     controller = PowerModeController(config, runner=lambda *_args: result())
     controller._update(mode="cooling_standby", transition_state="ready")
     controller.set_auto_charge_enabled(True)
-    adapter = ChargeControlAdapter(ChargeControlConfig(), controller)
+    adapter = ChargeControlAdapter(
+        ChargeControlConfig(), controller,
+        power_refresh=lambda: {"available": True, "charging": False, "charger_controller_mode": "arc_platform"},
+    )
     calls = []
     adapter._return_legacy_and_restore_arc = lambda: calls.append("stop") or {}
     controller.restore_normal = lambda: calls.append("normal") or {"mode": "normal"}
@@ -257,12 +272,10 @@ def test_manual_charge_stop_requires_explicit_normal_mode(tmp_path):
 
     response = adapter.stop()
 
-    assert calls == ["stop"]
-    assert response["power_mode"]["mode"] == "cooling_standby"
+    assert calls == ["stop", "normal"]
+    assert response["auto_restore_on_full"] is True
     assert response["motion"]["skipped"] is True
     assert controller.snapshot()["auto_charge_enabled"] is False
-    adapter.set_work_mode("normal")
-    assert calls == ["stop", "normal"]
 
 
 def test_thermal_recovery_retries_charge_once_after_delay(monkeypatch):
@@ -349,10 +362,8 @@ def test_low_battery_episode_survives_restart_and_rearms_at_25_percent(tmp_path)
     first.set_low_battery_handler(lambda episode_id, percent: first_calls.append((episode_id, percent)))
     first.observe_power({"available": True, "percent": 19})
     first.observe_power({"available": True, "percent": 19})
-    for _ in range(50):
-        if first_calls:
-            break
-        time.sleep(0.01)
+    first._low_battery_alert_thread.join(timeout=2)
+    assert not first._low_battery_alert_thread.is_alive()
     assert len(first_calls) == 1
 
     restarted = ChargeControlAdapter(config, FakePowerMode(), store)
@@ -368,10 +379,8 @@ def test_low_battery_episode_survives_restart_and_rearms_at_25_percent(tmp_path)
     restarted.observe_power({"available": True, "percent": 25})
     restarted.observe_power({"available": True, "percent": 19})
     restarted.observe_power({"available": True, "percent": 19})
-    for _ in range(50):
-        if restarted_calls:
-            break
-        time.sleep(0.01)
+    restarted._low_battery_alert_thread.join(timeout=2)
+    assert not restarted._low_battery_alert_thread.is_alive()
     assert len(restarted_calls) == 1
     assert restarted_calls[0][0] != first_calls[0][0]
     store.close()
@@ -407,6 +416,7 @@ def test_manual_disconnect_pauses_low_battery_alert():
     )
     adapter._return_legacy_and_restore_arc = lambda: {"disconnect_requested": True}
     adapter.start_motion_control = lambda: {"motion_control": "running"}
+    adapter._power_refresh = lambda: {"available": True, "charging": False, "charger_controller_mode": "arc_platform"}
     adapter.stop()
 
     calls = []
@@ -583,6 +593,7 @@ def test_charge_commands_stop_and_restore_3588_runtime_eggs():
     }
 
     adapter.start()
+    adapter._power_refresh = lambda: {"available": True, "charging": False, "charger_controller_mode": "arc_platform"}
     adapter.stop()
 
     assert commands[0][0] == "pile_lying"

@@ -514,9 +514,9 @@ class EdgeAgentApplication:
         )
 
     def _finish_docking_undock(self) -> None:
-        """Full charge never initiates motion or restores normal work mode."""
+        """Charge control restores normal services without initiating posture changes."""
         self._docking_undock_pending = False
-        LOGGER.info("full charge complete; waiting for an explicit normal work mode request")
+        LOGGER.info("full charge complete; normal work mode restored")
 
     def _publish_online(self) -> None:
         self.mqtt.publish_presence(

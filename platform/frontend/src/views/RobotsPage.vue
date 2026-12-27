@@ -407,17 +407,17 @@ async function toggleChargeControl() {
     if (version !== controlVersion) return
     chargeCommandMessage.value = action === 'charge_start'
       ? '正在上报充电准备状态并检查蓝牙、极片和正负极'
-      : '正在断开充电并保持省电待机'
+      : '正在断开充电并恢复正常工作'
     const latest = await waitForWorkMode({
       initialCommand: command,
       fetchCommand: id => fetchRobotCommand(robotId, id),
       fetchStatus: refreshChargeStatus,
-      expectedMode: action === 'charge_stop' ? 'cooling_standby' : undefined,
+      expectedMode: action === 'charge_stop' ? 'normal' : undefined,
       expectedChargeRequested,
       isCurrent: () => version === controlVersion,
     })
     if (latest) chargeCommandMessage.value = action === 'charge_stop'
-      ? '充电已断开，保持省电待机'
+      ? '充电已断开，已恢复正常工作'
       : latest.powerMode.charge_stage === 'waiting_for_dock' ? '充电请求已接受，等待充电桩接触' : '充电状态已确认'
   } catch (error) {
     if (version === controlVersion) chargeCommandMessage.value = error.message || '充电控制失败'

@@ -9,14 +9,33 @@ The existing charging button remains independent of that mode button.
 - Entering standby terminates the current patrol and continuous-loop session,
   stops its recording, confirms motion has stopped, and applies standby services.
   Active mapping must be ended first.
-- Disconnecting charging leaves the robot in standby. The legacy
-  `charge.stop` option `restore_normal` cannot restore normal services.
+- Manual charging disconnect and full-charge automatic stopping both confirm
+  that BMS charging has stopped before restoring normal work. They do not
+  stand up, leave the dock, or resume a previous patrol. An unavailable BMS
+  sample, continued charging, or a legacy controller still running prevents
+  restoration and reports a disconnect error.
+- Internal cancellation of a failed contact attempt retains standby through
+  `stop(manual=False, restore_normal=False)`.
 - Selecting normal work disconnects requested/active charging, confirms that
   charging stopped, then restores normal services. It does not stand up, leave
   the dock, or resume a previous patrol automatically.
 - Confirmed charging enters standby. Automatic charging uses a strict battery
-  threshold below 20%, subject to the existing idle/contact checks. Automatic
-  stopping requires three confirmed samples above 95% and retains standby.
+  threshold below 20%. Ready standby (`cooling_standby`, `transition_state=ready`)
+  skips the task/navigation idle check because navigation is stopped in standby.
+  Standby transitions and errors cannot use that bypass. Normal work retains
+  the existing idle check.
+- Automatic charging still requires three confirming samples and verified
+  dock Bluetooth/pole contacts. Without confirmed contacts, the existing
+  600-second idle wait, optional blind attempt and 300-second contact timeout
+  remain in effect. Manual disconnect pauses automatic charging for 300
+  seconds; attempts retain the 120-second retry cooldown and concurrency guards.
+  BMS current confirms actual charging; starting the controller alone does not.
+- Automatic stopping requires three confirmed samples above 95% and restores
+  normal work after disconnect confirmation. Charge audit attempts and skips record `mode`,
+  `transition_state` and `idle_source` to distinguish standby from navigation
+  idle decisions. Threshold and unavailable-power skips use
+  `idle_source=not_evaluated`; pause, cooldown and pending-start skips retain
+  the idle decision that preceded them.
 - Restarting Edge preserves the stored work mode. Standby prevents new patrol,
   navigation and motion-start commands from waking normal workloads.
 
@@ -90,3 +109,17 @@ standby audio worker was active while the vision worker was inactive.
 Both NX and 3588 reported no USB ALSA speaker at the final hardware probe.
 Actual audible playback remains unverified until a speaker is powered and
 recognized; the audio command client reports missing outputs as failures.
+
+## Offline Investigation, 2026-12-27
+
+Times below use Asia/Shanghai. Cloud presence recorded a graceful Edge
+disconnect at 10:10:12, matching the service restart used to load the standby
+charging fix. RK3588 then rebooted at 10:11:13, and NX also rebooted around
+10:12. NX reports `SYS_RESET_N`; no orderly shutdown or retained kernel panic
+was found, so the source of the external reset remains unconfirmed. Cloud
+presence returned online at 10:14:49 after startup.
+
+RK3588 hostapd also recorded repeated client disassociations before the update,
+including 09:31-09:33 and 10:07-10:08. Those hotspot drops are separate evidence
+from the cloud presence interruption; Bluetooth/Wi-Fi coexistence has not yet
+been established as their cause.

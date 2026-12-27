@@ -67,3 +67,21 @@ test('alignment waits until all reported services match the selected mode', asyn
   assert.equal(reports, 3)
   assert.equal(result.powerMode.services.audio.matches_mode, true)
 })
+
+test('charge disconnect waits for normal mode to finish restoring', async () => {
+  let reports = 0
+  const result = await waitForWorkMode(fixture({
+    initialCommand: { status: 'succeeded' },
+    expectedMode: 'normal',
+    expectedChargeRequested: false,
+    fetchStatus: async () => {
+      reports += 1
+      return {
+        power: { available: true, charging_requested: false },
+        powerMode: { mode: reports === 1 ? 'cooling_standby' : 'normal', transition_state: reports < 3 ? 'restoring' : 'ready' },
+      }
+    },
+  }))
+  assert.equal(reports, 3)
+  assert.equal(result.powerMode.mode, 'normal')
+})

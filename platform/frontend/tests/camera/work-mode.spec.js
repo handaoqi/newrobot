@@ -28,7 +28,7 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
           mode = 'cooling_standby'
         } else if (payload.action === 'charge_stop') {
           charging = false
-          mode = 'cooling_standby'
+          mode = 'normal'
         }
         return route.fulfill({ status: 202, json: { id: 'mode-command', status: 'succeeded' } })
       }
@@ -54,8 +54,9 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     await page.getByRole('button', { name: '开始充电', exact: true }).click()
     await expect(page.getByRole('button', { name: '断开充电', exact: true })).toBeEnabled()
     await page.getByRole('button', { name: '断开充电', exact: true }).click()
-    await expect(modeCard.getByRole('button', { name: '正常工作', exact: true })).toBeEnabled()
-    expect(mode).toBe('cooling_standby')
+    await expect(modeCard.getByRole('button', { name: '省电待机', exact: true })).toBeEnabled()
+    await expect(page.getByText('充电已断开，已恢复正常工作', { exact: true })).toBeVisible()
+    expect(mode).toBe('normal')
     await modeCard.scrollIntoViewIfNeeded()
     await page.screenshot({ path: info.outputPath(`work-mode-${viewport.width}.png`) })
     const bounds = await modeCard.evaluate(element => {
