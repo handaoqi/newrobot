@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import tempfile
 from pathlib import Path
 
@@ -9,6 +10,19 @@ import edge_tts
 from django.conf import settings
 from django.core.files import File
 from django.core.files.storage import default_storage
+
+
+def synthesize_segments(text: str, *, full_path: str | None = None) -> list[dict]:
+    normalized = " ".join(text.split())
+    sentences = re.findall(r".+?(?:[\u3002\uff01\uff1f!?;\uff1b]+|$)", normalized)
+    result = []
+    for sentence in sentences:
+        if len(sentences) == 1 and full_path is not None:
+            path = full_path
+        else:
+            path, _ = synthesize_speech(sentence)
+        result.append({"text": sentence, "audio_path": path})
+    return result
 
 
 def synthesize_speech(text: str) -> tuple[str, bool]:

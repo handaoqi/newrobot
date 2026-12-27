@@ -1771,6 +1771,10 @@ class RobotTTSCommandView(APIView):
         audio_name = serializer.validated_data.get("audio_name") or "实时文字喊话"
         try:
             saved_path, cache_hit = tts_service.synthesize_speech(text)
+            segments = [
+                {"text": segment["text"], "audio_url": build_public_media_url(request, segment["audio_path"])}
+                for segment in tts_service.synthesize_segments(text, full_path=saved_path)
+            ]
         except Exception:
             LOGGER.exception("robot speech synthesis failed robot=%s", robot.code)
             return Response({"detail": "语音生成失败，请稍后重试"}, status=status.HTTP_502_BAD_GATEWAY)
@@ -1785,6 +1789,9 @@ class RobotTTSCommandView(APIView):
                 "text": text,
                 "source": "dashboard_tts",
                 "output_target": "nx",
+                "output_targets": serializer.validated_data.get("output_targets", ["nx"]),
+                "segments": segments,
+                "resume_policy": "sentence",
                 "content_type": "audio/mpeg",
                 "tts_cache_hit": cache_hit,
             },
@@ -1817,6 +1824,12 @@ class DeviceCommandPollView(APIView):
             robot = get_object_or_404(Robot, code=requested_code)
 
         with transaction.atomic():
+            alert_filter = (
+                (Q(payload__alert_skill__isnull=False) & ~Q(payload__alert_skill="") & ~Q(payload__alert_skill=None))
+                | (Q(payload__source__isnull=False) & Q(payload__source__in=[
+                    "vision_bicycle_auto", "patrol_obstacle_speech", "low_battery",
+                ]))
+            )
             command = None
             if requested_action != "play_audio":
                 command = (
@@ -1824,6 +1837,12 @@ class DeviceCommandPollView(APIView):
                     .filter(robot=robot, action="set_stream_audio", status="queued")
                     .order_by("-created_at")
                     .first()
+                )
+            if command is None and requested_action != "set_stream_audio":
+                command = (
+                    RobotCommand.objects.select_for_update(skip_locked=True)
+                    .filter(robot=robot, action="play_audio", status="queued")
+                    .filter(alert_filter).order_by("created_at").first()
                 )
             if command is None and requested_action != "set_stream_audio":
                 command = (
@@ -1846,7 +1865,11 @@ class DeviceCommandPollView(APIView):
                 )
             if command is None:
                 return Response(status=status.HTTP_204_NO_CONTENT)
-            if not bool((command.payload or {}).get("blocking_fifo")):
+            payload = command.payload or {}
+            is_alert = bool(payload.get("alert_skill")) or payload.get("source") in {
+                "vision_bicycle_auto", "patrol_obstacle_speech", "low_battery",
+            }
+            if not is_alert and not bool(payload.get("blocking_fifo")):
                 blocking_command_ids = RobotCommand.objects.filter(
                     robot=robot,
                     action=command.action,
@@ -1858,7 +1881,7 @@ class DeviceCommandPollView(APIView):
                     action=command.action,
                     status="queued",
                     created_at__lt=command.created_at,
-                ).exclude(id__in=blocking_command_ids).update(
+                ).exclude(id__in=blocking_command_ids).exclude(alert_filter).update(
                     status="superseded",
                     error_message="已被更新的播报替换",
                     updated_at=timezone.now(),

@@ -23,6 +23,7 @@ import requests
 import paramiko
 
 from .config import AppConfig
+from .sync_audio_player import pcm_duration
 
 LOGGER = logging.getLogger(__name__)
 
@@ -48,6 +49,8 @@ class PlaybackOutcome:
     playback_mode: str
     active_outputs: tuple[str, ...]
     unavailable_outputs: dict[str, str] = field(default_factory=dict)
+    requested_outputs: tuple[str, ...] = ()
+    synchronization: dict = field(default_factory=dict)
 
     def as_response_payload(self) -> dict:
         return {
@@ -55,7 +58,10 @@ class PlaybackOutcome:
             "playback_mode": self.playback_mode,
             "active_outputs": list(self.active_outputs),
             "unavailable_outputs": self.unavailable_outputs,
-            "degraded": bool(self.unavailable_outputs) or self.playback_mode.startswith("single_"),
+            "synchronization": self.synchronization,
+            "degraded": bool(self.unavailable_outputs) or (
+                not self.requested_outputs and self.playback_mode.startswith("single_")
+            ),
         }
 
 
@@ -95,20 +101,13 @@ class AudioCommandClient:
         return response.json()
 
     def replace_command(self, command: dict) -> None:
-        """Interrupt the old announcement and start the newest one immediately."""
-        self.interrupt_current()
-        cancel_event = threading.Event()
-        thread = threading.Thread(
-            target=self.handle_command,
-            args=(command, cancel_event),
-            daemon=True,
-            name=f"audio-command-{command.get('id', 'unknown')}",
-        )
-        with self._playback_lock:
-            self._active_cancel = cancel_event
-            self._active_processes = []
-            self._active_thread = thread
-        thread.start()
+        from .playback_scheduler import PlaybackScheduler
+        if command.get("action") == "set_stream_audio":
+            self.handle_stream_audio_command(command)
+            return
+        if getattr(self, "_scheduler", None) is None:
+            self._scheduler = PlaybackScheduler(self)
+        self._scheduler.submit(command)
 
     def interrupt_current(self) -> None:
         with self._playback_lock:
@@ -127,12 +126,15 @@ class AudioCommandClient:
                 LOGGER.exception("failed to stop superseded remote audio")
 
     def shutdown(self) -> None:
-        self.interrupt_current()
+        if getattr(self, "_scheduler", None) is not None:
+            self._scheduler.close()
+        else:
+            self.interrupt_current()
         poll_session = getattr(self, "_poll_session", None)
         if poll_session is not None:
             poll_session.close()
 
-    def handle_command(self, command: dict, cancel_event: threading.Event | None = None) -> None:
+    def handle_command(self, command: dict, cancel_event: threading.Event | None = None, *, session=None) -> None:
         cancel_event = cancel_event or threading.Event()
         command_id = command["id"]
         action = command.get("action")
@@ -180,20 +182,32 @@ class AudioCommandClient:
         started = subprocess.getoutput("date -Is")
         local_path = None
         try:
-            local_path = self._download_audio(audio_url)
+            if session is None or not session.resumable:
+                local_path = self._download_audio(audio_url)
             if cancel_event.is_set():
                 raise PlaybackSuperseded("replaced before playback")
             alert_mode = bool(payload.get("alert_skill")) or str(payload.get("source") or "") in {
                 "vision_bicycle_auto",
                 "patrol_obstacle_speech",
             }
-            playback = self._play_audio(
-                local_path,
-                cancel_event,
-                alert_mode=alert_mode,
-                dual_output=bool(payload.get("dual_output", alert_mode)),
-                allow_single_fallback=bool(payload.get("allow_single_fallback", True)),
-            )
+            if session is not None and session.resumable:
+                from .narration import play
+                playback = play(self, session)
+            elif payload.get("output_targets"):
+                from .multi_audio import play_scheduled_outputs
+                playback = play_scheduled_outputs(
+                    self, local_path, cancel_event,
+                    output_targets=payload["output_targets"], alert_mode=alert_mode,
+                    allow_single_fallback=bool(payload.get("allow_single_fallback", True)),
+                )
+            else:
+                playback = self._play_audio(
+                    local_path,
+                    cancel_event,
+                    alert_mode=alert_mode,
+                    dual_output=bool(payload.get("dual_output", alert_mode)),
+                    allow_single_fallback=bool(payload.get("allow_single_fallback", True)),
+                )
             if cancel_event.is_set():
                 raise PlaybackSuperseded("replaced during playback")
             self._write_waypoint_status(command_id, payload, "finished")
@@ -202,13 +216,23 @@ class AudioCommandClient:
                 "finished",
                 {
                     "audio_url": audio_url,
-                    "local_path": str(local_path),
+                    "local_path": str(local_path if local_path is not None else session.pcm),
                     "started_at": started,
                     **playback.as_response_payload(),
+                    **({"sentence_count": len(session.boundaries),
+                        "duration_seconds": pcm_duration(session.pcm)}
+                       if session is not None and session.resumable else {}),
                 },
                 "",
             )
         except PlaybackSuperseded as exc:
+            if session is not None and session.reason == "pause" and session.resumable:
+                sentence = max((i for i, frame in enumerate(session.boundaries) if frame <= session.played_frame), default=0)
+                self.report(command_id, "running", {
+                    "phase": "paused_for_alert", "sentence_index": sentence,
+                    "played_seconds": session.played_frame / 48000,
+                }, "")
+                return
             self._write_waypoint_status(command_id, payload, "superseded", str(exc))
             self.report(
                 command_id,
@@ -218,6 +242,9 @@ class AudioCommandClient:
             )
         except Exception as exc:
             if cancel_event.is_set():
+                if session is not None and session.reason == "pause" and session.resumable:
+                    self.report(command_id, "running", {"phase": "paused_for_alert"}, "")
+                    return
                 self._write_waypoint_status(
                     command_id,
                     payload,
@@ -719,12 +746,12 @@ class AudioCommandClient:
             finally:
                 self._release_nx_audio_lease(nx_audio_lease)
 
-    def _prepare_sync_pcm(self, local_path: Path, cancel_event: threading.Event) -> Path:
+    def _prepare_sync_pcm(self, local_path: Path, cancel_event: threading.Event, *, alert_mode=True) -> Path:
         with tempfile.NamedTemporaryFile(prefix="sync-audio-", suffix=".wav", dir=self.cache_dir, delete=False) as tmp:
             pcm_path = Path(tmp.name)
         command = [
             self._ffmpeg_executable(), "-y", "-nostdin", "-loglevel", "error", "-i", str(local_path), "-vn",
-            "-af", ALERT_AUDIO_FILTER,
+            "-af", ALERT_AUDIO_FILTER if alert_mode else "anull",
             "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "2", str(pcm_path),
         ]
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -753,6 +780,15 @@ class AudioCommandClient:
         offsets = [self._chrony_offset(local.stdout), self._chrony_offset(remote_text)]
         if any(offset > limit for offset in offsets):
             raise RuntimeError(f"clock offset exceeds {limit * 1000:.3f}ms: {offsets}")
+        # Chrony can be healthy on both hosts while their kernel TAI offsets differ.
+        before = time.clock_gettime_ns(time.CLOCK_TAI)
+        command = "python3 -c " + shlex.quote("import time; print(time.clock_gettime_ns(time.CLOCK_TAI))")
+        _, stdout, _ = client.exec_command(command, timeout=5)
+        remote_tai = int(stdout.read().strip())
+        after = time.clock_gettime_ns(time.CLOCK_TAI)
+        margin_ns = int(limit * 1_000_000_000)
+        if stdout.channel.recv_exit_status() != 0 or not before - margin_ns <= remote_tai <= after + margin_ns:
+            raise RuntimeError("CLOCK_TAI domains differ between NX and 3588")
 
     @staticmethod
     def _ffmpeg_executable() -> str:

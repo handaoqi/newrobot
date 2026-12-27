@@ -50,7 +50,7 @@ def setup_player():
     event = threading.Event()
     with patch("bike_bot.multi_audio.subprocess.Popen", return_value=local), patch(
         "bike_bot.multi_audio.time.clock_gettime_ns", return_value=1000000000
-    ):
+    ), patch("bike_bot.multi_audio.pcm_duration", return_value=1):
         yield SimpleNamespace(owner=owner, local=local, remote=remote, stdin=stdin, stdout=stdout, event=event,
                               play=lambda **kw: owner._play_audio_dual(Path("alert.mp3"), event, **kw))
 
@@ -117,6 +117,54 @@ def test_busy_nx_still_plays_remote_outputs(setup_player):
     assert result.active_outputs == ("3588", "3588_bluetooth")
     assert result.unavailable_outputs == {"nx": "NX busy"}
     s.owner._release_nx_audio_lease.assert_not_called()
+
+
+def test_missing_nx_keeps_two_remote_outputs_and_reports_timing(setup_player):
+    s = setup_player
+    s.owner._local_audio_endpoint.side_effect = RuntimeError("NX USB missing")
+    s.stdout.readline.return_value = message("READY", ["3588", "3588_bluetooth"],
+        tai_ns=9000000000, latency_ms={"3588": 0, "3588_bluetooth": 1100})
+    s.stdout.read.return_value = message("RESULT", ["3588", "3588_bluetooth"],
+        starts={"3588": 10200000000, "3588_bluetooth": 9104000000},
+        latency_ms={"3588": 0, "3588_bluetooth": 1100})
+    result = s.play(allow_single_fallback=True)
+    assert result.active_outputs == ("3588", "3588_bluetooth")
+    assert result.playback_mode == "dual"
+    assert result.as_response_payload()["degraded"]
+    assert result.unavailable_outputs == {"nx": "NX USB missing"}
+    assert result.synchronization["estimated_skew_ms"] == 4
+    assert int(s.stdin.write.call_args.args[0].split()[1]) >= 10200000000
+    s.owner._assert_synchronized_clocks.assert_not_called()
+    s.owner._acquire_nx_audio_lease.assert_not_called()
+
+
+def test_large_bluetooth_queue_extends_shared_three_output_deadline(setup_player):
+    s = setup_player
+    s.stdout.readline.return_value = message("READY", ["3588", "3588_bluetooth"],
+        tai_ns=1000000000, latency_ms={"3588_bluetooth": 1500})
+    s.play(allow_single_fallback=True)
+    assert s.local.stdin.write.call_args == s.stdin.write.call_args
+    assert s.stdin.write.call_args.args[0] == "START 2600000000\n"
+
+
+@pytest.mark.parametrize("remote_tai,valid", [(1005000000, True), (38005000000, False)])
+def test_clock_domain_check_rejects_tai_epoch_mismatch(setup_player, remote_tai, valid):
+    s = setup_player
+    tracking = Mock()
+    tracking.read.return_value = b"System time : 0.000001 seconds fast of NTP time"
+    tracking.channel.recv_exit_status.return_value = 0
+    timestamp = Mock()
+    timestamp.read.return_value = str(remote_tai).encode()
+    timestamp.channel.recv_exit_status.return_value = 0
+    s.remote.exec_command.side_effect = [(Mock(), tracking, Mock()), (Mock(), timestamp, Mock())]
+    with patch("bike_bot.audio_commands.subprocess.run", return_value=SimpleNamespace(
+        returncode=0, stdout="System time : 0.000001 seconds fast of NTP time"
+    )), patch("bike_bot.audio_commands.time.clock_gettime_ns", side_effect=[1000000000, 1010000000]):
+        if valid:
+            AudioCommandClient._assert_synchronized_clocks(s.owner, s.remote)
+        else:
+            with pytest.raises(RuntimeError, match="CLOCK_TAI domains differ"):
+                AudioCommandClient._assert_synchronized_clocks(s.owner, s.remote)
 
 
 def test_output_failure_after_start_is_reported(setup_player):

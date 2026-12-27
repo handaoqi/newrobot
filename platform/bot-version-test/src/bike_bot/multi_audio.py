@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from .sync_audio_player import pcm_duration
 
 
 LOGGER = logging.getLogger(__name__)
@@ -28,7 +29,8 @@ def _message(line: str, prefix: str) -> dict:
     return result
 
 
-def play_scheduled_outputs(owner, local_path: Path, cancel_event: threading.Event, *, allow_single_fallback: bool):
+def play_scheduled_outputs(owner, local_path: Path, cancel_event: threading.Event, *, allow_single_fallback: bool,
+                           output_targets=None, prepared_pcm=False, progress=None, alert_mode=True):
     from .audio_commands import PlaybackOutcome, PlaybackSuperseded
 
     config = owner.config.audio_playback
@@ -43,6 +45,9 @@ def play_scheduled_outputs(owner, local_path: Path, cancel_event: threading.Even
     suspended_sink = ""
     temporary = []
     token = uuid.uuid4().hex
+    selected = set(OUTPUT_NAMES if output_targets is None else output_targets)
+    if not selected or selected - set(OUTPUT_NAMES):
+        raise ValueError("invalid audio output targets")
     root = config.remote_temp_dir.rstrip("/")
     remote_file, remote_helper = f"{root}/roamerx-sync-{token}.wav", f"{root}/roamerx-sync-{token}.py"
     own_pidfile = f"{owner._remote_pidfile()}.{token}"
@@ -55,23 +60,32 @@ def play_scheduled_outputs(owner, local_path: Path, cancel_event: threading.Even
     try:
         check_cancel()
         try:
+            if "nx" not in selected:
+                raise LookupError("not selected")
             device = owner._local_audio_endpoint()
             local_outputs.append({"name": "nx", "backend": "alsa", "device": device,
                                   "latency_ms": config.local_latency_compensation_ms})
         except Exception as exc:
-            unavailable["nx"] = str(exc)
+            if "nx" in selected:
+                unavailable["nx"] = str(exc)
         try:
-            client = owner._connect_remote()
+            if selected & {"3588", "3588_bluetooth"}:
+                client = owner._connect_remote()
         except Exception as exc:
-            unavailable.update({"3588": str(exc), "3588_bluetooth": str(exc)})
+            unavailable.update({name: str(exc) for name in selected - {"nx"}})
         if client is not None:
             try:
+                if "3588" not in selected:
+                    raise LookupError("not selected")
                 device, suspended_sink = owner._remote_audio_endpoints(client)
                 remote_outputs.append({"name": "3588", "backend": "alsa", "device": device,
                                        "latency_ms": config.remote_latency_compensation_ms})
             except Exception as exc:
-                unavailable["3588"] = str(exc)
+                if "3588" in selected:
+                    unavailable["3588"] = str(exc)
             try:
+                if "3588_bluetooth" not in selected:
+                    raise LookupError("not selected")
                 helper = shlex.quote(config.bluetooth_helper)
                 snapshot = json.loads(owner._remote_command(client, f"python3 {helper} --action status"))
                 speaker = snapshot.get("speaker") or {}
@@ -80,7 +94,8 @@ def play_scheduled_outputs(owner, local_path: Path, cancel_event: threading.Even
                 remote_outputs.append({"name": "3588_bluetooth", "backend": "pulse", "device": speaker["sink"],
                                        "latency_ms": config.bluetooth_latency_compensation_ms})
             except Exception as exc:
-                unavailable["3588_bluetooth"] = str(exc)
+                if "3588_bluetooth" in selected:
+                    unavailable["3588_bluetooth"] = str(exc)
             if local_outputs and remote_outputs and config.sync_enabled:
                 try:
                     owner._assert_synchronized_clocks(client)
@@ -102,7 +117,11 @@ def play_scheduled_outputs(owner, local_path: Path, cancel_event: threading.Even
                 local_outputs = []
                 if not remote_outputs or not allow_single_fallback:
                     raise
-        pcm_path = owner._prepare_sync_pcm(local_path, cancel_event)
+        pcm_path = local_path if prepared_pcm else (
+            owner._prepare_sync_pcm(local_path, cancel_event) if alert_mode else
+            owner._prepare_sync_pcm(local_path, cancel_event, alert_mode=False)
+        )
+        playback_timeout = pcm_duration(pcm_path) + 30
         helper_path = Path(__file__).with_name("sync_audio_player.py")
         groups = {}
         if remote_outputs:
@@ -120,15 +139,17 @@ def play_scheduled_outputs(owner, local_path: Path, cancel_event: threading.Even
                 f"echo $$ > {shlex.quote(own_pidfile)}; echo $$ > {shlex.quote(active_pidfile)}; "
                 f"exec python3 {shlex.quote(remote_helper)} --file {shlex.quote(remote_file)} "
                 f"--outputs {shlex.quote(json.dumps(remote_outputs))}"
+                + (" --progress" if progress else "")
             )
             remote_streams = client.exec_command(
-                owner._pulse_command(f"setsid --wait sh -c {shlex.quote(command)}"), timeout=130,
+                owner._pulse_command(f"setsid --wait sh -c {shlex.quote(command)}"), timeout=playback_timeout + 30,
             )
             groups["remote"] = {"stdin": remote_streams[0], "stdout": remote_streams[1],
                                 "stderr": remote_streams[2], "outputs": remote_outputs}
         if local_outputs:
             local_process = subprocess.Popen(
-                [sys.executable, str(helper_path), "--file", str(pcm_path), "--outputs", json.dumps(local_outputs)],
+                [sys.executable, str(helper_path), "--file", str(pcm_path), "--outputs", json.dumps(local_outputs)]
+                + (["--progress"] if progress else []),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
             )
             owner._register_processes(cancel_event, [local_process])
@@ -180,8 +201,39 @@ def play_scheduled_outputs(owner, local_path: Path, cancel_event: threading.Even
                     ) + int(max(config.sync_lead_time_ms, max_latency + 100) * 1_000_000)
                 group["stdin"].write(f"START {group_target}\n")
                 group["stdin"].flush()
-        finish_deadline = time.monotonic() + 130
+                group["target_tai_ns"] = group_target
+        def read_progress(group):
+            try:
+                while True:
+                    line = _text(group["stdout"].readline()).strip()
+                    if not line:
+                        return
+                    if line.startswith("PROGRESS "):
+                        data = _message(line, "PROGRESS")
+                        name = data.get("output")
+                        if name in group["active"]:
+                            group.setdefault("played", {})[name] = float(data["played_seconds"])
+                    elif line.startswith("RESULT "):
+                        group["result_line"] = line
+            except Exception as exc:
+                group["read_error"] = str(exc)
+
+        if progress:
+            for group in groups.values():
+                group["reader"] = threading.Thread(target=read_progress, args=(group,), daemon=True)
+                group["reader"].start()
+        finish_deadline = time.monotonic() + playback_timeout
+        last_progress_at = time.monotonic()
+        last_played = 0.0
         while time.monotonic() < finish_deadline:
+            if progress:
+                played = min((group.get("played", {}).get(name, 0.0)
+                              for group in groups.values() for name in group["active"]), default=0.0)
+                if played > last_played:
+                    progress(played)
+                    last_played, last_progress_at = played, time.monotonic()
+                elif time.monotonic() - last_progress_at > 15:
+                    raise RuntimeError("audio output made no progress for 15 seconds")
             local_done = not groups.get("local", {}).get("active") or local_process.poll() is not None
             remote_done = not groups.get("remote", {}).get("active") or remote_streams[1].channel.exit_status_ready()
             if local_done and remote_done:
@@ -191,16 +243,30 @@ def play_scheduled_outputs(owner, local_path: Path, cancel_event: threading.Even
         else:
             raise RuntimeError("synchronized audio playback timed out")
         successful = []
+        timing = {}
         for group in groups.values():
             if not group["active"]:
                 continue
-            lines = _text(group["stdout"].read()).splitlines()
+            if progress:
+                group["reader"].join(timeout=2)
+                lines = [group.get("result_line", "")]
+            else:
+                lines = _text(group["stdout"].read()).splitlines()
             try:
                 result = _message(next((line for line in lines if line.startswith("RESULT ")), ""), "RESULT")
                 reported = set(result.get("outputs", []))
                 for name in group["active"]:
                     if name in reported:
                         successful.append(name)
+                        start = result.get("starts", {}).get(name)
+                        latency = result.get("latency_ms", {}).get(name)
+                        if isinstance(start, int) and isinstance(latency, (int, float)):
+                            timing[name] = {
+                                "start_tai_ns": start,
+                                "latency_compensation_ms": latency,
+                                "target_tai_ns": group["target_tai_ns"],
+                                "estimated_audible_tai_ns": start + int(latency * 1_000_000),
+                            }
                     else:
                         unavailable[name] = result.get("errors", {}).get(name) or "playback failed"
             except Exception as exc:
@@ -211,8 +277,18 @@ def play_scheduled_outputs(owner, local_path: Path, cancel_event: threading.Even
             raise RuntimeError(owner._format_unavailable_outputs(unavailable))
         successful = tuple(name for name in OUTPUT_NAMES if name in successful)
         mode = "multi" if len(successful) == 3 else "dual" if len(successful) == 2 else f"single_{successful[0]}"
-        LOGGER.info("synchronized alert outputs=%s unavailable=%s", successful, unavailable)
-        return PlaybackOutcome(f"scheduled-{mode}", mode, successful, unavailable)
+        audible = [entry["estimated_audible_tai_ns"] for entry in timing.values()]
+        synchronization = {
+            "outputs": timing,
+            "estimated_skew_ms": (max(audible) - min(audible)) / 1_000_000
+            if config.sync_enabled and len(audible) == len(successful) and len(audible) > 1 else None,
+            "measurement": "software_estimate",
+        }
+        LOGGER.info("synchronized audio outputs=%s unavailable=%s synchronization=%s",
+                    successful, unavailable, synchronization)
+        return PlaybackOutcome(f"scheduled-{mode}", mode, successful, unavailable,
+                               tuple(name for name in OUTPUT_NAMES if name in selected) if output_targets is not None else (),
+                               synchronization)
     finally:
         if local_process is not None:
             owner._clear_processes(cancel_event, [local_process])
@@ -240,7 +316,7 @@ def play_scheduled_outputs(owner, local_path: Path, cancel_event: threading.Even
                 LOGGER.warning("failed to clean up synchronized audio session", exc_info=True)
             finally:
                 client.close()
-        if pcm_path is not None:
+        if pcm_path is not None and not prepared_pcm:
             pcm_path.unlink(missing_ok=True)
         if lease is not None:
             owner._release_nx_audio_lease(lease)

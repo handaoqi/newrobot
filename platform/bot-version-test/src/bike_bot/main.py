@@ -712,7 +712,7 @@ def cloud_audio_command_worker(stop_event: threading.Event, client: AudioCommand
             try:
                 command = client.poll_once()
                 if command:
-                    LOGGER.info("received cloud audio command id=%s; replacing current playback", command.get("id"))
+                    LOGGER.info("received cloud audio command id=%s; scheduling playback", command.get("id"))
                     client.replace_command(command)
             except Exception:
                 LOGGER.exception("cloud audio command poll failed")

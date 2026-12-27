@@ -11,7 +11,7 @@ if [[ $EUID -ne 0 ]]; then
   echo "Run this installer as root." >&2
   exit 1
 fi
-for package in pulseaudio pulseaudio-module-bluetooth python3-dbus python3-gi; do
+for package in pulseaudio pulseaudio-module-bluetooth python3-dbus python3-gi rtkit; do
   dpkg-query -W -f='${Status}' "$package" | grep -q 'install ok installed'
 done
 test -r "$assets/bluetooth_audio.py"
@@ -23,6 +23,7 @@ install -o "$audio_user" -g "$audio_user" -m 0644 "$assets/roamerx-bluetooth-aud
 chmod +x "$runtime_root/bin/bluetooth-audio"
 loginctl enable-linger "$audio_user"
 systemctl enable --now bluetooth.service
+systemctl start rtkit-daemon.service
 systemctl start "user@$audio_uid.service"
 runuser -u "$audio_user" -- env XDG_RUNTIME_DIR="/run/user/$audio_uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$audio_uid/bus" \
   systemctl --user daemon-reload

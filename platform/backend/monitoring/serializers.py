@@ -875,6 +875,10 @@ class AlertSkillPreviewSerializer(serializers.Serializer):
 class SpeechSynthesisSerializer(serializers.Serializer):
     text = serializers.CharField(max_length=500, trim_whitespace=True)
     audio_name = serializers.CharField(max_length=64, required=False, allow_blank=True, trim_whitespace=True)
+    output_targets = serializers.ListField(
+        child=serializers.ChoiceField(choices=("nx", "3588", "3588_bluetooth")),
+        required=False, allow_empty=False,
+    )
 
 
 class RecordedAudioSerializer(serializers.ModelSerializer):

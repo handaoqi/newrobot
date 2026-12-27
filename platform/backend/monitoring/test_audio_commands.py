@@ -36,6 +36,37 @@ class AudioCommandChainTests(APITestCase):
             "HTTP_X_DEVICE_KEY": "device-secret",
         }
 
+    def test_alerts_are_fifo_and_do_not_supersede_pending_narration(self):
+        intro = RobotCommand.objects.create(robot=self.robot, action="play_audio", payload={"resume_policy": "sentence"})
+        alerts = [RobotCommand.objects.create(robot=self.robot, action="play_audio", payload={"alert_skill": skill})
+                  for skill in ("low_battery", "obstacle")]
+        for expected in alerts:
+            response = self.device_client.get("/api/device/commands/poll/", {"robot_code": self.robot.code}, **self.device_headers)
+            self.assertEqual(response.data["id"], expected.id)
+            intro.refresh_from_db()
+            self.assertEqual(intro.status, "queued")
+
+    @patch("monitoring.services.tts_service.synthesize_segments", return_value=[{"text": "A.", "audio_path": "tts-audio/a.mp3"}])
+    @patch("monitoring.services.tts_service.synthesize_speech", return_value=("tts-audio/full.mp3", True))
+    def test_tts_command_keeps_full_audio_and_adds_resumable_segments(self, _full, _segments):
+        response = self.web_client.post(f"/api/robots/{self.robot.id}/commands/tts/", {
+            "text": "A.", "output_targets": ["3588_bluetooth"],
+        }, format="json")
+        self.assertEqual(response.status_code, 201)
+        payload = response.data["command"]["payload"]
+        self.assertEqual(payload["output_targets"], ["3588_bluetooth"])
+        self.assertEqual(payload["resume_policy"], "sentence")
+        self.assertTrue(payload["audio_url"].endswith("full.mp3"))
+        self.assertTrue(payload["segments"][0]["audio_url"].endswith("a.mp3"))
+
+    def test_sentence_split_keeps_all_text_and_punctuation(self):
+        from .services import tts_service
+        text = "第一句话。第二句介绍，无需寻找入口！"
+        with patch.object(tts_service, "synthesize_speech", return_value=("tts-audio/test.mp3", True)):
+            segments = tts_service.synthesize_segments(text)
+        self.assertEqual("".join(part["text"] for part in segments), text)
+        self.assertEqual(len(segments), 2)
+
     def test_preset_audio_command_can_be_polled_and_reported(self):
         response = self.web_client.post(
             f"/api/robots/{self.robot.id}/commands/",

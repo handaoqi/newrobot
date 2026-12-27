@@ -73,6 +73,74 @@ def test_reconnect_only_connects_when_selected_output_is_offline(tmp_path):
     controller.connect.assert_called_once_with(ADDRESS, timeout=6)
 
 
+def test_reconnect_failure_backoff_is_persisted_bounded_and_cleared_on_success(tmp_path):
+    from unittest.mock import Mock
+    helper = load_helper()
+    controller = helper.BluetoothAudio.__new__(helper.BluetoothAudio)
+    controller.state_path = tmp_path / "speaker.json"
+    controller.save(ADDRESS, "TG-117")
+    controller.status = Mock(return_value={"speaker": {"online": False}})
+    controller.connect = Mock(side_effect=RuntimeError("Host is down"))
+    clock = [1000.0]
+    with patch.object(helper.time, "time", side_effect=lambda: clock[0]):
+        for delay in (8, 16, 32, 60, 60):
+            with pytest.raises(RuntimeError, match="Host is down"):
+                controller.reconnect()
+            retry = controller.saved()["reconnect_retry"]
+            assert retry["not_before_unix"] == clock[0] + delay
+            attempts = controller.connect.call_count
+            clock[0] += 1
+            assert controller.reconnect()["reconnect"] == "backoff"
+            assert controller.connect.call_count == attempts
+            clock[0] = retry["not_before_unix"]
+        controller.status.return_value = {"speaker": {"online": True}}
+        assert controller.reconnect()["reconnect"] == "connected"
+        assert "reconnect_retry" not in controller.saved()
+
+
+def test_manual_selection_resets_retry_and_clock_shift_does_not_block_reconnect(tmp_path):
+    from unittest.mock import Mock
+    helper = load_helper()
+    controller = helper.BluetoothAudio.__new__(helper.BluetoothAudio)
+    controller.state_path = tmp_path / "speaker.json"
+    controller.save(ADDRESS, "TG-117")
+    saved = controller.saved()
+    saved["reconnect_retry"] = {"failures": 3, "not_before_unix": 9999999}
+    controller._write_saved(saved)
+    controller.status = Mock(return_value={"speaker": {"online": False}})
+    controller.connect = Mock(return_value={"connected": True})
+    with patch.object(helper.time, "time", return_value=1000):
+        assert controller.reconnect() == {"connected": True}
+    controller.connect.assert_called_once_with(ADDRESS, timeout=6)
+    controller.save(ADDRESS, "TG-117")
+    assert "reconnect_retry" not in controller.saved()
+
+
+def test_discovery_is_rejected_before_adapter_changes_while_audio_is_active():
+    from unittest.mock import Mock
+    helper = load_helper()
+    controller = helper.BluetoothAudio.__new__(helper.BluetoothAudio)
+    controller.objects = Mock(return_value={"transport": {"org.bluez.MediaTransport1": {"State": "active"}}})
+    controller.adapter = Mock()
+    with pytest.raises(RuntimeError, match="Stop Bluetooth playback"):
+        controller.scan()
+    controller.adapter.assert_not_called()
+
+
+def test_speaker_discovery_uses_classic_bluetooth_and_always_stops():
+    from unittest.mock import Mock
+    helper = load_helper()
+    controller = helper.BluetoothAudio.__new__(helper.BluetoothAudio)
+    controller.objects = Mock(return_value={})
+    adapter = Mock()
+    controller.adapter = Mock(return_value=("adapter", adapter))
+    controller.status = Mock(side_effect=RuntimeError("status failed"))
+    with patch.object(helper.time, "sleep"), pytest.raises(RuntimeError, match="status failed"):
+        controller.scan()
+    adapter.SetDiscoveryFilter.assert_called_once_with({"Transport": "bredr"}, timeout=5)
+    adapter.StopDiscovery.assert_called_once_with(timeout=5)
+
+
 def test_bluetooth_volume_uses_helper_and_returns_measured_state():
     snapshot = {"selected_address": ADDRESS, "devices": [],
                 "speaker": {"online": True, "volume_percent": 67}}
@@ -83,6 +151,41 @@ def test_bluetooth_volume_uses_helper_and_returns_measured_state():
     assert result["speaker_3588_bluetooth"]["volume_percent"] == 67
     assert result["bluetooth_3588"]["selected_address"] == ADDRESS
     assert "--action volume --volume 67" in run.call_args.args[0][-1]
+
+
+def test_reconnect_restores_saved_volume_once_per_pulse_sink_instance(tmp_path):
+    from unittest.mock import Mock
+    helper = load_helper()
+    controller = helper.BluetoothAudio.__new__(helper.BluetoothAudio)
+    controller.state_path = tmp_path / "speaker.json"
+    controller.save(ADDRESS, "TG-117", volume=65)
+    controller.status = Mock(return_value={"speaker": {
+        "online": True, "sink": "bluez_sink.test", "sink_index": 4, "volume_percent": 100,
+    }})
+    controller._pulse_instance = Mock(return_value="boot:100")
+    with patch.object(helper, "pulse") as pulse:
+        controller.reconnect()
+        controller.reconnect()
+        assert pulse.call_count == 2
+        pulse.assert_any_call("set-sink-volume", "bluez_sink.test", "65%")
+        controller._pulse_instance.return_value = "boot:200"
+        controller.reconnect()
+        assert pulse.call_count == 4
+
+
+def test_session_volume_restore_does_not_override_manual_adjustments(tmp_path):
+    from unittest.mock import Mock
+    helper = load_helper()
+    controller = helper.BluetoothAudio.__new__(helper.BluetoothAudio)
+    controller.state_path = tmp_path / "speaker.json"
+    controller.save(ADDRESS, "TG-117", volume=65)
+    controller._pulse_instance = Mock(return_value="boot:100")
+    speaker = {"online": True, "sink": "bluez_sink.test", "sink_index": 4}
+    with patch.object(helper, "pulse") as pulse:
+        controller._restore_session_volume(speaker, controller.saved())
+        speaker["volume_percent"] = 50
+        controller._restore_session_volume(speaker, controller.saved())
+        assert pulse.call_count == 2
 
 
 @pytest.mark.parametrize("address", ["", "x; touch /tmp/injected", "AA:BB:CC:DD:EE"])

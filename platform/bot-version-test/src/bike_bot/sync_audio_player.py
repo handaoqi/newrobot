@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import array
 import ctypes
 import json
 import os
@@ -18,6 +19,24 @@ CLOCK_TAI = getattr(time, "CLOCK_TAI", 11)
 TIMER_ABSTIME = 1
 
 
+def pcm_duration(path: Path) -> float:
+    with wave.open(str(path), "rb") as source:
+        return source.getnframes() / source.getframerate()
+
+
+def priming_frames(frame_count: int) -> bytes:
+    # Very low-level, nonzero noise opens speaker-side silence gates before speech.
+    values = array.array("h")
+    state = 0x13579
+    for _ in range(frame_count):
+        state = (1103515245 * state + 12345) & 0x7FFFFFFF
+        value = ((state >> 16) % 257) - 128
+        values.extend((value, value))
+    if sys.byteorder != "little":
+        values.byteswap()
+    return values.tobytes()
+
+
 def wait_until(target_tai_ns: int) -> None:
     libc = ctypes.CDLL(None)
     target = Timespec(target_tai_ns // 1_000_000_000, target_tai_ns % 1_000_000_000)
@@ -31,6 +50,7 @@ class Timespec(ctypes.Structure):
 
 
 class AlsaPlayer:
+    progress = None
     def __init__(self, device: str, pcm_path: Path) -> None:
         with wave.open(str(pcm_path), "rb") as source:
             if (source.getsampwidth(), source.getframerate(), source.getnchannels()) != (2, 48000, 2):
@@ -67,6 +87,8 @@ class AlsaPlayer:
         self.lib.snd_pcm_sw_params.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         self.lib.snd_pcm_writei.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
         self.lib.snd_pcm_writei.restype = ctypes.c_long
+        self.lib.snd_pcm_delay.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+        self.lib.snd_pcm_recover.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
         self.lib.snd_pcm_start.argtypes = [ctypes.c_void_p]
         self.lib.snd_pcm_drain.argtypes = [ctypes.c_void_p]
         self.lib.snd_pcm_close.argtypes = [ctypes.c_void_p]
@@ -113,8 +135,17 @@ class AlsaPlayer:
             payload = ctypes.create_string_buffer(chunk)
             frame_count = len(chunk) // 4
             written = self.lib.snd_pcm_writei(self.pcm, payload, frame_count)
+            if written < 0:
+                self._check(self.lib.snd_pcm_recover(self.pcm, int(written), 1), "recover")
+                continue
+            if written == 0:
+                raise RuntimeError("ALSA write made no progress")
             self._check(int(written), "write")
             offset += int(written) * 4
+            if self.progress:
+                delay = ctypes.c_long()
+                self._check(self.lib.snd_pcm_delay(self.pcm, ctypes.byref(delay)), "delay")
+                self.progress(max(0, offset // 4 - delay.value) / 48000)
         self._check(self.lib.snd_pcm_drain(self.pcm), "drain")
         return actual_tai_ns
 
@@ -133,6 +164,7 @@ class PulseBufferAttr(ctypes.Structure):
 
 
 class PulsePlayer:
+    progress = None
     def __init__(self, sink: str, pcm_path: Path) -> None:
         with wave.open(str(pcm_path), "rb") as source:
             if (source.getsampwidth(), source.getframerate(), source.getnchannels()) != (2, 48000, 2):
@@ -154,7 +186,7 @@ class PulsePlayer:
         self.lib.pa_simple_free.argtypes = [ctypes.c_void_p]
         error = ctypes.c_int()
         spec = PulseSampleSpec(3, 48000, 2)
-        attrs = PulseBufferAttr(0xFFFFFFFF, 19200, 0, 3840, 0xFFFFFFFF)
+        attrs = PulseBufferAttr(0xFFFFFFFF, 192000, 0, 3840, 0xFFFFFFFF)
         server = os.environ.get("PULSE_SERVER", "").encode() or None
         self.stream = self.lib.pa_simple_new(server, b"RoamerX Alerts", 1, sink.encode(),
                                              b"Synchronized alert", ctypes.byref(spec), None,
@@ -163,9 +195,8 @@ class PulsePlayer:
             raise RuntimeError(f"PulseAudio open failed ({error.value})")
         try:
             # Activate A2DP before reporting readiness so connection setup is outside the start deadline.
-            silence = ctypes.create_string_buffer(19200)
-            self._check(self.lib.pa_simple_write(self.stream, silence, 19200, ctypes.byref(error)), error)
-            self._check(self.lib.pa_simple_drain(self.stream, ctypes.byref(error)), error)
+            warmup = ctypes.create_string_buffer(priming_frames(144000))
+            self._check(self.lib.pa_simple_write(self.stream, warmup, 576000, ctypes.byref(error)), error)
             latency = self.lib.pa_simple_get_latency(self.stream, ctypes.byref(error))
             self.latency_ms = latency / 1000 if latency != 0xFFFFFFFFFFFFFFFF else 0
         except Exception:
@@ -178,13 +209,23 @@ class PulsePlayer:
             raise RuntimeError(f"PulseAudio playback failed ({error.value})")
 
     def play_at(self, target_tai_ns: int) -> int:
-        wait_until(target_tai_ns)
-        actual = time.clock_gettime_ns(CLOCK_TAI)
         error = ctypes.c_int()
+        # Feed the same A2DP stream while awaiting the shared start deadline.
+        silence = ctypes.create_string_buffer(priming_frames(960))
+        while time.clock_gettime_ns(CLOCK_TAI) < target_tai_ns:
+            self._check(self.lib.pa_simple_write(self.stream, silence, 3840, ctypes.byref(error)), error)
+        actual = time.clock_gettime_ns(CLOCK_TAI)
         for offset in range(0, len(self.frames), 16384):
             chunk = self.frames[offset:offset + 16384]
             payload = ctypes.create_string_buffer(chunk)
             self._check(self.lib.pa_simple_write(self.stream, payload, len(chunk), ctypes.byref(error)), error)
+            if self.progress:
+                latency = self.lib.pa_simple_get_latency(self.stream, ctypes.byref(error))
+                if error.value:
+                    raise RuntimeError(f"PulseAudio latency failed ({error.value})")
+                self.progress(max(0, (offset + len(chunk)) / 192000 - latency / 1_000_000))
+        tail = ctypes.create_string_buffer(57600)
+        self._check(self.lib.pa_simple_write(self.stream, tail, 57600, ctypes.byref(error)), error)
         self._check(self.lib.pa_simple_drain(self.stream, ctypes.byref(error)), error)
         return actual
 
@@ -194,7 +235,7 @@ class PulsePlayer:
             self.stream = None
 
 
-def run_outputs(outputs: list[dict], pcm_path: Path) -> int:
+def run_outputs(outputs: list[dict], pcm_path: Path, *, progress_enabled: bool = False) -> int:
     players = {}
     errors = {}
     latency = {}
@@ -204,10 +245,17 @@ def run_outputs(outputs: list[dict], pcm_path: Path) -> int:
             name = output["name"]
             try:
                 player = (PulsePlayer if output["backend"] == "pulse" else AlsaPlayer)(output["device"], pcm_path)
+                if progress_enabled:
+                    last_report = [0.0]
+                    def report(seconds, name=name, last_report=last_report):
+                        if time.monotonic() - last_report[0] >= 0.25:
+                            print("PROGRESS " + json.dumps({"output": name, "played_seconds": seconds}), flush=True)
+                            last_report[0] = time.monotonic()
+                    player.progress = report
                 players[name] = player
                 latency[name] = max(0, float(output.get("latency_ms", 0)))
                 if output["backend"] == "pulse":
-                    latency[name] = min(600, max(latency[name], player.latency_ms))
+                    latency[name] = min(3000, max(latency[name], player.latency_ms))
             except Exception as exc:
                 errors[name] = str(exc)
         print("READY " + json.dumps({"outputs": list(players), "errors": errors,
@@ -242,9 +290,10 @@ def main() -> int:
     parser.add_argument("--device")
     parser.add_argument("--outputs", type=json.loads)
     parser.add_argument("--file", required=True, type=Path)
+    parser.add_argument("--progress", action="store_true")
     args = parser.parse_args()
     if args.outputs is not None:
-        return run_outputs(args.outputs, args.file)
+        return run_outputs(args.outputs, args.file, progress_enabled=args.progress)
     if not args.device:
         parser.error("--device or --outputs is required")
     player = AlsaPlayer(args.device, args.file)

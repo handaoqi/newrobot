@@ -43,6 +43,7 @@ def sink_snapshot(sink: dict | None, address: str, name: str) -> dict:
     channel = next(iter((sink.get("volume") or {}).values()), {})
     return {
         "online": True, "address": address, "device": name, "sink": sink["name"],
+        "sink_index": sink.get("index"),
         "volume_percent": max(0, min(100, round(channel.get("value", 0) * 100 / 65536))),
         "muted": bool(sink.get("mute")),
         "latency_ms": max(0, float((sink.get("latency") or {}).get("actual", 0)) / 1000),
@@ -79,8 +80,12 @@ class BluetoothAudio:
         previous = self.saved()
         value = previous if previous.get("selected_address") == address else {}
         value.update(selected_address=address, selected_name=name, auto_connect=auto_connect)
+        value.pop("reconnect_retry", None)
         if volume is not None:
             value["volume_percent"] = volume
+        self._write_saved(value)
+
+    def _write_saved(self, value: dict):
         self.state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with tempfile.NamedTemporaryFile(mode="w", dir=self.state_path.parent, delete=False) as output:
             json.dump(value, output)
@@ -136,8 +141,11 @@ class BluetoothAudio:
         return path, self.interface(path, "org.bluez.Adapter1")
 
     def scan(self, seconds: float = 6) -> dict:
+        if any(interfaces.get("org.bluez.MediaTransport1", {}).get("State") == "active"
+               for interfaces in self.objects().values()):
+            raise RuntimeError("Stop Bluetooth playback before starting a discovery scan")
         _path, adapter = self.adapter()
-        adapter.SetDiscoveryFilter({"Transport": "auto"}, timeout=5)
+        adapter.SetDiscoveryFilter({"Transport": "bredr"}, timeout=5)
         adapter.StartDiscovery(timeout=5)
         try:
             time.sleep(seconds)
@@ -269,8 +277,55 @@ class BluetoothAudio:
             return {"reconnect": "paused"}
         snapshot = self.status()
         if snapshot["speaker"]["online"]:
+            self._restore_session_volume(snapshot["speaker"], saved)
+            if "reconnect_retry" in saved:
+                saved.pop("reconnect_retry")
+                self._write_saved(saved)
             return {"reconnect": "connected", "address": address}
-        return self.connect(address, timeout=6)
+        retry = saved.get("reconnect_retry")
+        retry = retry if isinstance(retry, dict) else {}
+        try:
+            remaining = float(retry.get("not_before_unix", 0)) - time.time()
+            failures = max(0, min(10, int(retry.get("failures", 0))))
+        except (TypeError, ValueError, OverflowError):
+            remaining, failures = 0, 0
+        # Bound persisted deadlines so a clock adjustment cannot disable reconnect forever.
+        if 0 < remaining <= 60:
+            return {"reconnect": "backoff", "retry_after_seconds": max(1, int(remaining + 0.999))}
+        try:
+            return self.connect(address, timeout=6)
+        except Exception:
+            failures += 1
+            delay = min(60, 8 * 2 ** min(failures - 1, 3))
+            saved["reconnect_retry"] = {"failures": failures, "not_before_unix": time.time() + delay}
+            self._write_saved(saved)
+            raise
+
+    @staticmethod
+    def _pulse_instance() -> str:
+        result = subprocess.run(
+            ["systemctl", "--user", "show", "pulseaudio.service", "-p", "MainPID", "--value"],
+            capture_output=True, text=True, timeout=3,
+        )
+        pid = result.stdout.strip()
+        if result.returncode or not pid.isdigit() or pid == "0":
+            return ""
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + pid
+
+    def _restore_session_volume(self, speaker: dict, saved: dict):
+        volume = saved.get("volume_percent")
+        if not speaker.get("sink") or type(volume) is not int or not 0 <= volume <= 100:
+            return
+        instance = self._pulse_instance()
+        if not instance:
+            return
+        session = f"{instance}:{speaker['sink']}:{speaker.get('sink_index')}"
+        if saved.get("volume_session") == session:
+            return
+        pulse("set-sink-mute", speaker["sink"], "0")
+        pulse("set-sink-volume", speaker["sink"], f"{volume}%")
+        saved["volume_session"] = session
+        self._write_saved(saved)
 
     def volume(self, value: int) -> dict:
         speaker = self.status()["speaker"]
