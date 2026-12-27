@@ -202,6 +202,9 @@ def queue_bicycle_departure_speech(request, robot: Robot, detection: dict, event
         "payload__source": "vision_bicycle_auto",
         "created_at__gte": cutoff,
     }
+    if detection.get("alert_instance_id"):
+        recent_filter = {"robot": robot, "action": "play_audio", "payload__source": "vision_bicycle_auto",
+                         "payload__inspection_event_id": str(event.event_id)}
     if RobotCommand.objects.filter(**recent_filter).exists():
         return None
 
@@ -216,6 +219,8 @@ def queue_bicycle_departure_speech(request, robot: Robot, detection: dict, event
         saved_path, cache_hit = tts_service.synthesize_speech(_speech_text)
     except Exception:
         LOGGER.exception("automatic bicycle speech synthesis failed robot=%s event=%s", robot.code, event.event_id)
+        if detection.get("alert_instance_id"):
+            raise
         return None
 
     with transaction.atomic():
@@ -227,7 +232,7 @@ def queue_bicycle_departure_speech(request, robot: Robot, detection: dict, event
             action="play_audio",
             payload={
                 "audio_url": build_public_media_url(request, saved_path),
-                "audio_name": f"{_speech_label}自动播报",
+                "audio_name": f"{_speech_label}自动播报" if detection.get("alert_instance_id") else template.name,
                 "text": _speech_text,
                 "source": "vision_bicycle_auto",
                 "alert_skill": "bicycle_alert",
@@ -238,6 +243,8 @@ def queue_bicycle_departure_speech(request, robot: Robot, detection: dict, event
                 "inspection_event_id": str(event.event_id),
                 "object_class": detection.get("object_class", ""),
                 "track_id": detection.get("track_id", ""),
+                "alert_instance_id": detection.get("alert_instance_id"),
+                "reminder_sequence": detection.get("reminder_sequence"),
             },
         )
 
@@ -2370,6 +2377,10 @@ class TelemetryIngestView(APIView):
                 frame_height=frame_height,
             )
             if not created:
+                if detection.get("alert_instance_id"):
+                    audio_command = queue_bicycle_departure_speech(request, robot, detection, event)
+                    if audio_command:
+                        queued_audio_command_ids.append(audio_command.id)
                 continue
             event_broker.publish(
                 "inspection_event_created",

@@ -1,7 +1,15 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import dataclass
+from uuid import uuid4
+
+import cv2
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+from .object_classes import VEHICLE_CLASSES
 
 
 BBoxTuple = tuple[int, int, int, int]
@@ -12,6 +20,7 @@ class TrackingDetection:
     bbox: BBoxTuple
     label: str
     confidence: float
+    appearance: object = None
 
 
 @dataclass
@@ -25,75 +34,80 @@ class TrackedObject:
 
 
 class IoUTracker:
-    """Small dependency-free tracker for stable edge-board deployments."""
+    """Camera-compensated Kalman tracks with globally one-to-one association."""
 
     def __init__(
         self,
         *,
         iou_threshold: float = 0.3,
         track_ttl_seconds: float = 30.0,
-        duplicate_alert_seconds: float = 300.0,
     ) -> None:
         self.iou_threshold = iou_threshold
         self.track_ttl_seconds = track_ttl_seconds
-        self.duplicate_alert_seconds = duplicate_alert_seconds
         self._tracks: dict[str, TrackedObject] = {}
-        self._last_alert_at: dict[str, float] = {}
         self._next_id = 1
+        self._session = uuid4().hex[:12]
+        self._filters = {}
+        self._votes = {}
+        self._predicted_at = {}
+        self._appearance = {}
 
-    def update(self, detections: list[TrackingDetection], now: float | None = None) -> list[TrackedObject]:
-        now = time.time() if now is None else now
+    def update(self, detections: list[TrackingDetection], now: float | None = None, camera_transform=None) -> list[TrackedObject]:
+        now = time.monotonic() if now is None else now
         self._expire_old_tracks(now)
-
-        matches: list[TrackedObject] = []
-        unused_track_ids = set(self._tracks)
-
-        for detection in sorted(detections, key=lambda item: item.confidence, reverse=True):
-            track = self._match_existing_track(detection, unused_track_ids)
+        tracks = list(self._tracks.values())
+        for track in tracks:
+            kalman = self._filters[track.track_id]
+            if camera_transform is not None:
+                x, y, w, h = track.bbox
+                corners = np.array([[x, y], [x+w, y], [x, y+h], [x+w, y+h]], dtype=float)
+                warped = corners @ camera_transform[:, :2].T + camera_transform[:, 2]
+                low, high = warped.min(axis=0), warped.max(axis=0)
+                track.bbox = (*low, *(high - low))
+                kalman.statePost[:2, 0] = camera_transform[:, :2] @ kalman.statePost[:2, 0] + camera_transform[:, 2]
+                kalman.statePost[2:, 0] = camera_transform[:, :2] @ kalman.statePost[2:, 0]
+            dt = max(0.001, now - self._predicted_at[track.track_id])
+            kalman.transitionMatrix = np.array([[1, 0, dt, 0], [0, 1, 0, dt], [0, 0, 1, 0], [0, 0, 0, 1]], np.float32)
+            center = kalman.predict()[:2, 0]
+            _, _, w, h = track.bbox
+            track.bbox = (float(center[0] - w/2), float(center[1] - h/2), w, h)
+            self._predicted_at[track.track_id] = now
+        costs = np.full((len(tracks), len(detections)), 1e6)
+        for i, track in enumerate(tracks):
+            for j, detection in enumerate(detections):
+                compatible = track.label == detection.label or (track.label in VEHICLE_CLASSES and detection.label in VEHICLE_CLASSES)
+                iou = bbox_iou(track.bbox, detection.bbox)
+                appearance = 0.0
+                if detection.appearance is not None and self._appearance.get(track.track_id) is not None:
+                    appearance = cv2.compareHist(self._appearance[track.track_id], detection.appearance, cv2.HISTCMP_BHATTACHARYYA)
+                if compatible and iou >= self.iou_threshold and appearance <= 0.6:
+                    costs[i, j] = 1 - iou + appearance * 0.2
+        assigned = {}
+        if costs.size:
+            rows, columns = linear_sum_assignment(costs)
+            assigned = {j: tracks[i] for i, j in zip(rows, columns) if costs[i, j] < 1e6}
+        matches = []
+        for j, detection in enumerate(detections):
+            track = assigned.get(j)
             if track is None:
                 track = self._create_track(detection, now)
             else:
-                unused_track_ids.discard(track.track_id)
-                track.bbox = detection.bbox
-                track.label = detection.label
-                track.confidence = detection.confidence
-                track.last_seen_at = now
+                x, y, w, h = detection.bbox
+                self._filters[track.track_id].correct(np.array([[x+w/2], [y+h/2]], np.float32))
+                track.bbox, track.confidence, track.last_seen_at = detection.bbox, detection.confidence, now
+                if detection.appearance is not None:
+                    self._appearance[track.track_id] = detection.appearance
+                votes = self._votes[track.track_id]
+                votes.append((detection.label, detection.confidence))
+                scores = {label: sum(conf for name, conf in votes if name == label) for label, _ in votes}
+                winner = max(scores, key=scores.get)
+                if sum(name == winner for name, _ in votes) >= 3:
+                    track.label = winner
             matches.append(track)
-
         return matches
 
-    def should_alert(self, track_id: str, now: float | None = None) -> bool:
-        now = time.time() if now is None else now
-        last_alert_at = self._last_alert_at.get(track_id)
-        if last_alert_at is not None and now - last_alert_at < self.duplicate_alert_seconds:
-            return False
-        self._last_alert_at[track_id] = now
-        return True
-
-    def _match_existing_track(
-        self,
-        detection: TrackingDetection,
-        candidate_track_ids: set[str],
-    ) -> TrackedObject | None:
-        best_track: TrackedObject | None = None
-        best_iou = 0.0
-
-        for track_id in candidate_track_ids:
-            track = self._tracks[track_id]
-            if track.label != detection.label:
-                continue
-            score = bbox_iou(track.bbox, detection.bbox)
-            if score > best_iou:
-                best_iou = score
-                best_track = track
-
-        if best_iou < self.iou_threshold:
-            return None
-        return best_track
-
     def _create_track(self, detection: TrackingDetection, now: float) -> TrackedObject:
-        prefix = "person" if detection.label.lower() == "person" else "bike"
-        track_id = f"{prefix}-{self._next_id:06d}"
+        track_id = f"{detection.label}-{self._session}-{self._next_id:06d}"
         self._next_id += 1
         track = TrackedObject(
             track_id=track_id,
@@ -104,6 +118,16 @@ class IoUTracker:
             last_seen_at=now,
         )
         self._tracks[track_id] = track
+        kalman = cv2.KalmanFilter(4, 2)
+        x, y, w, h = detection.bbox
+        kalman.statePost = np.array([[x+w/2], [y+h/2], [0], [0]], np.float32)
+        kalman.measurementMatrix = np.eye(2, 4, dtype=np.float32)
+        kalman.processNoiseCov = np.eye(4, dtype=np.float32) * 0.1
+        kalman.measurementNoiseCov = np.eye(2, dtype=np.float32)
+        kalman.errorCovPost = np.eye(4, dtype=np.float32)
+        self._filters[track_id], self._predicted_at[track_id] = kalman, now
+        self._appearance[track_id] = detection.appearance
+        self._votes[track_id] = deque([(detection.label, detection.confidence)], maxlen=8)
         return track
 
     def _expire_old_tracks(self, now: float) -> None:
@@ -114,7 +138,10 @@ class IoUTracker:
         ]
         for track_id in expired:
             self._tracks.pop(track_id, None)
-            self._last_alert_at.pop(track_id, None)
+            self._filters.pop(track_id, None)
+            self._votes.pop(track_id, None)
+            self._predicted_at.pop(track_id, None)
+            self._appearance.pop(track_id, None)
 
 
 def bbox_iou(first: BBoxTuple, second: BBoxTuple) -> float:

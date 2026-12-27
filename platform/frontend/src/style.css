@@ -1403,9 +1403,13 @@ a { color: inherit; }
 }
 .bicycle-detection-box span {
   position: absolute;
-  left: -3px;
-  top: -29px;
-  min-width: max-content;
+  left: 0;
+  top: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 4px 7px;
   color: #17202a;
   background: #ffd43b;
@@ -1413,6 +1417,14 @@ a { color: inherit; }
   font-weight: 800;
   line-height: 18px;
 }
+.bicycle-detection-box strong,
+.bicycle-detection-box small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bicycle-detection-box strong { font-size: 12px; line-height: 15px; }
+.bicycle-detection-box small { font-size: 10px; line-height: 12px; }
 .no-signal {
   display: grid;
   place-content: center;

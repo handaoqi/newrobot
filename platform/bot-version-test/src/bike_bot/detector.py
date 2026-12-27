@@ -13,10 +13,12 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from .alert_policy import BicycleAlertPolicy
+from .alert_policy import VehicleAlertPolicy
+from .motion_compensation import CameraMotionCompensator
+from .object_classes import DETECTION_CLASSES, VEHICLE_CLASSES
 from .config import AppConfig, ModelConfig, VideoConfig
 from .models import BoundingBox, DetectionPayload, now_iso
-from .tracking import IoUTracker, TrackedObject, TrackingDetection
+from .tracking import IoUTracker, TrackedObject, TrackingDetection, bbox_iou
 
 LOGGER = logging.getLogger(__name__)
 CUDA_PROVIDER = "CUDAExecutionProvider"
@@ -38,7 +40,7 @@ COCO80_CLASS_NAMES = (
     "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors",
     "teddy bear", "hair drier", "toothbrush",
 )
-VEHICLE_ALERT_CLASSES = frozenset({"bicycle", "car", "motorcycle"})
+VEHICLE_ALERT_CLASSES = VEHICLE_CLASSES
 
 
 def _gstreamer_escape(value: str) -> str:
@@ -173,13 +175,13 @@ def parse_yolo_predictions(
     scores = scores[valid]
     class_ids = class_ids[valid]
 
-    keep = cv2.dnn.NMSBoxes(
-        boxes.tolist(),
-        scores.astype(float).tolist(),
-        confidence,
-        nms_iou_threshold,
-    )
-    keep_indices = _nms_keep_indices(keep)
+    keep_indices = []
+    for class_id in np.unique(class_ids):
+        indices = np.flatnonzero(class_ids == class_id)
+        keep = cv2.dnn.NMSBoxes(boxes[indices].tolist(), scores[indices].astype(float).tolist(),
+                                confidence, nms_iou_threshold)
+        keep_indices.extend(int(indices[index]) for index in _nms_keep_indices(keep))
+    keep_indices.sort(key=lambda index: float(scores[index]), reverse=True)
     if not keep_indices:
         return []
 
@@ -297,9 +299,9 @@ class YoloDetector:
     ) -> None:
         self.config = config
         self.model_config = model_config or config.model
-        classes = self.model_config.classes or list(VEHICLE_ALERT_CLASSES)
+        classes = sorted(set(self.model_config.classes or []) | DETECTION_CLASSES)
         self.target_labels = {item.lower() for item in (target_labels or classes)}
-        configured_event_labels = event_labels if event_labels is not None else (config.detection.event_classes or classes)
+        configured_event_labels = event_labels if event_labels is not None else list(VEHICLE_CLASSES)
         self.event_labels = {item.lower() for item in configured_event_labels}
         self.emit_events = emit_events
         self.class_names = list(COCO80_CLASS_NAMES)
@@ -321,12 +323,15 @@ class YoloDetector:
         self.tracker = IoUTracker(
             iou_threshold=config.detection.tracker_iou_threshold,
             track_ttl_seconds=config.detection.track_ttl_seconds,
-            duplicate_alert_seconds=config.detection.duplicate_alert_seconds,
         )
-        self.alert_policy = BicycleAlertPolicy(
+        self.alert_policy = VehicleAlertPolicy(
             confirm_frames=config.detection.event_confirm_frames,
-            cooldown_seconds=config.detection.event_cooldown_seconds,
+            window_seconds=config.detection.event_confirmation_window_seconds,
+            repeat_seconds=config.detection.vehicle_repeat_seconds,
+            track_ttl_seconds=config.detection.track_ttl_seconds,
         )
+        self.camera_motion = CameraMotionCompensator()
+        self._frame_id = 0
 
     def _resolve_backend(self, backend: str, model_path: str) -> str:
         normalized = backend.lower()
@@ -563,9 +568,6 @@ class YoloDetector:
         capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.config.video.height)
         return capture
 
-    def event_cooldown_remaining(self, now: float | None = None) -> float:
-        return self.alert_policy.cooldown_remaining(time.time() if now is None else now)
-
     def _bicycle_event_candidates(
         self, detections: list[TrackingDetection] | list[TrackedObject]
     ) -> list[TrackingDetection] | list[TrackedObject]:
@@ -592,25 +594,36 @@ class YoloDetector:
         detections: list[TrackingDetection] | list[TrackedObject],
         now: float | None = None,
     ) -> list[FrameEvent]:
-        now = time.time() if now is None else now
+        now = time.monotonic() if now is None else now
         if not self.emit_events:
             return []
+        self.alert_policy.expire(now)
         candidates = self._bicycle_event_candidates(detections)
-        confirmed = self.alert_policy.observe(bool(candidates), now)
-        if not confirmed:
-            return []
-        best = max(candidates, key=lambda item: item.confidence)
-        LOGGER.info(
-            "bicycle alert confirmed frames=%d cooldown_s=%.1f track_id=%s confidence=%.3f",
-            self.config.detection.event_confirm_frames,
-            self.config.detection.event_cooldown_seconds,
-            getattr(best, "track_id", None) or "",
-            best.confidence,
-        )
-        return [self._build_bicycle_event(frame, best)]
+        events = []
+        for candidate in candidates:
+            metadata = self.alert_policy.observe(candidate.track_id, self._frame_id, now)
+            if metadata:
+                event = self._build_bicycle_event(frame, candidate)
+                for key, value in metadata.items():
+                    setattr(event.detection, key, value)
+                events.append(event)
+                LOGGER.info("vehicle alert confirmed track_id=%s class=%s instance=%s frames=%d",
+                            candidate.track_id, candidate.label, metadata['alert_instance_id'], metadata['confirmed_frames'])
+        return events
 
-    def detect(self, frame) -> DetectionResult:
+    def detect(self, frame, *, frame_id=None, observed_at=None) -> DetectionResult:
+        now = time.monotonic() if observed_at is None else observed_at
+        self._frame_id = self._frame_id + 1 if frame_id is None else frame_id
         raw_detections = self._predict(frame)
+        vehicle_boxes = []
+        filtered = []
+        for item in sorted(raw_detections, key=lambda item: item.confidence, reverse=True):
+            if item.label in VEHICLE_CLASSES:
+                if any(bbox_iou(item.bbox, previous) > 0.85 for previous in vehicle_boxes):
+                    continue
+                vehicle_boxes.append(item.bbox)
+            filtered.append(item)
+        raw_detections = filtered
         preview_frame = frame.copy()
         target_detections: list[TrackingDetection] = []
 
@@ -641,19 +654,14 @@ class YoloDetector:
                     bbox=raw.bbox,
                     label=label,
                     confidence=raw.confidence,
+                    appearance=self._appearance_histogram(frame, raw.bbox),
                 )
             )
 
-        if not self.config.detection.tracking_enabled:
-            events = self._confirmed_bicycle_events(frame, target_detections)
-            return DetectionResult(
-                events=events,
-                preview_frame=preview_frame,
-                target_count=len(target_detections),
-                tracked_objects=[],
-            )
-
-        tracked_targets = self.tracker.update(target_detections)
+        transform = None
+        if self.config.detection.camera_motion_compensation_enabled:
+            transform = self.camera_motion.update(frame, [item.bbox for item in raw_detections], now)
+        tracked_targets = self.tracker.update(target_detections, now, camera_transform=transform)
         for track in tracked_targets:
             x1, y1, width, height = track.bbox
             y2 = y1 + height
@@ -668,13 +676,23 @@ class YoloDetector:
                 cv2.LINE_AA,
             )
 
-        events = self._confirmed_bicycle_events(frame, tracked_targets)
+        events = self._confirmed_bicycle_events(frame, tracked_targets, now)
         return DetectionResult(
             events=events,
             preview_frame=preview_frame,
             target_count=len(tracked_targets),
             tracked_objects=tracked_targets,
         )
+
+    @staticmethod
+    def _appearance_histogram(frame, bbox):
+        x, y, w, h = bbox
+        patch = frame[max(0, y):max(0, y+h), max(0, x):max(0, x+w)]
+        if not patch.size:
+            return None
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        histogram = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+        return cv2.normalize(histogram, histogram).astype('float32')
 
     def _predict(self, frame, *, confidence: float | None = None) -> list[RawDetection]:
         with self._inference_lock:

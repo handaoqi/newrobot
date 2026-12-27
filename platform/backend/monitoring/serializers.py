@@ -690,12 +690,14 @@ class PersonDetectionIngestSerializer(serializers.Serializer):
             if label not in {
                 "person", "pedestrian", "bicycle", "bike", "自行车",
                 "car", "truck", "bus", "motorcycle",
+                "animal", "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe",
             }:
                 continue
             cleaned.append(
                 {
                     "track_id": track_id,
                     "label": label,
+                    "category": "animal" if label in {"animal", "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe"} else label,
                     "confidence": round(confidence, 4),
                     "bbox": {"x": x, "y": y, "width": width, "height": height},
                 }

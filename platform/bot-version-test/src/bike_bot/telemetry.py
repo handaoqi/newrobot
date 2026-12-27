@@ -18,6 +18,7 @@ from .logging_utils import rotate_file_if_needed
 from .models import DetectionPayload, TelemetryPayload, VideoInfo, now_iso
 from .runtime import RuntimeState
 from .sdk import RobotSdkClient
+from .object_classes import DETECTION_CLASSES, object_category
 
 LOGGER = logging.getLogger(__name__)
 
@@ -133,13 +134,16 @@ class TelemetryClient:
             network_type="SDK",
         )
 
-    def send(self, detections: list[DetectionPayload] | None = None) -> bool:
+    def send(self, detections: list[DetectionPayload] | None = None, *, require_media: bool = False) -> bool:
         total_started_at = time.perf_counter()
         payload = self.build_payload(detections=detections)
         upload_count, media_prepare_seconds, upload_seconds = self._upload_detection_media(
             payload.sequence_id,
             payload.detections,
         )
+        if require_media and any(item.local_snapshot_path and not item.snapshot_url for item in payload.detections):
+            LOGGER.warning("vehicle evidence upload incomplete; retaining outbox instance for retry")
+            return False
         payload_dict = payload.to_dict()
         headers = {
             "Content-Type": "application/json",
@@ -219,13 +223,14 @@ class TelemetryClient:
         detections = []
         for track in tracked_objects:
             label = str(track.label).lower()
-            if label not in {"person", "pedestrian", "bicycle", "bike", "自行车", "car", "truck", "bus", "motorcycle"}:
+            if label not in DETECTION_CLASSES:
                 continue
             x, y, width, height = track.bbox
             detections.append(
                 {
                     "track_id": track.track_id,
                     "label": label,
+                    "category": object_category(label),
                     "confidence": round(float(track.confidence), 4),
                     "bbox": {"x": x, "y": y, "width": width, "height": height},
                 }

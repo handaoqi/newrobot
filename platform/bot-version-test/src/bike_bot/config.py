@@ -87,6 +87,9 @@ class DetectionConfig:
     risk_level: str = "medium"
     event_cooldown_seconds: int = 10
     event_confirm_frames: int = 3
+    event_confirmation_window_seconds: float = 3.0
+    vehicle_repeat_seconds: float = 300.0
+    camera_motion_compensation_enabled: bool = True
     min_box_area: int = 4000
     tracking_enabled: bool = True
     tracker_iou_threshold: float = 0.3

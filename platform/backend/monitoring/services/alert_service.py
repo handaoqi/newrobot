@@ -6,27 +6,47 @@ import uuid
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 
 from ..models import InspectionEvent, MediaAsset, Robot, TaskExecution, TrajectoryPoint
 from .event_location_service import freeze_location, telemetry_event_location
 
 
 def vehicle_parking_class(detection: dict) -> str:
-    """Normalize detected vehicle class into bicycle / motorcycle / car."""
-    classes = {
-        str(detection.get(field) or "").strip().lower()
-        for field in ("object_class", "class")
+    """An explicit nonvehicle class always wins over legacy event titles."""
+    aliases = {
+        **dict.fromkeys(("bicycle", "bike", "自行车"), "bicycle"),
+        **dict.fromkeys(("car", "automobile", "vehicle", "汽车", "机动车"), "car"),
+        **dict.fromkeys(("motorcycle", "motorbike", "ebike", "e-bike", "scooter", "电动车", "电瓶车", "电动自行车", "摩托车"), "motorcycle"),
+        **dict.fromkeys(("truck", "lorry", "卡车", "货车"), "truck"),
     }
-    if classes & {"car", "automobile", "vehicle", "汽车", "机动车"}:
+    for field in ("object_class", "class"):
+        value = str(detection.get(field) or "").strip().lower()
+        if value:
+            return aliases.get(value, "")
+    values = {str(detection.get(field) or "").strip().lower() for field in ("type", "event_type", "label")}
+    for value in values:
+        if value in aliases:
+            return aliases[value]
+    if values & {"机动车违停"}:
         return "car"
-    if classes & {"motorcycle", "motorbike", "ebike", "e-bike", "scooter", "电动车", "电瓶车", "电动自行车", "摩托车"}:
+    if values & {"电动自行车/摩托车违停"}:
         return "motorcycle"
-    return "bicycle"
+    if values & {"bicycle", "bike", "自行车", "vehicle_illegal_parking", "自行车违停", "车辆违停"}:
+        return "bicycle"
+    if any("自行车" in value or "bicycle" in value for value in values):
+        return "bicycle"
+    return ""
 
 
 def vehicle_parking_label(detection: dict) -> str:
     """Return distinct human-readable title per vehicle class."""
     cls = vehicle_parking_class(detection)
+    if detection.get("alert_instance_id"):
+        return {"bicycle": "自行车检测告警", "motorcycle": "摩托车检测告警", "car": "汽车检测告警",
+                "truck": "卡车检测告警"}.get(cls, "车辆检测告警")
+    if cls == "truck":
+        return "卡车违停"
     if cls == "car":
         return "机动车违停"
     if cls == "motorcycle":
@@ -37,6 +57,8 @@ def vehicle_parking_label(detection: dict) -> str:
 def vehicle_parking_speech_text(detection: dict, fallback_text: str) -> str:
     """Return distinct broadcast speech text per vehicle class using one consistent template."""
     cls = vehicle_parking_class(detection)
+    if cls == "truck":
+        return "您好，这里禁止卡车长时间停放，请尽快驶离指定区域，感谢配合。"
     if cls == "car":
         return "您好，这里禁止机动车长时间停放，请尽快驶离指定区域，感谢配合。"
     if cls == "motorcycle":
@@ -46,6 +68,8 @@ def vehicle_parking_speech_text(detection: dict, fallback_text: str) -> str:
 
 def is_bicycle_detection(detection: dict) -> bool:
     """Keep the business event center scoped to vehicle illegal parking alerts."""
+    if any(str(detection.get(field) or "").strip() for field in ("object_class", "class")):
+        return bool(vehicle_parking_class(detection))
     values = {
         str(detection.get(field) or "").strip().lower()
         for field in ("object_class", "class", "type", "event_type", "label")
@@ -54,6 +78,7 @@ def is_bicycle_detection(detection: dict) -> bool:
         "bicycle",
         "car",
         "motorcycle",
+        "truck",
         "bike",
         "自行车",
         "vehicle_illegal_parking",
@@ -311,7 +336,17 @@ class AlertService:
     ) -> tuple[InspectionEvent, bool]:
         """Create one confirmed bicycle incident or merge a cooling duplicate."""
         locked_robot = Robot.objects.select_for_update().get(pk=robot.pk)
-        existing = AlertService._recent_bicycle_event(locked_robot)
+        instance = detection.get("alert_instance_id")
+        event_uuid = None
+        if instance:
+            try:
+                event_uuid = uuid.uuid5(uuid.NAMESPACE_URL, f"roamerx:vehicle:{robot.pk}:{uuid.UUID(str(instance))}")
+            except (ValueError, TypeError, AttributeError):
+                raise ValidationError({"alert_instance_id": "Invalid vehicle alert UUID"})
+            existing = InspectionEvent.objects.filter(event_id=event_uuid, robot=locked_robot).first()
+            if existing:
+                return existing, False
+        existing = None if instance else AlertService._recent_bicycle_event(locked_robot)
         if existing:
             return AlertService._merge_bicycle_event(existing, detection), False
 
@@ -322,6 +357,7 @@ class AlertService:
             else (detection.get("label") or detection.get("type") or "AI识别事件")
         )
         event = InspectionEvent.objects.create(
+            event_id=event_uuid or uuid.uuid4(),
             robot=locked_robot,
             title=_resolved_label,
             event_type=detection.get("type", "generic_detection"),
@@ -346,9 +382,11 @@ class AlertService:
                 **detection,
                 "navigation_context": telemetry_event_location(robot, detection.get("event_time") or reported_at),
                 "alert_aggregation": {
-                    "confirmed_frames": 3,
+                    "confirmed_frames": detection.get("confirmed_frames", 3),
+                    "confirmation_window_seconds": detection.get("confirmation_window_seconds"),
+                    "reminder_sequence": detection.get("reminder_sequence"),
                     "merged_reports": 1,
-                    "cooldown_seconds": _bicycle_alert_cooldown_seconds(),
+                    "cooldown_seconds": 300 if instance else _bicycle_alert_cooldown_seconds(),
                     "created_at": timezone.now().isoformat(),
                 },
             },
@@ -370,7 +408,7 @@ class AlertService:
 
         locked_robot = Robot.objects.select_for_update().get(pk=robot.pk)
         detection = payload.get("detection") or {}
-        if is_bicycle_alert(payload):
+        if is_bicycle_alert(payload) and not detection.get("alert_instance_id"):
             cooling_event = AlertService._recent_bicycle_event(locked_robot)
             if cooling_event:
                 return AlertService._merge_bicycle_event(cooling_event, detection), False

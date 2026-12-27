@@ -99,16 +99,22 @@ def test_unknown_class_id_falls_back_to_index() -> None:
     assert detections[0].label == "2"
 
 
+def test_person_and_vehicle_overlap_does_not_suppress_either_category():
+    predictions = np.stack([_box_row(100, 100, 40, 40, [0.98, 0.1]),
+                            _box_row(101, 101, 40, 40, [0.1, 0.95])])
+    assert {item.label for item in _parse(predictions)} == {'person', 'bicycle'}
+
+
 def test_coco_vehicle_indexes_keep_their_real_labels() -> None:
-    predictions = np.zeros((3, 84), dtype=np.float32)
-    for class_id in (1, 2, 3):
+    predictions = np.zeros((4, 84), dtype=np.float32)
+    for index, class_id in enumerate((1, 2, 3, 7)):
         scores = [0.0] * 80
         scores[class_id] = 0.95
-        predictions[class_id - 1] = _box_row(100 * class_id, 100, 40, 40, scores)
+        predictions[index] = _box_row(100 * (index + 1), 100, 40, 40, scores)
 
     detections = _parse(predictions, class_names=list(COCO80_CLASS_NAMES))
 
-    assert {item.label for item in detections} == {"bicycle", "car", "motorcycle"}
+    assert {item.label for item in detections} == {"bicycle", "car", "motorcycle", "truck"}
     assert {item.label for item in detections} == VEHICLE_ALERT_CLASSES
 
 

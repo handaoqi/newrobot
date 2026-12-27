@@ -7,10 +7,13 @@ import time
 from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any
+from pathlib import Path
 
 import cv2
 
 from .audio_commands import AudioCommandClient
+from .alert_outbox import VehicleAlertOutbox
+from .object_classes import DETECTION_CLASSES
 from .config import AppConfig
 from .control import CommandServer
 from .detector import YoloDetector
@@ -483,6 +486,7 @@ def detection_worker(
     runtime_state: RuntimeState,
     error_queue: Queue[BaseException],
     latest_capture: LatestFrameCapture,
+    alert_outbox: VehicleAlertOutbox,
 ) -> None:
     last_frame_at = time.perf_counter()
     last_frame_id = 0
@@ -502,18 +506,6 @@ def detection_worker(
         while not stop_event.is_set():
             with person_mode_lock:
                 person_detection_enabled = person_mode_state["enabled"]
-            cooldown_remaining = detector.event_cooldown_remaining()
-            if cooldown_remaining > 0:
-                LOGGER.info(
-                    "bicycle alert cooldown pausing detection remaining_s=%.2f",
-                    cooldown_remaining,
-                )
-                stop_event.wait(cooldown_remaining)
-                inference_limiter.reset()
-                if stop_event.is_set():
-                    break
-                LOGGER.info("bicycle alert cooldown expired, resuming detection")
-                continue
             target_inference_rate_hz = selected_inference_rate_hz(
                 detector.config.detection.inference_rate_hz,
                 detector.config.detection.person_follow_inference_rate_hz,
@@ -545,24 +537,19 @@ def detection_worker(
             last_frame_id = sample.frame_id
 
             detect_started_at = time.perf_counter()
-            result = detector.detect(frame)
+            result = detector.detect(frame, frame_id=sample.frame_id, observed_at=sample.read_at)
             live_tracks = [
                 track
                 for track in (result.tracked_objects or [])
-                if str(track.label).lower() in {"bicycle", "car", "motorcycle"}
+                if str(track.label).lower() in DETECTION_CLASSES
             ]
             if person_detection_enabled:
                 if person_detector is not None:
                     person_result = person_detector.detect(result.preview_frame)
                     result.preview_frame = person_result.preview_frame
                     result.target_count += person_result.target_count
+                    live_tracks = [track for track in live_tracks if track.label != 'person']
                     live_tracks.extend(person_result.tracked_objects or [])
-                else:
-                    live_tracks.extend(
-                        track
-                        for track in (result.tracked_objects or [])
-                        if str(track.label).lower() == "person"
-                    )
             client.send_person_detections(
                 live_tracks,
                 captured_at_unix=sample.captured_at_unix,
@@ -622,22 +609,25 @@ def detection_worker(
             runtime_state.update_status(runtime_status="warning")
             for event in result.events:
                 snapshot_started_at = time.perf_counter()
-                event = detector.enrich_with_snapshot(event)
+                try:
+                    alert_outbox.enqueue(event)
+                    runtime_state.set_degraded('vehicle_alert_storage', False)
+                    sent = True
+                except Exception:
+                    detector.alert_policy.retry_enqueue(event.detection.track_id)
+                    runtime_state.set_degraded('vehicle_alert_storage', True)
+                    LOGGER.exception('unable to persist vehicle alert instance=%s', event.detection.alert_instance_id)
+                    sent = False
                 snapshot_elapsed = time.perf_counter() - snapshot_started_at
                 snapshot_seconds += snapshot_elapsed
-                send_started_at = time.perf_counter()
-                sent = client.send(detections=[event.detection])
-                send_elapsed = time.perf_counter() - send_started_at
-                telemetry_seconds += send_elapsed
                 LOGGER.info(
-                    "edge_perf detection_event_sent frame=%d source_frame_id=%d track_id=%s sent=%s "
-                    "snapshot_ms=%.1f telemetry_total_ms=%.1f event_time=%s",
+                    "edge_perf detection_event_queued frame=%d source_frame_id=%d track_id=%s accepted=%s "
+                    "evidence_queue_ms=%.1f event_time=%s",
                     frame_number,
                     sample.frame_id,
                     event.detection.track_id or "",
                     sent,
                     _milliseconds(snapshot_elapsed),
-                    _milliseconds(send_elapsed),
                     event.detection.event_time,
                 )
             runtime_state.update_status(runtime_status="online")
@@ -768,6 +758,8 @@ def main() -> None:
         except Exception:
             LOGGER.exception("person model load failed, person following disabled")
     client = TelemetryClient(config, runtime_state, sdk_client)
+    alert_outbox = VehicleAlertOutbox(
+        client, Path(config.storage.telemetry_log_path).parent / 'vehicle-alert-outbox.sqlite3')
     pusher = StreamPusher(config)
     audio_command_client = AudioCommandClient(config, pusher)
     command_server = CommandServer(config, sdk_client) if config.control.enable else None
@@ -783,6 +775,8 @@ def main() -> None:
         latest_capture.start()
 
     threads = []
+    threads.append(threading.Thread(target=alert_outbox.run, args=(stop_event,),
+                                    daemon=False, name='vehicle-alert-outbox'))
     if config.telemetry.heartbeat_enabled:
         threads.append(
             threading.Thread(
@@ -805,7 +799,7 @@ def main() -> None:
         threads.append(
             threading.Thread(
                 target=detection_worker,
-                args=(stop_event, detector, person_detector, client, runtime_state, error_queue, latest_capture),
+                args=(stop_event, detector, person_detector, client, runtime_state, error_queue, latest_capture, alert_outbox),
                 daemon=False,
                 name="detection-worker",
             )

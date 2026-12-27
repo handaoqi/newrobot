@@ -8,6 +8,7 @@ import { useToast } from '../composables/useToast'
 import { useMappingAlerts } from '../composables/useMappingAlerts'
 import { audioPreviewResultLabel, waitForAudioPreview } from '../services/audioPreviewState'
 import { resolveBatteryPercent } from '../utils/battery'
+import { detectionLabel, detectionColor } from '../utils/detectionClasses'
 import {
   API_BASE,
   createSpeechCategory,
@@ -147,9 +148,7 @@ const hasActiveNavigationTask = computed(() => {
   return Boolean(latestRobot.value?.current_task_name)
 })
 const assistSessionActive = computed(() => assistActive.value || liveControlMode.value === 'manual_assist')
-const bicycleDetections = computed(() => (liveDetectionState.value?.detections || []).filter((item) =>
-  ['bicycle', 'bike', '自行车'].includes(String(item.label || '').toLowerCase()),
-))
+const visibleDetections = computed(() => (liveDetectionState.value?.detections || []).filter(item => detectionLabel(item)))
 const activeHoldAction = ref('')
 const motionActions = [
   { action: 'move_forward', label: '前进', arrow: '↑', position: 'up', payload: { vx: 0.35 }, hold: true },
@@ -1038,12 +1037,13 @@ function handleVisibilityChange() {
               <div v-if="loadError" class="overview-data-notice" role="alert">{{ loadError }}</div>
 
               <div
-                v-for="detection in bicycleDetections"
+                v-for="detection in visibleDetections"
                 :key="detection.track_id"
                 class="bicycle-detection-box"
-                :style="bicycleDetectionStyle(detection)"
+                :style="{ ...bicycleDetectionStyle(detection), borderColor: detectionColor(detection) }"
+                :data-category="detection.label"
               >
-                <span>自行车 · {{ Math.round(Number(detection.confidence || 0) * 100) }}%</span>
+                <span :title="`${detectionLabel(detection)} · ${Math.round(Number(detection.confidence || 0) * 100)}% · ${detection.track_id}`" :style="{ backgroundColor: detectionColor(detection) }"><strong>{{ detectionLabel(detection) }}</strong><small>{{ detection.track_id?.split('-').at(-1) }} · {{ Math.round(Number(detection.confidence || 0) * 100) }}%</small></span>
               </div>
 
               <div class="video-overlay">
