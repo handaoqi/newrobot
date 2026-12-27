@@ -2,6 +2,7 @@
 Description=RoamerX Edge Agent
 After=network-online.target chrony.service
 Wants=network-online.target chrony.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -19,6 +20,9 @@ Environment=EDGE_CONFIG=/home/dogrobot/runtime/nx-edge/conf/edge-agent.yaml
 ExecStart=/home/dogrobot/edge-agent/start_edge.sh
 Restart=always
 RestartSec=5
+WatchdogSec=180
+NotifyAccess=main
+TimeoutAbortSec=10
 # Keep a bounded core for post-mortem analysis of child ROS containers.
 LimitCORE=infinity
 Environment=ROAMERX_CORE_DIR=/tmp/roamerx-core

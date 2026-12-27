@@ -99,6 +99,7 @@ if "$INSTALL_EDGE_SERVICE"; then
   rsync -a "$REPO_ROOT/edge-agent/systemd/roamerx-edge-agent.service" \
     "$(target_path /tmp/roamerx-edge-agent.service)"
   remote_exec "sudo install -m 0644 /tmp/roamerx-edge-agent.service /etc/systemd/system/roamerx-edge-agent.service && sudo rm -f /run/systemd/system/roamerx-edge-agent.service.d/recovery-source.conf && sudo systemctl daemon-reload && sudo systemctl enable roamerx-edge-agent.service"
+  remote_exec "sudo bash '$EDGE_RELEASE_DIR/edge-agent/tools/install_ros_runtime_overlay.sh'"
 fi
 
 if "$INSTALL_SERVICE"; then

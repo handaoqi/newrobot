@@ -35,6 +35,13 @@ else
     fi
 fi
 
+if [[ -n "${EDGE_ROS_OVERLAY:-}" ]]; then
+    test -f "${EDGE_ROS_OVERLAY}/lib/librmw_zenoh_cpp.so"
+    export AMENT_PREFIX_PATH="${EDGE_ROS_OVERLAY}:${AMENT_PREFIX_PATH:-}"
+    export LD_LIBRARY_PATH="${EDGE_ROS_OVERLAY}/lib:${EDGE_ROS_OVERLAY}/opt/zenoh_cpp_vendor/lib:${LD_LIBRARY_PATH:-}"
+    export PYTHONPATH="${EDGE_ROS_OVERLAY}/local/lib/python3.10/dist-packages:${PYTHONPATH:-}"
+    echo "[start_edge] ROS runtime overlay: ${EDGE_ROS_OVERLAY}"
+fi
 export PYTHONPATH="${EDGE_SOURCE_DIR}:${PYTHONPATH:-}"
 cd "${EDGE_SOURCE_DIR}"
 exec python3 "${EDGE_SOURCE_DIR}/run_edge_agent.py" --config "${EDGE_CONFIG}"

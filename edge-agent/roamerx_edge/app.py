@@ -19,6 +19,7 @@ from .charge_control_adapter import ChargeControlAdapter
 from .command_processor import CommandProcessor
 from .config import EdgeConfig
 from .local_store import LocalStore
+from .lifecycle import StartupPresence, enable_fault_logging
 from .localization_recovery import planar_distance_m, select_recovery_seed
 from .map_coordinate import waypoint_localization_mode
 from .map_activation_adapter import MapActivationAdapter
@@ -108,8 +109,15 @@ def _watchdog_ping() -> None:
 
 
 class EdgeAgentApplication:
-    def __init__(self, config: EdgeConfig, navigation=None, config_path: str = "config.yaml") -> None:
+    def __init__(self, config: EdgeConfig, navigation=None, config_path: str = "config.yaml", stop_event=None) -> None:
         self.config = config
+        self._initialization_started = time.monotonic()
+        self.stop_event = stop_event if stop_event is not None else threading.Event()
+        self._stop_lock = threading.Lock()
+        self._shutdown_stage = "running"
+        self._threads = []
+        self._loop_progress = {}
+        self._startup_presence = None
         self.store = LocalStore(
             config.storage.sqlite_path,
             trajectory_outbox_limit=config.storage.trajectory_outbox_limit,
@@ -121,7 +129,6 @@ class EdgeAgentApplication:
             LOGGER.warning("reconciled unfinished self-healing records: %s", reconciled)
         if pruned["episodes"] or pruned["actions"]:
             LOGGER.info("pruned self-healing detail after daily aggregation: %s", pruned)
-        self.stop_event = threading.Event()
         self.safety_state = RuntimeSafetyState(
             control_mode="autonomous",
             current_map_id=config.robot.current_map_id,
@@ -138,6 +145,9 @@ class EdgeAgentApplication:
             audio_config=config.audio_control,
         )
         self.mqtt = EdgeMqttClient(config, self.store)
+        if navigation is None:
+            self._startup_presence = StartupPresence(self.mqtt, config, self.stop_event, _watchdog_ping)
+            self._startup_presence.start()
         self.ssh_activity = SshActivityBridge(self.mqtt, config)
         self._latest_task_state_event: dict = {}
         self.structured_logs = StructuredLogEmitter(self.mqtt.publish_system_logs)
@@ -153,7 +163,8 @@ class EdgeAgentApplication:
         if navigation is None:
             if not ROS_AVAILABLE:
                 raise RuntimeError("ROS2 is required unless a navigation adapter is injected")
-            rclpy.init(args=None)
+            from rclpy.signals import SignalHandlerOptions
+            rclpy.init(args=None, signal_handler_options=SignalHandlerOptions.NO)
             navigation = RosAdapter(
                 config.ros,
                 config.safety,
@@ -333,8 +344,20 @@ class EdgeAgentApplication:
             flush_seconds=config.telemetry.trajectory_flush_seconds,
         )
         self.alerts = AlertBridge(self.telemetry, self.task_executor, self.mqtt.publish_alert)
-        self.mqtt.set_handlers(self.commands.handle_command, self._handle_sync_message)
-        self._threads: list[threading.Thread] = []
+        if self._startup_presence is None:
+            self.mqtt.set_handlers(self._handle_ready_command, self._handle_sync_message)
+
+    def _handle_ready_command(self, raw):
+        if self.stop_event.is_set():
+            return
+        return self.commands.handle_command(raw)
+
+    def _watchdog_loop(self):
+        while not self.stop_event.wait(2):
+            now = time.monotonic()
+            if all(now - self._loop_progress.get(name, 0) < 60 for name in ("heartbeat", "status")):
+                if self.ros_runtime is None or self.ros_runtime.is_alive():
+                    _watchdog_ping()
 
     @staticmethod
     def _terminate_after_ros_executor_exit(reason: str) -> None:
@@ -363,7 +386,8 @@ class EdgeAgentApplication:
         # non-nominal profile left by the previous process. The generation in
         # /localization/decision makes this conditional and race-safe.
         self._restore_temporary_fusion_profile("edge_startup_reconcile")
-        self.mqtt.connect()
+        if self._startup_presence is None:
+            self.mqtt.connect()
         if not self.mqtt.wait_connected(15):
             LOGGER.warning("MQTT initial connection did not complete within 15 seconds")
         self.task_executor.restore_paused_localization_recovery()
@@ -373,12 +397,16 @@ class EdgeAgentApplication:
         self.charge_control_adapter.observe_power(self.telemetry.latest_power())
         self.power_mode_controller.refresh_service_status(self.telemetry.latest_power())
         self._start_boot_speaker_volume_worker()
+        if self._startup_presence is not None:
+            self._startup_presence.finish()
+        self.mqtt.set_handlers(self._handle_ready_command, self._handle_sync_message)
         self._publish_online()
         self.structured_logs.emit("INFO", "system", "edge.started", "Edge Agent 已启动")
         self.structured_logs.flush()
         self._publish_sync_request()
         _watchdog_ping()
         self._threads = [
+            threading.Thread(target=self._watchdog_loop, daemon=True, name="edge-watchdog"),
             threading.Thread(target=self._heartbeat_loop, daemon=True, name="heartbeat"),
             threading.Thread(target=self._status_loop, daemon=True, name="status"),
             threading.Thread(target=self._trajectory_loop, daemon=True, name="trajectory"),
@@ -390,6 +418,7 @@ class EdgeAgentApplication:
         ]
         for thread in self._threads:
             thread.start()
+        LOGGER.info("Edge initialization complete in %.3fs", time.monotonic() - self._initialization_started)
 
     def _start_boot_speaker_volume_worker(self) -> None:
         """Restore both physical speakers to 100% after every Edge startup.
@@ -432,11 +461,33 @@ class EdgeAgentApplication:
         )
 
     def stop(self) -> None:
+        if not self._stop_lock.acquire(blocking=False):
+            return
+        self.stop_event.set()
+
+        def expired():
+            LOGGER.critical("Edge shutdown exceeded 10 seconds at %s; terminating without destroying live ROS handles", self._shutdown_stage)
+            os._exit(70)
+
+        guard = threading.Timer(10, expired)
+        guard.daemon = True
+        guard.start()
+        try:
+            self._stop_components()
+        except BaseException:
+            LOGGER.exception("Edge shutdown failed at %s; retaining live native handles", self._shutdown_stage)
+            os._exit(70)
+        finally:
+            guard.cancel()
+
+    def _stop_components(self) -> None:
         # ROS is still available here, so release a temporary fusion lease
         # before shutting its executor down. The localization-side TTL remains
         # the final fallback if this best-effort call cannot complete.
+        self._shutdown_stage = "application_workers"
+        if self._startup_presence is not None:
+            self._startup_presence.finish()
         self._restore_temporary_fusion_profile("edge_shutdown")
-        self.stop_event.set()
         self.trajectory.flush_active()
         self.person_follow_controller.stop("edge_shutdown")
         self.task_executor.stop()
@@ -447,9 +498,13 @@ class EdgeAgentApplication:
         self.structured_logs.flush()
         self.mqtt.disconnect()
         if self.ros_runtime:
+            self._shutdown_stage = "ros_executor"
             self.ros_runtime.stop()
+            self._shutdown_stage = "ros_context"
             rclpy.shutdown()
+        self._shutdown_stage = "store"
         self.store.close()
+        self._shutdown_stage = "complete"
 
     def run_forever(self) -> None:
         self.start()
@@ -656,7 +711,7 @@ class EdgeAgentApplication:
     def _heartbeat_loop(self) -> None:
         started = time.monotonic()
         while not self.stop_event.wait(self.config.telemetry.heartbeat_interval_seconds):
-            _watchdog_ping()
+            self._loop_progress["heartbeat"] = time.monotonic()
             context = self.task_executor.context
             self.mqtt.publish_presence(
                 "presence.heartbeat",
@@ -675,7 +730,7 @@ class EdgeAgentApplication:
 
     def _status_loop(self) -> None:
         while not self.stop_event.wait(self.config.telemetry.status_interval_seconds):
-            _watchdog_ping()
+            self._loop_progress["status"] = time.monotonic()
             try:
                 mapping_status = self.mapping_adapter.status()
                 self._observe_mapping_health(mapping_status)
@@ -2430,14 +2485,18 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
-    app = EdgeAgentApplication(EdgeConfig.load(args.config), config_path=args.config)
-
+    stop_event = threading.Event()
     def stop(*_args):
-        app.stop_event.set()
+        stop_event.set()
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
+    config = EdgeConfig.load(args.config)
+    fault_stream = enable_fault_logging(Path(config.storage.sqlite_path).parent / "crashes")
+    app = EdgeAgentApplication(config, config_path=args.config, stop_event=stop_event)
     try:
-        app.run_forever()
+        if not stop_event.is_set():
+            app.run_forever()
     finally:
         app.stop()
+        fault_stream.flush()

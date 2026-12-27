@@ -6954,6 +6954,8 @@ class RosRuntime:
         self.executor = MultiThreadedExecutor(num_threads=5)
         self.executor.add_node(node)
         self._stopped = threading.Event()
+        self._stop_lock = threading.Lock()
+        self._destroyed = False
         self._unexpected_exit_callback = unexpected_exit_callback
         self._exit_reason = "not_started"
         self.thread = threading.Thread(target=self._spin, daemon=True, name="ros-executor")
@@ -7008,7 +7010,21 @@ class RosRuntime:
         self.thread.start()
 
     def stop(self) -> None:
-        self._stopped.set()
-        self.executor.shutdown()
-        self.node.destroy_node()
-        self.thread.join(timeout=3)
+        with self._stop_lock:
+            if self._destroyed:
+                return
+            self._stopped.set()
+            self.executor.wake()
+            if self.thread.ident is not None:
+                self.thread.join(timeout=2)
+            if self.thread.is_alive():
+                raise RuntimeError("ROS executor thread did not stop; retaining live node")
+            if not self.executor.shutdown(timeout_sec=3):
+                raise RuntimeError("ROS callbacks did not finish; retaining live node")
+            # Humble's MultiThreadedExecutor does not close its Python pool.
+            pool = getattr(self.executor, "_executor", None)
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+            self.executor.remove_node(self.node)
+            self.node.destroy_node()
+            self._destroyed = True
