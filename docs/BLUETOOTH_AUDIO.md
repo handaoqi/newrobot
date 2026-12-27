@@ -15,8 +15,10 @@ deploy/3588-motion/deploy.sh
 ssh 3588 'sudo bash /home/firefly/dogrobot-runtime/scripts/install-bluetooth-audio.sh'
 ```
 
-The installer requires PulseAudio, its Bluetooth module, python3-dbus and
-python3-gi. It enables the firefly user manager at boot, keeps PulseAudio
+The installer requires PulseAudio, its Bluetooth module, python3-dbus,
+python3-gi and rtkit. RealtimeKit grants PulseAudio's Bluetooth I/O thread
+its requested realtime priority 5, including after reconnects. It enables
+the firefly user manager at boot, keeps PulseAudio
 alive while idle, and enables the user reconnect timer. It restarts PulseAudio
 when its managed configuration changes. No motion service is involved.
 
@@ -40,6 +42,13 @@ Manual disconnect saves `auto_connect=false`. Connecting from the UI resumes
 automatic reconnection. Only the selected speaker receives alert playback;
 other paired devices are not chosen automatically when it is unavailable.
 
+The speech profile restores standard SBC when a newly connected or idle
+output reports SBC XQ. It never switches codecs on a running stream. This
+retains the tested TG-117 profile after reconnects; it is independent of the
+one-second application buffer. Status includes `codec`,
+`sample_specification`, and `sink_state` so a reconnect cannot silently hide
+a negotiated-profile change. Existing non-XQ codecs are preserved.
+
 ```sh
 ssh 3588 'systemctl --user status roamerx-bluetooth-audio-reconnect.timer'
 ssh 3588 '/home/firefly/dogrobot-runtime/bin/bluetooth-audio --action status'
@@ -55,16 +64,45 @@ reports `active_outputs`, `unavailable_outputs`, and `degraded`. Strict
 
 The coordinator converts speech once, prepares ALSA and Pulse players,
 and sends a common CLOCK_TAI deadline after readiness. Chrony offsets are
-checked before mixing NX and RK3588 outputs. A failed clock check keeps
+checked before mixing NX and RK3588 outputs. A bounded remote CLOCK_TAI
+sample also rejects clock-domain mismatches; SSH timing does not establish
+sub-millisecond acoustic precision. A failed clock check keeps
 the NX output when fallback is allowed. Bluetooth starts early by
 `bluetooth_latency_compensation_ms` (default 150 ms), or its measured Pulse
-latency when greater, capped at 600 ms. Speaker codec buffering varies;
+latency when greater, capped at 3000 ms. Speaker codec buffering varies;
 perceptual synchronization needs calibration with all physical speakers.
 If `sync_enabled=false`, each host schedules using its own clock.
 
+Playback responses retain per-output `start_tai_ns`, the applied
+`latency_compensation_ms`, `target_tai_ns`, and estimated audible start under
+`synchronization.outputs`. `estimated_skew_ms` compares compensated starts
+only when every successful output reports timing in a shared clock domain.
+These are software estimates, not microphone measurements or proof that
+speaker-side codec delays are identical. Missing NX hardware still permits
+both RK3588 outputs, reporting dual playback with NX listed as unavailable.
+
+Bluetooth requests a one-second PCM queue. A three-second, very low-level
+nonzero pre-roll wakes speaker-side silence gates before speech; the same
+stream stays open while awaiting the deadline. A 300 ms tail and a final
+drain preserve the last word. Playback deadlines use the actual PCM duration
+plus 30 seconds, with a separate 15-second progress timeout for resumable
+speech. Application buffering cannot repair radio loss after PulseAudio.
+
 Alerts are spoken audio from the authorized cloud library. Player processes
-and temporary files belong to a unique playback session, and replacement
-alerts cancel the previous session.
+and temporary files belong to a unique playback session. Alerts play FIFO
+and preempt narration. Narration resumes from the beginning of the last
+confirmed sentence after the alert queue drains; a new narration replaces
+the old narration. Existing blocking patrol speech retains FIFO order.
+
+TTS commands retain the full `audio_url` for compatibility and add `segments`
+(text and audio_url), `resume_policy=sentence`, and optional `output_targets`
+using `nx`, `3588` and `3588_bluetooth`. A dedicated Bluetooth request never
+silently selects another speaker. Paused narration remains `running` with
+`response_payload.phase=paused_for_alert`, sentence index and confirmed
+playback position. Text narration bypasses the aggressive alert gain/hard
+clipping filter. Bluetooth-only narration waits up to 30 seconds for an
+unavailable output, preserving the sentence position rather than reporting
+a false successful playback.
 
 ## Wi-Fi AP Coexistence
 

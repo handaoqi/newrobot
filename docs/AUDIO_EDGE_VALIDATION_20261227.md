@@ -78,3 +78,54 @@ Local diagnostic artifacts are retained under
 `production-long.jsonl`, `preemption.jsonl` and `edge-recovery.jsonl`.
 The recovery log also includes earlier failed harness attempts; the final
 completed run is the basis for the results above.
+
+## Follow-up: Playback Regression And Profile Restoration
+
+The user subsequently reported that USB started before Bluetooth and that
+Bluetooth again lost words mid-speech. At this point RR priority 5 and the
+one-second application queue were still active. The Bluetooth output had
+changed to SBC XQ 512 kbps at 48 kHz. Prior successful playback logs showed
+a 44.1 kHz Bluetooth sink, with PulseAudio resampling the 48 kHz speech.
+
+Park narration command 3347 reproduced 699 PulseAudio skip events, totaling
+10804.206 ms of skipped PCM. Its test interval also contained alert
+preemption and an attempted live codec change. Standard SBC alone did not
+immediately remove skips on that existing transport. Consequently the
+evidence does not isolate codec choice as the sole cause. Command completion
+alone must not be treated as proof of intact speech.
+
+The speaker was moved to an unobstructed 0.5-1 metre position. The selected
+TG-117 connection was then disconnected and reconnected, standard SBC at
+44.1 kHz was restored, and volume returned to the previously accepted 65%.
+Neither board nor networking services were restarted. A temporary link-policy
+experiment was reset to the original RSWITCH/SNIFF policy by reconnection.
+The application queue remained one second and realtime scheduling, nonzero
+priming and tail drain were retained.
+
+Post-restoration tests:
+
+- Direct Bluetooth playback of repeated original park PCM completed 67.392
+  seconds with zero PulseAudio skip events.
+- Production command 3349 completed 67.752 seconds on RK3588 USB and TG-117,
+  with zero skip events and correct missing-NX fallback. Compensated software
+  start skew was 2.473591 ms. This is not an acoustic timing measurement.
+- Production command 3350 completed 203.256 seconds of Bluetooth-only park
+  narration, using 18 sentence segments with no preemption in this run.
+  Cursor-scoped PulseAudio logs reported zero skip events and zero skipped
+  milliseconds throughout the test.
+- Command 3351 used the original park audio through the alert-mode dual
+  playback path, including the gain filter and fallback settings used by
+  monitoring previews. It finished with zero skip events and a compensated
+  software start skew of 0.02347 ms. This was a diagnostic command through
+  the production poll/player chain; no alert template binding was changed.
+
+The helper now restores standard SBC when connecting or when background
+reconnection finds an idle SBC XQ output. It does not renegotiate a running
+stream or change other codec families. Status includes negotiated codec,
+sample specification and sink state. The focused audio/Bluetooth/network
+regression passed 87 tests. Hardware link-quality readings remained low even
+during zero-skip playback and were not treated as a dependable signal metric.
+
+Follow-up artifacts share the original diagnostic directory and use the
+prefixes `park-bluetooth-1s-recheck`, `park-sbc-restored`,
+`park-sbc-dual-restored` and `park-sbc-long-restored`.

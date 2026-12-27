@@ -188,6 +188,49 @@ def test_session_volume_restore_does_not_override_manual_adjustments(tmp_path):
         assert pulse.call_count == 2
 
 
+@pytest.mark.parametrize("codec,state,switched", [
+    ("sbc", "IDLE", False), ("sbc_xq_512", "RUNNING", False),
+    ("sbc_xq_512", "SUSPENDED", True), ("sbc_xq_453", "IDLE", True),
+    ("aac", "IDLE", False),
+])
+def test_restore_speech_codec_only_switches_idle_xq_outputs(codec, state, switched):
+    helper = load_helper()
+    with patch.object(helper, "pulse") as pulse:
+        assert helper.BluetoothAudio._restore_speech_codec({
+            "codec": codec, "sink_state": state, "address": ADDRESS,
+        }) is switched
+        if switched:
+            pulse.assert_called_once_with("send-message",
+                "/card/bluez_card.4B_5C_9B_45_47_B0/bluez", "switch-codec", '"sbc"')
+        else:
+            pulse.assert_not_called()
+
+
+def test_sink_snapshot_exposes_negotiated_codec_and_format():
+    helper = load_helper()
+    snapshot = helper.sink_snapshot({"name": "bluez_sink.test", "state": "IDLE",
+        "properties": {"bluetooth.codec": "sbc"}, "sample_specification": "s16le 2ch 44100Hz"},
+        ADDRESS, "TG-117")
+    assert snapshot["codec"] == "sbc"
+    assert snapshot["sample_specification"] == "s16le 2ch 44100Hz"
+    assert snapshot["sink_state"] == "IDLE"
+
+
+def test_reconnect_refreshes_sink_after_codec_change_before_restoring_volume(tmp_path):
+    from unittest.mock import Mock
+    helper = load_helper()
+    controller = helper.BluetoothAudio.__new__(helper.BluetoothAudio)
+    controller.state_path = tmp_path / "speaker.json"
+    controller.save(ADDRESS, "TG-117", volume=65)
+    old = {"online": True, "address": ADDRESS, "codec": "sbc_xq_512", "sink_state": "IDLE"}
+    new = {"online": True, "address": ADDRESS, "codec": "sbc", "sink_state": "IDLE"}
+    controller.status = Mock(side_effect=[{"speaker": old}, {"speaker": new}])
+    controller._restore_session_volume = Mock()
+    with patch.object(helper, "pulse"):
+        assert controller.reconnect()["reconnect"] == "connected"
+    controller._restore_session_volume.assert_called_once_with(new, controller.saved())
+
+
 @pytest.mark.parametrize("address", ["", "x; touch /tmp/injected", "AA:BB:CC:DD:EE"])
 def test_invalid_address_never_reaches_ssh(address):
     with patch("roamerx_edge.audio_control_adapter.subprocess.run") as run:

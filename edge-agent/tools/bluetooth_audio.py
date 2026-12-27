@@ -44,6 +44,9 @@ def sink_snapshot(sink: dict | None, address: str, name: str) -> dict:
     return {
         "online": True, "address": address, "device": name, "sink": sink["name"],
         "sink_index": sink.get("index"),
+        "codec": sink.get("properties", {}).get("bluetooth.codec", ""),
+        "sample_specification": sink.get("sample_specification", ""),
+        "sink_state": sink.get("state", ""),
         "volume_percent": max(0, min(100, round(channel.get("value", 0) * 100 / 65536))),
         "muted": bool(sink.get("mute")),
         "latency_ms": max(0, float((sink.get("latency") or {}).get("actual", 0)) / 1000),
@@ -242,6 +245,11 @@ class BluetoothAudio:
             while time.monotonic() < deadline:
                 sink = speaker_sink(json.loads(pulse("--format=json", "list", "sinks")), address)
                 if sink:
+                    self._restore_speech_codec(sink_snapshot(sink, address, name))
+                    sink = speaker_sink(json.loads(pulse("--format=json", "list", "sinks")), address)
+                    if sink is None:
+                        time.sleep(0.25)
+                        continue
                     pulse("set-default-sink", sink["name"])
                     saved = self.saved()
                     if saved.get("selected_address") == address and isinstance(saved.get("volume_percent"), int):
@@ -277,6 +285,8 @@ class BluetoothAudio:
             return {"reconnect": "paused"}
         snapshot = self.status()
         if snapshot["speaker"]["online"]:
+            if self._restore_speech_codec(snapshot["speaker"]):
+                snapshot = self.status()
             self._restore_session_volume(snapshot["speaker"], saved)
             if "reconnect_retry" in saved:
                 saved.pop("reconnect_retry")
@@ -300,6 +310,18 @@ class BluetoothAudio:
             saved["reconnect_retry"] = {"failures": failures, "not_before_unix": time.time() + delay}
             self._write_saved(saved)
             raise
+
+    @staticmethod
+    def _restore_speech_codec(speaker: dict) -> bool:
+        # Restore the tested speech profile without renegotiating a running stream.
+        if not str(speaker.get("codec", "")).startswith("sbc_xq") or speaker.get("sink_state") == "RUNNING":
+            return False
+        address = str(speaker.get("address", "")).upper()
+        if not ADDRESS.fullmatch(address):
+            raise RuntimeError("Invalid Bluetooth speaker address")
+        path = f"/card/bluez_card.{address.replace(':', '_')}/bluez"
+        pulse("send-message", path, "switch-codec", json.dumps("sbc"))
+        return True
 
     @staticmethod
     def _pulse_instance() -> str:
