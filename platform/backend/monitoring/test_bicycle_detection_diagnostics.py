@@ -181,7 +181,7 @@ class BicycleDetectionDiagnosticApiTests(APITestCase):
         self.assertEqual(BicycleDetectionTestRun.objects.count(), 0)
 
     def test_all_coco_vehicle_alert_group_classes_are_accepted(self):
-        for object_class in ("bicycle", "car", "motorcycle"):
+        for object_class in ("bicycle", "car", "motorcycle", "truck"):
             self.assertTrue(is_bicycle_detection({"object_class": object_class}))
 
     def test_stalled_test_is_marked_failed_after_120_seconds(self):

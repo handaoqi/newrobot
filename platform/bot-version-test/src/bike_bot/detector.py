@@ -800,7 +800,7 @@ class YoloDetector:
     def diagnose_image(self, frame) -> tuple[dict, Any]:
         """Run a side-effect-free one-frame diagnosis for the vehicle alert group.
 
-        All bicycle/car/motorcycle boxes are returned and drawn.  The legacy
+        All bicycle/motorcycle/car/truck boxes are returned and drawn. The legacy
         top-level result remains the highest-confidence target so callers
         which expect one summary keep working.
         """

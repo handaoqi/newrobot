@@ -15,7 +15,7 @@ PHOTO_ALERT_SOURCE_COMPONENT = "event_center_photo_test"
 PHOTO_ALERT_SOURCE_CODE = "PHOTO_DETECTION_ALERT"
 PHOTO_ALERT_EVENT_TYPE = "vehicle_illegal_parking"
 PHOTO_ALERT_TITLE = "自行车告警（照片测试）"
-VEHICLE_ALERT_CLASSES = frozenset({"bicycle", "car", "motorcycle"})
+VEHICLE_ALERT_CLASSES = frozenset({"bicycle", "car", "motorcycle", "truck"})
 
 
 def _eligible_detections(image: BicycleDetectionTestImage) -> list[dict]:
