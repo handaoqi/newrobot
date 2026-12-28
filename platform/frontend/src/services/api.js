@@ -516,6 +516,18 @@ export async function fetchRobotStatus(robotId, { signal } = {}) {
   return request(`/robots/${robotId}/status/`, { signal })
 }
 
+export function fetchMapDisplayGeoreference(mapId, mapVersion) {
+  return request(`/maps/${mapId}/display-georeference/?${new URLSearchParams({ map_version: mapVersion })}`)
+}
+
+export function saveMapDisplayGeoreference(mapId, payload) {
+  return request(`/maps/${mapId}/display-georeference/`, { method: 'PUT', body: JSON.stringify(payload) })
+}
+
+export function disableMapDisplayGeoreference(mapId, mapVersion) {
+  return request(`/maps/${mapId}/display-georeference/?${new URLSearchParams({ map_version: mapVersion })}`, { method: 'DELETE' })
+}
+
 export async function fetchRobotSessions(robotId) {
   return request(`/robots/${robotId}/sessions/`)
 }

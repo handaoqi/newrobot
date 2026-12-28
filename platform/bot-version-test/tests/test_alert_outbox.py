@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
+import json
+import time
 
 import numpy as np
 import pytest
@@ -53,3 +55,30 @@ def test_full_outbox_retains_existing_evidence_and_allows_same_instance_reenqueu
         outbox.enqueue(event)
     assert outbox.deliver_once(now=1)
     assert client.send.call_args.kwargs['detections'][0].alert_instance_id == identifier
+
+
+def test_delayed_outbox_keeps_location_captured_before_delivery(tmp_path, monkeypatch):
+    location_path = tmp_path / "geo-location.json"
+    monkeypatch.setenv("ROAMERX_GEO_LOCATION_PATH", str(location_path))
+    now = time.time()
+    position = {"source": "slam", "status": "valid", "latitude": 31.2, "longitude": 121.4,
+                "sampled_at": now, "coordinate_system": "WGS84", "calibration_version": "cal1"}
+    location_path.write_text(json.dumps({"sampled_at": now, "selected": position, "map_id": "201", "map_version": "v1"}))
+    client = SimpleNamespace(send=Mock(return_value=True))
+    outbox = VehicleAlertOutbox(client, tmp_path / "outbox.sqlite3")
+    event = SimpleNamespace(frame=np.zeros((20, 20, 3), np.uint8), detection=DetectionPayload(
+        type="vehicle_illegal_parking", label="vehicle", confidence=.9, risk_level="medium", alert_instance_id=str(uuid4())))
+    outbox.enqueue(event)
+    location_path.write_text(json.dumps({"sampled_at": now + 10, "selected": {**position, "latitude": 50}}))
+    assert outbox.deliver_once(now=now + 1000)
+    frozen = client.send.call_args.kwargs["detections"][0].navigation_context
+    assert frozen["geo_location"]["latitude"] == 31.2
+    assert frozen["geo_location"]["calibration_version"] == "cal1"
+
+
+def test_missing_or_stale_local_location_does_not_invent_cloud_correlation(tmp_path, monkeypatch):
+    location_path = tmp_path / "geo-location.json"
+    monkeypatch.setenv("ROAMERX_GEO_LOCATION_PATH", str(location_path))
+    assert VehicleAlertOutbox._capture_location() == {}
+    location_path.write_text(json.dumps({"sampled_at": time.time() - 60, "selected": {"latitude": 31}}))
+    assert VehicleAlertOutbox._capture_location() == {}

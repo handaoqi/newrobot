@@ -6,6 +6,7 @@ import { cacheRobotImuSettings, refreshRobotImuCapabilities, refreshRobotLidarCa
 
 import { fetchMapSummaries, fetchRobotCommand, fetchRobotDetail, fetchRobots, fetchRobotSessions, fetchRobotStatus, fetchRoutes, fetchTaskExecution, refreshRobotCameraCapabilities, refreshRobotRealsenseCapabilities, saveRobotCameraSettings, saveRobotRealsenseSettings, sendRobotCommand, startRobotChargingDock } from '../services/api'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
+import RobotGeoLocation from '../components/RobotGeoLocation.vue'
 import { resolveChargingStatus } from '../utils/chargingStatus.js'
 import { waitForWorkMode } from '../services/workModeControl.js'
 
@@ -352,6 +353,8 @@ async function refreshChargeStatus() {
         received_at: latest.status.received_at,
         power: latest.status.power,
         power_mode: latest.status.power_mode,
+        network: latest.status.network,
+        geo_location: latest.status.geo_location,
       },
     }
     recordBatterySample(latest.status.power, latest.status.sampled_at)
@@ -1022,6 +1025,8 @@ onBeforeUnmount(() => {
         <p class="telemetry-freshness" :class="{ stale: !power?.available || !network?.available }">
           {{ statusSampleTime }} · 数据源：机器狗实时遥测
         </p>
+
+        <RobotGeoLocation :key="selectedRobot.id" :location="status?.geo_location" :connection-status="liveStatus?.connection_status" />
 
           <div class="detail-card management-control-card">
           <div class="detail-card-head">

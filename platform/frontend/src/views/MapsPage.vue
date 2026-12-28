@@ -7,6 +7,7 @@ import {
   isActiveMappingState,
 } from '../utils/mappingWorkflowState'
 import { hasRescueMetadata, parseMapDescription } from '../utils/mapDescription'
+import MapGeoReferenceEditor from '../components/MapGeoReferenceEditor.vue'
 import {
   fetchMapSummaries,
   fetchMapSetSummaries,
@@ -2565,6 +2566,7 @@ async function saveCleaner() {
                 <small>可选 map_meta.json、confidence.pgm、semantic_layers.json、topdown_classes.png、report.json、过程 mp4、mapping_trace.json；按文件名自动识别并覆盖当前地图的离线成果。</small>
               </div>
             </div>
+            <MapGeoReferenceEditor v-if="detailTab === 'overview'" :map-id="selectedMap.id" />
             <div v-show="detailTab === 'overview'" v-if="selectedMap.description" class="map-description">
               <template v-if="selectedMapDescription.source">
                 <div><strong>来源:</strong> {{ selectedMapDescription.source === 'edge_mapping' ? 'Edge Agent 建图' : selectedMapDescription.source }}</div>

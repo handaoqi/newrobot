@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { LocateFixed, Minus, Plus } from '@lucide/vue'
 
 import { mapPointToWgs84 } from '../../services/sceneData'
 
@@ -14,6 +15,9 @@ const props = defineProps({
   robotPose: { type: Object, default: null },
   trail: { type: Array, default: () => [] },
   waypoints: { type: Array, default: () => [] },
+  positionMode: { type: Boolean, default: false },
+  geographicPosition: { type: Object, default: null },
+  emptyMessage: { type: String, default: '暂无有效经纬度' },
 })
 
 const host = ref(null)
@@ -27,6 +31,7 @@ const viewport = reactive({ width: 1, height: 1 })
 const drag = reactive({ active: false, x: 0, y: 0 })
 let mounted = false
 let resizeObserver
+const following = ref(true)
 
 function worldSize(level = zoom.value) {
   return TILE_SIZE * (2 ** level)
@@ -97,7 +102,17 @@ function screenPoint(point) {
 
 const routePoints = computed(() => props.waypoints.map(screenPoint).filter(Boolean))
 const trailPoints = computed(() => props.trail.map(screenPoint).filter(Boolean))
-const robotPoint = computed(() => screenPoint(props.robotPose))
+const robotPoint = computed(() => {
+  if (!props.positionMode) return screenPoint(props.robotPose)
+  const pixel = project(props.geographicPosition)
+  return pixel && topLeft.value ? { x: pixel.x - topLeft.value.x, y: pixel.y - topLeft.value.y } : null
+})
+const accuracyRadius = computed(() => {
+  const accuracy = Number(props.geographicPosition?.accuracy_m)
+  return props.positionMode && accuracy > 0
+    ? Math.min(10000, accuracy / (156543.03392 * Math.cos(Number(props.geographicPosition.latitude) * Math.PI / 180) / 2 ** zoom.value))
+    : 0
+})
 const pointsString = points => points.map(point => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(' ')
 const routePath = computed(() => pointsString(routePoints.value))
 const trailPath = computed(() => pointsString(trailPoints.value))
@@ -125,7 +140,8 @@ function resize() {
 }
 
 function recenter() {
-  const pixel = project(mapPointToWgs84({ x: 0, y: 0 }, props.geoReference))
+  following.value = true
+  const pixel = project(props.positionMode ? props.geographicPosition : mapPointToWgs84({ x: 0, y: 0 }, props.geoReference))
   if (pixel) centerPixels.value = normalizedCenter(pixel)
 }
 
@@ -149,6 +165,7 @@ function zoomTo(nextZoom, anchorX = viewport.width / 2, anchorY = viewport.heigh
 function pointerDown(event) {
   if (state.value !== 'ready') return
   host.value?.focus({ preventScroll: true })
+  following.value = false
   drag.active = true
   drag.x = event.clientX
   drag.y = event.clientY
@@ -195,6 +212,7 @@ function panByKeyboard(key) {
 function keyDown(event) {
   const key = event.key.toLowerCase()
   if (!['arrowleft', 'arrowright', 'arrowup', 'arrowdown'].includes(key)) return
+  following.value = false
   panByKeyboard(key)
   event.preventDefault()
 }
@@ -203,12 +221,23 @@ function initialize() {
   state.value = 'loading'
   message.value = ''
   tileError.value = false
-  if (!props.geoReference?.available) {
+  if (props.positionMode && !props.geographicPosition) {
+    state.value = 'unavailable'
+    message.value = props.emptyMessage
+    return
+  }
+  if (!props.positionMode && !props.geoReference?.available) {
     state.value = 'unavailable'
     message.value = '地图缺少锁定的 GNSS 原点'
     return
   }
-  const pixel = project(mapPointToWgs84({ x: 0, y: 0 }, props.geoReference))
+  if (props.positionMode) {
+    const accuracy = Number(props.geographicPosition?.accuracy_m)
+    zoom.value = accuracy > 0
+      ? Math.max(MIN_ZOOM, Math.min(DEFAULT_ZOOM, Math.floor(Math.log2(156543.03392 * Math.cos(Number(props.geographicPosition.latitude) * Math.PI / 180) / (accuracy * 2.5 / 280)))))
+      : props.geographicPosition?.source === 'cellular' ? 12 : DEFAULT_ZOOM
+  }
+  const pixel = project(props.positionMode ? props.geographicPosition : mapPointToWgs84({ x: 0, y: 0 }, props.geoReference))
   if (!pixel) {
     state.value = 'unavailable'
     message.value = '保存地图没有有效经纬度'
@@ -234,6 +263,12 @@ onMounted(() => {
 })
 
 watch(() => props.geoReference, reset, { deep: true })
+watch(() => props.geographicPosition, (next, previous) => {
+  if (!props.positionMode) return
+  if (!next || !previous || next.source !== previous.source) reset()
+  else if (following.value) recenter()
+}, { deep: true })
+watch(() => props.emptyMessage, () => { if (props.positionMode && !props.geographicPosition) reset() })
 
 onBeforeUnmount(() => {
   mounted = false
@@ -246,6 +281,7 @@ onBeforeUnmount(() => {
   <div
     ref="host"
     class="satellite-viewport"
+    :class="{ 'position-mode': positionMode, 'historical-position': geographicPosition?.status === 'historical' }"
     role="application"
     tabindex="0"
     aria-label="卫星地图"
@@ -272,6 +308,7 @@ onBeforeUnmount(() => {
     <svg v-if="state === 'ready'" class="map-overlay" :viewBox="`0 0 ${viewport.width} ${viewport.height}`" aria-hidden="true">
       <polyline v-if="trailPath" :points="trailPath" class="trail-path" />
       <polyline v-if="routePath" :points="routePath" class="route-path" />
+      <circle v-if="robotPoint && accuracyRadius" :cx="robotPoint.x" :cy="robotPoint.y" :r="accuracyRadius" class="accuracy-circle" />
       <circle v-if="robotPoint" :cx="robotPoint.x" :cy="robotPoint.y" r="9" class="robot-point" />
       <circle v-if="robotPoint" :cx="robotPoint.x" :cy="robotPoint.y" r="3" class="robot-core" />
     </svg>
@@ -280,10 +317,10 @@ onBeforeUnmount(() => {
       <span>{{ state === 'loading' ? '定位到已保存地图的经纬度' : message }}</span>
     </div>
     <div v-if="state === 'ready'" class="map-controls">
-      <button type="button" title="放大" aria-label="放大" @click.stop="zoomTo(zoom + 1)">＋</button>
+      <button type="button" title="放大" aria-label="放大" @click.stop="zoomTo(zoom + 1)"><Plus :size="16" /></button>
       <span>{{ zoom }}</span>
-      <button type="button" title="缩小" aria-label="缩小" @click.stop="zoomTo(zoom - 1)">－</button>
-      <button type="button" title="回到保存地图位置" aria-label="回到保存地图位置" @click.stop="recenter">⌖</button>
+      <button type="button" title="缩小" aria-label="缩小" @click.stop="zoomTo(zoom - 1)"><Minus :size="16" /></button>
+      <button type="button" :title="positionMode ? '回到定位位置' : '回到保存地图位置'" :aria-label="positionMode ? '回到定位位置' : '回到保存地图位置'" @click.stop="recenter"><LocateFixed :size="16" /></button>
     </div>
     <div v-if="state === 'ready'" class="map-status">
       <span>{{ centerGeo ? `${centerGeo.latitude.toFixed(6)}, ${centerGeo.longitude.toFixed(6)}` : '—' }}</span>
@@ -296,6 +333,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .satellite-viewport { position: relative; width: 100%; height: 100%; min-height: 520px; overflow: hidden; border-radius: 14px; background: #d8e0e4; cursor: grab; touch-action: none; user-select: none; }
 .satellite-viewport:active { cursor: grabbing; }
+.satellite-viewport.position-mode { min-height: 320px; height: 360px; border-radius: 4px; }
+.accuracy-circle { fill: rgba(39, 178, 176, .15); stroke: #168b89; stroke-width: 2; }
+.historical-position .robot-point { fill: #666; stroke-dasharray: 3 2; }
 .tile-layer { position: absolute; inset: 0; overflow: hidden; }
 .tile-layer.dragging { cursor: grabbing; }
 .satellite-tile { position: absolute; width: 256px; height: 256px; max-width: none; pointer-events: none; }

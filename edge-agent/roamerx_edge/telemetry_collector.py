@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from .config import RobotConfig
 from .protocol import now_iso
 from .safety_policy import RuntimeSafetyState
+from .geo_location import LocationTracker
 
 
 LOCALIZATION_STATUS = {
@@ -99,6 +100,12 @@ class TelemetryCollector:
         self._system_probe_stale_seconds = 30.0
         self._sensor_samples: dict[str, deque[float]] = {}
         self._sensor_details: dict[str, dict] = {}
+        self.geo_tracker = LocationTracker()
+
+    def update_geo_location(self):
+        with self._lock:
+            network = dict(self._network_details)
+        return self.geo_tracker.update(self.localization_diagnostics(), network, self.robot)
 
     def on_sensor_message(self, name: str, **details) -> None:
         now = time.time()
@@ -381,7 +388,7 @@ class TelemetryCollector:
                 max(0, min(100, int(signal_percent))) if signal_percent is not None else None
             )
             self._network_sampled_monotonic = time.monotonic()
-            self._network_details = details
+            self._network_details = {**details, "sampled_at": time.time()}
 
     def on_audio(self, **details) -> None:
         with self._lock:
@@ -472,6 +479,7 @@ class TelemetryCollector:
                 # during mapping. Reusing the last pose timestamp makes the
                 # center reject changing mapping progress as stale telemetry.
                 "sampled_at": now_iso(),
+                "geo_location": self.geo_tracker.snapshot(),
                 "state_version": self._state_version,
                 "pose": {
                     "frame_id": "map",

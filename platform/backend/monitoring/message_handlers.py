@@ -1523,6 +1523,8 @@ def _handle_sync(
             "terminal_reconciled": reconciled and terminal_reconciled,
             "center_timeout_recovered": center_timeout_recovered,
         }
+    from .services.geo_location_service import reference_for_robot
+    response_payload["display_georeference"] = reference_for_robot(robot)
     if publish_response:
         publish_response(
             f"robots/{robot.code}/sync/state",

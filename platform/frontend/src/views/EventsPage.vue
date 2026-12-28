@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import { Expand } from '@lucide/vue'
 
 import { createBicycleDetectionTest, fetchBicycleDetectionTest, fetchEventDetail, fetchEvents, fetchRobots, handleEvent } from '../services/api'
+import { locationSources } from '../services/geoLocation.js'
 
 const route = useRoute()
 
@@ -730,7 +731,13 @@ onBeforeUnmount(() => {
               <Expand :size="18" class="satellite-expand" aria-hidden="true" />
             </button>
             <div v-else class="event-satellite-image event-satellite-empty"></div>
-            <p v-if="getSatelliteImage(selectedEvent) && selectedEvent.navigation_context?.rtk" class="event-rtk-coordinate">
+            <p v-if="selectedEvent.navigation_context?.geo_location" class="event-rtk-coordinate">
+              WGS84 · {{ selectedEvent.navigation_context.geo_location.latitude }}，{{ selectedEvent.navigation_context.geo_location.longitude }}
+              · {{ locationSources[selectedEvent.navigation_context.geo_location.source] || selectedEvent.navigation_context.geo_location.source }}
+              · {{ selectedEvent.navigation_context.geo_location.status === 'historical' ? '历史位置' : '告警发生时位置' }}
+              <template v-if="selectedEvent.navigation_context.geo_location.accuracy_m"> · 精度约 {{ selectedEvent.navigation_context.geo_location.accuracy_m }} 米</template>
+            </p>
+            <p v-else-if="getSatelliteImage(selectedEvent) && selectedEvent.navigation_context?.rtk" class="event-rtk-coordinate">
               WGS84 · {{ selectedEvent.navigation_context.rtk.latitude }}，{{ selectedEvent.navigation_context.rtk.longitude }}
             </p>
           </div>

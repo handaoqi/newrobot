@@ -380,7 +380,11 @@ class AlertService:
             frame_height=frame_height,
             raw_detection={
                 **detection,
-                "navigation_context": telemetry_event_location(robot, detection.get("event_time") or reported_at),
+                "navigation_context": (
+                    freeze_location(detection.get("navigation_context"), detection.get("event_time") or reported_at)
+                    if "navigation_context" in detection
+                    else telemetry_event_location(robot, detection.get("event_time") or reported_at)
+                ),
                 "alert_aggregation": {
                     "confirmed_frames": detection.get("confirmed_frames", 3),
                     "confirmation_window_seconds": detection.get("confirmation_window_seconds"),

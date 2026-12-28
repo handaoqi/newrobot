@@ -1590,6 +1590,12 @@ class RobotSessionSerializer(serializers.ModelSerializer):
 
 
 class RobotStatusSerializer(serializers.ModelSerializer):
+    geo_location = serializers.SerializerMethodField()
+
+    def get_geo_location(self, obj):
+        from .services.geo_location_service import location_for_status
+        return location_for_status(obj)
+
     task_execution_id = serializers.UUIDField(source="task_execution.id", read_only=True, allow_null=True)
     localization_quality = serializers.SerializerMethodField()
     raw_rtk = serializers.SerializerMethodField()
@@ -1693,6 +1699,7 @@ class RobotStatusSerializer(serializers.ModelSerializer):
             "audio",
             "navigation",
             "power_mode",
+            "geo_location",
             "ros_ready",
             "nav_ready",
             "emergency_stop",

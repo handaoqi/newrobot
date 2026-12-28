@@ -16,6 +16,7 @@ from typing import Callable
 from .config import AudioControlConfig, ChargeControlConfig, TelemetryConfig
 from .audio_control_adapter import bluetooth_audio_payload
 from .telemetry_collector import TelemetryCollector
+from .modem_probe import parse_cells
 
 
 LOGGER = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ class SystemTelemetryProbe:
         self._last_legacy_status: dict[str, int | bool | None] = {}
         self._last_legacy_status_at = 0.0
         self._power_poll_lock = threading.Lock()
+        self._modem_identity = {}
 
     def poll(self) -> None:
         try:
@@ -362,16 +364,10 @@ class SystemTelemetryProbe:
                 "positive_contact": int(positive)}
 
     def _poll_network(self) -> None:
-        serial_script = (
-            'stty -F "$1" 115200 raw -echo; '
-            'timeout 2 cat "$1" & reader=$!; sleep 0.2; '
-            'printf "AT+CSQ\\rAT+QNWINFO\\rAT+QENG=\\\"servingcell\\\"\\r" > "$1"; '
-            'wait "$reader"'
-        )
-        result = self.runner(
-            ["timeout", "3", "bash", "-c", serial_script, "_", self.config.modem_at_device],
-            4,
-        )
+        command = ["python3", "-m", "roamerx_edge.modem_probe", self.config.modem_at_device]
+        if not self._modem_identity:
+            command.append("--identity")
+        result = self.runner(command, 4)
         csq_match = re.search(r"\+CSQ:\s*(\d+),", result.stdout)
         network_match = re.search(r'\+QNWINFO:\s*"([^"]+)"', result.stdout)
         if not csq_match and not network_match:
@@ -379,19 +375,19 @@ class SystemTelemetryProbe:
         csq = int(csq_match.group(1)) if csq_match else None
         signal_percent = None if csq is None or csq == 99 else round(min(csq, 31) * 100 / 31)
         raw_type = network_match.group(1) if network_match else ""
-        network_type = {
-            "NR5G-SA": "5G SA",
-            "NR5G-NSA": "5G NSA",
-            "FDD LTE": "4G LTE",
-            "TDD LTE": "4G LTE",
-        }.get(raw_type, raw_type or "蜂窝网络")
-        serving = re.search(r'\+QENG:\s*"servingcell"[^\r\n]*', result.stdout)
+        network_type = {"NR5G-SA": "5G SA", "NR5G-NSA": "5G NSA",
+                        "FDD LTE": "4G LTE", "TDD LTE": "4G LTE"}.get(raw_type, raw_type or "蜂窝网络")
+        cells = parse_cells(result.stdout)
+        firmware = re.search(r"RG255[A-Z0-9_]*R\d+[A-Z0-9_.]*", result.stdout)
+        if firmware:
+            self._modem_identity["firmware"] = firmware.group(0)
+        self._modem_identity.setdefault("model", "Quectel RG255AA-CN")
         self.telemetry.on_network(
-            network_type,
-            signal_percent,
-            csq=csq,
-            modem="Quectel RG255AA-CN",
-            serving_cell=serving.group(0) if serving else None,
+            network_type, signal_percent, csq=csq, modem=self._modem_identity["model"],
+            serving_cell="\n".join(cell["raw"] for cell in cells) or None, cells=cells,
+            module_capabilities={**self._modem_identity, "gnss": "not_verified",
+                                 "builtin_lbs": "not_verified", "external_lbs": "disabled",
+                                 "queried_at": time.time()},
             source=self.config.modem_at_device,
         )
 

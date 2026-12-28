@@ -78,6 +78,7 @@ class DetectionPayload:
     confirmed_frames: int | None = None
     confirmation_window_seconds: float | None = None
     reminder_sequence: int | None = None
+    navigation_context: dict | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
@@ -90,7 +91,7 @@ class DetectionPayload:
         if self.track_id is None:
             result.pop("track_id", None)
         result.pop("local_snapshot_path", None)
-        for name in ("alert_instance_id", "confirmed_frames", "confirmation_window_seconds", "reminder_sequence"):
+        for name in ("alert_instance_id", "confirmed_frames", "confirmation_window_seconds", "reminder_sequence", "navigation_context"):
             if result.get(name) is None:
                 result.pop(name, None)
         return result

@@ -77,6 +77,8 @@ def _capture(telemetry, task_executor, now):
         "route_name": str(route.get("route_name") or "") if navigating else "",
     }
     raw_pose = diagnostics.get("raw_pose") or {}
+    if getattr(telemetry, "geo_tracker", None) is not None:
+        result["geo_location"] = telemetry.update_geo_location().get("selected")
     stamp = _stamp(raw_pose.get("sampled_at"))
     x, y = _number(raw_pose.get("x")), _number(raw_pose.get("y"))
     fresh_pose = (stamp is not None and -1 <= now - stamp <= 3

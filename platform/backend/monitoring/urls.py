@@ -1,4 +1,5 @@
 from django.urls import path
+from .geo_views import MapDisplayGeoreferenceView, RobotGeoLocationView
 from .sensor_views import RobotImuCapabilitiesView, RobotImuSettingsView, RobotLidarCapabilitiesView, RobotLidarSettingsView
 
 from .views import (
@@ -176,6 +177,8 @@ from .validation_views import (
 )
 
 urlpatterns = [
+    path("robots/<int:robot_id>/geo-location/", RobotGeoLocationView.as_view()),
+    path("maps/<int:map_id>/display-georeference/", MapDisplayGeoreferenceView.as_view()),
     path("health/", health_check),
     path("auth/login/", LoginView.as_view()),
     path("auth/logout/", LogoutView.as_view()),

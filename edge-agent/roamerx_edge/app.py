@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .alert_bridge import AlertBridge
 from .alert_location import capture_alert_location
+from .geo_location import LocationTracker
 from .audio_control_adapter import AudioControlAdapter
 from .charge_control_adapter import ChargeControlAdapter
 from .command_processor import CommandProcessor
@@ -135,6 +136,7 @@ class EdgeAgentApplication:
             current_map_version=config.robot.current_map_version,
         )
         self.telemetry = TelemetryCollector(config.robot, self.safety_state)
+        self.telemetry.geo_tracker = LocationTracker(Path(config.storage.sqlite_path).parent / "geo-location.json")
         self.telemetry.configure_system_probe_staleness(
             config.telemetry.system_probe_stale_seconds
         )
@@ -412,6 +414,7 @@ class EdgeAgentApplication:
             threading.Thread(target=self._trajectory_loop, daemon=True, name="trajectory"),
             threading.Thread(target=self._outbox_loop, daemon=True, name="outbox"),
             threading.Thread(target=self._system_telemetry_loop, daemon=True, name="system-telemetry"),
+            threading.Thread(target=self._geo_location_loop, daemon=True, name="geo-location"),
             threading.Thread(target=self._boundary_loop, daemon=True, name="navigation-boundary"),
             threading.Thread(target=self._log_flush_loop, daemon=True, name="structured-log-flush"),
             threading.Thread(target=self._ssh_activity_loop, daemon=True, name="ssh-activity"),
@@ -687,6 +690,8 @@ class EdgeAgentApplication:
         elif message_type == "trajectory.ack":
             self.trajectory.handle_ack(payload)
         elif message_type == "sync.response":
+            if "display_georeference" in payload:
+                self.telemetry.geo_tracker.set_reference(payload["display_georeference"])
             action = payload.get("action")
             self.task_executor.reconcile_center_state_version(
                 str(payload.get("task_execution_id") or ""),
@@ -707,6 +712,14 @@ class EdgeAgentApplication:
                 except Exception:
                     LOGGER.exception("failed to reconcile task state from center")
             # continue/hold/report_only intentionally never auto-start motion after process restart.
+
+    def _geo_location_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.telemetry.update_geo_location()
+            except Exception:
+                LOGGER.warning("geographic location update failed", exc_info=True)
+            self.stop_event.wait(1)
 
     def _heartbeat_loop(self) -> None:
         started = time.monotonic()

@@ -745,6 +745,16 @@ class MapData(BaseTimestampModel):
         return self.name
 
 
+class MapDisplayGeoreference(BaseTimestampModel):
+    map_data = models.ForeignKey(MapData, related_name="display_georeferences", on_delete=models.CASCADE)
+    map_version = models.CharField(max_length=128)
+    enabled = models.BooleanField(default=True)
+    reference = models.JSONField(default=dict)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["map_data", "map_version"], name="unique_map_display_georef")]
+
+
 class MapSceneInput(BaseTimestampModel):
     """User supplied point cloud and camera alignment inputs for a street-block build."""
 

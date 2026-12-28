@@ -10,6 +10,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from ..models import RobotStatusLatest
+from .geo_location_service import normalize_position, valid_position
 
 
 def _time(value):
@@ -45,6 +46,10 @@ def freeze_location(context, occurred_at) -> dict:
         "pose", "waypoint_index", "nearest_waypoint", "segment", "location_description",
     ) if key in context}
     result["location_description"] = str(result.get("location_description") or "")[:2000]
+    geo = normalize_position(context.get("geo_location"), captured.timestamp())
+    if valid_position(geo):
+        result["geo_location"] = geo
+        result["satellite_map"] = {"status": "pending", "url": "", "attempts": 0}
     rtk = context.get("rtk")
     if isinstance(rtk, dict) and valid_rtk(rtk):
         try:

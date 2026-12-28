@@ -7,6 +7,8 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+import os
+from datetime import datetime, timezone
 
 import cv2
 
@@ -38,6 +40,8 @@ class VehicleAlertOutbox:
             connection.close()
 
     def enqueue(self, event):
+        if event.detection.navigation_context is None:
+            event.detection.navigation_context = self._capture_location()
         ok, encoded = cv2.imencode('.jpg', event.frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
         if not ok:
             raise RuntimeError("vehicle evidence JPEG encoding failed")
@@ -49,6 +53,20 @@ class VehicleAlertOutbox:
                 raise RuntimeError("vehicle alert outbox is full")
             connection.execute('INSERT OR IGNORE INTO vehicle_alerts(id,detection,jpeg) VALUES (?,?,?)',
                                (detection['alert_instance_id'], json.dumps(detection), encoded.tobytes()))
+
+    @staticmethod
+    def _capture_location():
+        path = Path(os.getenv("ROAMERX_GEO_LOCATION_PATH", "/home/dogrobot/runtime/nx-edge/data/edge-agent/geo-location.json"))
+        now = time.time()
+        try:
+            raw = json.loads(path.read_text())
+            if not -1 <= now - float(raw["sampled_at"]) <= 3:
+                return {}
+            return {"captured_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                    "map_id": raw.get("map_id"), "map_version": raw.get("map_version"),
+                    "pose": raw.get("pose"), "geo_location": raw.get("selected")}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
 
     def deliver_once(self, now=None):
         now = time.time() if now is None else now
