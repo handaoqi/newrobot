@@ -10,8 +10,10 @@ let timer
 onMounted(() => { timer = setInterval(() => { now.value = Date.now() / 1000 }, 1000) })
 onBeforeUnmount(() => clearInterval(timer))
 const module = computed(() => props.location?.module || {})
+const rtkQualities = { fixed: '固定解', float: '浮点解', standalone: '单点解', invalid: '无效解' }
 const rows = computed(() => [
   { key: 'selected', label: '当前采用位置', value: props.location?.selected },
+  { key: 'rtk', label: 'RTK 定位', value: props.location?.sources?.rtk || { source: 'rtk', status: 'no_fix' } },
   { key: 'module_gnss', label: '5G 模组定位', value: props.location?.sources?.module_gnss || { status: 'not_verified' } },
   { key: 'cellular', label: '基站定位', value: props.location?.sources?.cellular || { status: 'no_free_resolver' } },
 ].map(row => {
@@ -36,6 +38,7 @@ function sampleTime(point) { return point ? new Date(Number(point.sampled_at) * 
             <div class="geo-result-title"><b>{{ row.label }}</b><span :class="{ current: row.point?.status === 'valid' }">{{ row.state }}</span></div>
             <p v-if="row.point" class="coordinates">{{ row.point.latitude.toFixed(6) }}, {{ row.point.longitude.toFixed(6) }} · WGS84</p>
             <p v-else>暂无经纬度</p>
+            <small v-if="row.key === 'rtk' && rtkQualities[row.value?.quality]">{{ rtkQualities[row.value.quality] }}</small>
             <small v-if="row.point">{{ locationSources[row.point.source] || row.point.source }} · {{ row.point.accuracy_m ? `精度约 ${row.point.accuracy_m} 米` : '精度未知' }}</small>
             <time v-if="row.point">{{ sampleTime(row.point) }} · {{ Math.floor(row.point.age_seconds) }} 秒前</time>
           </div>
