@@ -8,6 +8,7 @@ from roamerx_edge.task_executor import TaskExecutor
 
 def _application():
     app = EdgeAgentApplication.__new__(EdgeAgentApplication)
+    app._loop_progress = {}
     app._latest_task_state_event = {}
     app.task_executor = SimpleNamespace(
         context=SimpleNamespace(

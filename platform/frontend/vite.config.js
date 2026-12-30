@@ -77,6 +77,10 @@ export default defineConfig(({ mode }) => {
       host: '0.0.0.0',
       port: 5173,
       proxy: {
+        '/map-tiles/': {
+          target: process.env.VITE_MAP_TILE_PROXY_TARGET || 'http://39.107.250.69:8088',
+          changeOrigin: true,
+        },
         '/webterm-ws/': {
           target: 'ws://127.0.0.1:8766',
           ws: true,

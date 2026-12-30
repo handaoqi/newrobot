@@ -1,0 +1,19 @@
+[Unit]
+Description=RoamerX read-only 25-hour cellular location acceptance observation
+After=roamerx-edge-agent.service
+
+[Service]
+Type=simple
+User=dogrobot
+WorkingDirectory=/home/dogrobot/edge-agent
+ExecStart=/usr/bin/python3 -m roamerx_edge.geo_acceptance --hours 25
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/dogrobot/runtime/nx-edge/data/geo-acceptance
+IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,6 +31,7 @@ CHARGE_COMMAND_TYPES = {"charge.start", "charge.stop"}
 POWER_COMMAND_TYPES = {"power.mode"}
 MOTION_CONTROL_COMMAND_TYPES = {"motion.start", "motion.stop"}
 AUDIO_COMMAND_TYPES = {"audio.volume", "audio.bluetooth"}
+GEO_COMMAND_TYPES = {"geo_location.align_heading", "geo_location.reanchor", "geo_location.reset_imu"}
 CAMERA_COMMAND_TYPES = {"camera.config", "camera.capabilities", "realsense.config", "realsense.capabilities"}
 TELEOP_COMMAND_TYPES = {
     "teleop.takeover_enter",
@@ -70,6 +72,7 @@ COMMAND_TYPES = (
     | POWER_COMMAND_TYPES
     | MOTION_CONTROL_COMMAND_TYPES
     | AUDIO_COMMAND_TYPES
+    | GEO_COMMAND_TYPES
     | CAMERA_COMMAND_TYPES
     | TELEOP_COMMAND_TYPES
 )
@@ -172,6 +175,10 @@ def validate_command(envelope: MessageEnvelope) -> None:
         raise ProtocolError("INVALID_MESSAGE", "expires_at must be after issued_at")
     if not isinstance(payload["command"], dict):
         raise ProtocolError("INVALID_MESSAGE", "command must be object")
+    if envelope.message_type == "geo_location.align_heading":
+        heading = payload["command"].get("heading_deg")
+        if isinstance(heading, bool) or not isinstance(heading, (int, float)) or not math.isfinite(heading) or not 0 <= heading < 360:
+            raise ProtocolError("INVALID_MESSAGE", "heading_deg must be finite and within [0, 360)")
     if envelope.message_type == "task.start":
         route = payload["command"].get("route_snapshot")
         waypoints = route.get("waypoints") if isinstance(route, dict) else None

@@ -132,3 +132,34 @@ class GeoLocationTests(TestCase):
             response = client.get(f"/api/robots/{self.robot.pk}/geo-location/")
             self.assertEqual(response.data["sources"]["cellular"]["status"], "no_free_resolver")
             external.assert_not_called()
+
+    def test_device_modem_and_provider_failures_survive_the_api_without_coordinates(self):
+        client = APIClient()
+        client.force_authenticate(get_user_model().objects.create_user(username="modem-geo"))
+        RobotStatusLatest.objects.create(robot=self.robot, sampled_at=self.when, raw_payload={
+            "geo_location": {"sources": {
+                "module_gnss": {"source": "module_gnss", "status": "no_coordinates"},
+                "cellular": {"source": "cellular", "status": "credentials_required", "provider": "opencellid"},
+            }, "selected": {"status": "unavailable", "source": None}},
+        })
+        response = client.get(f"/api/robots/{self.robot.pk}/geo-location/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["sources"]["module_gnss"]["status"], "no_coordinates")
+        self.assertEqual(response.data["sources"]["cellular"]["provider"], "opencellid")
+        self.assertNotIn("latitude", response.data["selected"])
+
+    def test_country_city_and_refresh_evidence_survive_status_normalization(self):
+        client = APIClient()
+        client.force_authenticate(get_user_model().objects.create_user(username="place-geo"))
+        description = {"status": "valid", "coordinate_key": "31.200,121.400", "country": "China",
+                       "city": "Shanghai", "district": "Pudong", "provider": "google"}
+        point = {**self.point, "source": "cellular", "lookup_at": self.when.timestamp() - 1800,
+                 "refresh_interval_seconds": 3600, "refresh_policy": "stationary"}
+        RobotStatusLatest.objects.create(robot=self.robot, sampled_at=self.when,
+            raw_payload={"geo_location": {"description": description, "selected": point,
+                                          "sources": {"cellular": point}}})
+        response = client.get(f"/api/robots/{self.robot.pk}/geo-location/")
+        self.assertEqual(response.data["description"], description)
+        self.assertEqual(response.data["selected"]["status"], "valid")
+        self.assertEqual(response.data["selected"]["refresh_interval_seconds"], 3600)
+        self.assertEqual(response.data["selected"]["lookup_at"], point["lookup_at"])

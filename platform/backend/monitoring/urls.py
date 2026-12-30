@@ -1,5 +1,5 @@
 from django.urls import path
-from .geo_views import MapDisplayGeoreferenceView, RobotGeoLocationView
+from .geo_views import AmapConfigurationView, AmapSecurityProxyView, MapDisplayGeoreferenceView, RobotGeoLocationView, SceneMapConfigurationView
 from .sensor_views import RobotImuCapabilitiesView, RobotImuSettingsView, RobotLidarCapabilitiesView, RobotLidarSettingsView
 
 from .views import (
@@ -177,6 +177,9 @@ from .validation_views import (
 )
 
 urlpatterns = [
+    path("map-services/amap/", AmapConfigurationView.as_view()),
+    path("map-services/scene-map-config/", SceneMapConfigurationView.as_view()),
+    path("amap-service/<path:resource>", AmapSecurityProxyView.as_view()),
     path("robots/<int:robot_id>/geo-location/", RobotGeoLocationView.as_view()),
     path("maps/<int:map_id>/display-georeference/", MapDisplayGeoreferenceView.as_view()),
     path("health/", health_check),

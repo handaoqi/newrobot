@@ -10,7 +10,7 @@ import threading
 import time
 
 EARTH_RADIUS_M = 6378137.0
-SOURCES = ("rtk", "slam", "module_gnss", "standalone_gnss", "cellular")
+SOURCES = ("rtk", "slam", "module_gnss", "standalone_gnss", "cellular_imu", "cellular")
 LOGGER = logging.getLogger(__name__)
 
 
@@ -33,6 +33,48 @@ def timestamp(value):
         return parsed.timestamp() if parsed.tzinfo else None
     except (ValueError, TypeError):
         return None
+
+
+def coordinate_key(value):
+    if not isinstance(value, dict) or value.get("coordinate_system") != "WGS84":
+        return None
+    lat, lon = number(value.get("latitude")), number(value.get("longitude"))
+    if lat is None or lon is None or not -85.05112878 <= lat <= 85.05112878 or not -180 <= lon <= 180:
+        return None
+    return f"{lat:.3f},{lon:.3f}"
+
+
+def geographic_location_description(point, description):
+    if coordinate_key(point) is None or point.get("status") not in {"valid", "historical", "stale"}:
+        return ""
+    parts = []
+    if isinstance(description, dict) and description.get("status") == "valid" and description.get("coordinate_key") == coordinate_key(point):
+        address = description.get("formatted_address")
+        if not isinstance(address, str) or not address.strip():
+            address = " · ".join(dict.fromkeys(str(description.get(key) or "").strip() for key in ("country", "city", "district") if description.get(key)))
+        if address:
+            parts.append("附近参考地址：" + address.strip()[:512])
+        units = []
+        raw_units = description.get("units")
+        for unit in raw_units[:5] if isinstance(raw_units, list) else []:
+            if not isinstance(unit, dict) or not isinstance(unit.get("name"), str) or not unit["name"].strip():
+                continue
+            distance = number(unit.get("distance_m"))
+            name = unit["name"].strip()[:128]
+            units.append(name + (f"（约 {distance:.0f} 米）" if distance is not None and 0 <= distance <= 500 else ""))
+        if units:
+            parts.append("周边参考地点：" + "、".join(dict.fromkeys(units)))
+        if description.get("stale"):
+            parts.append("缓存地址")
+    if not parts:
+        parts.append(f"WGS84 {number(point['latitude']):.6f}, {number(point['longitude']):.6f}")
+    label = {"rtk": "RTK", "slam": "已标定地图定位", "module_gnss": "模组 GNSS", "standalone_gnss": "GNSS",
+             "cellular": "基站参考位置", "cellular_imu": "BMI088 推算"}.get(point.get("source"), "定位参考位置")
+    accuracy = number(point.get("accuracy_m")) or number(point.get("anchor_accuracy_m"))
+    parts.append(label + (f"，参考精度约 {accuracy:g} 米" if accuracy is not None and accuracy > 0 else "，绝对精度未知"))
+    if point.get("status") != "valid":
+        parts.append("历史位置")
+    return "；".join(parts)[:2000]
 
 
 def position(value, source, now, ttl=3):
@@ -89,6 +131,7 @@ class LocationTracker:
         self.last_confirmation = None
         self._last_persisted = 0
         self._snapshot = {}
+        self.description = {}
         if self.path:
             try:
                 saved = json.loads(self.path.read_text())
@@ -105,6 +148,10 @@ class LocationTracker:
     def set_reference(self, reference):
         with self._lock:
             self.reference = deepcopy(reference or {})
+
+    def set_description(self, description):
+        with self._lock:
+            self.description = deepcopy(description or {})
 
     def snapshot(self):
         with self._lock:
@@ -130,9 +177,15 @@ class LocationTracker:
                 "module_gnss": position(network.get("module_gnss") or {"status": "not_verified"}, "module_gnss", now),
                 "standalone_gnss": position(rtk if quality == "standalone" else {}, "standalone_gnss", now),
                 "cellular": position(network.get("cellular_location") or {"status": "no_free_resolver"}, "cellular", now, 30),
+                "cellular_imu": position(network.get("cellular_imu") or {"status": "disabled"}, "cellular_imu", now),
             }
             valid = [key for key in SOURCES if sources[key]["status"] == "valid"]
             best = valid[0] if valid else None
+            hold_estimate = (best == "cellular" and self.last and self.last.get("source") == "cellular_imu"
+                             and (number(sources["cellular"].get("lookup_at")) or 0)
+                             <= (number(self.last.get("anchor_lookup_at")) or 0))
+            if hold_estimate:
+                best = None
             if best and self.current_source in valid and SOURCES.index(best) < SOURCES.index(self.current_source):
                 sample_key = (best, sources[best].get("sampled_at"))
                 if self.pending != best:
@@ -154,7 +207,13 @@ class LocationTracker:
             else:
                 selected = {"status": "unavailable", "source": None}
                 self.current_source = None
+            description = deepcopy(self.description)
+            if description.get("status") != "disabled" and description.get("coordinate_key") != coordinate_key(selected):
+                description = {"status": "pending" if "latitude" in selected else "unavailable"}
             self._snapshot = {"schema_version": 1, "sampled_at": now, "selected": selected,
+                              "description": description,
+                              "location_description": geographic_location_description(selected, description),
+                              "inertial": deepcopy(network.get("inertial_location_state") or {}),
                               "map_id": str(robot.current_map_id), "map_version": robot.current_map_version,
                               "pose": deepcopy(diagnostics.get("raw_pose") or {}),
                               "sources": sources, "module": network.get("module_capabilities") or {

@@ -62,9 +62,19 @@ class VehicleAlertOutbox:
             raw = json.loads(path.read_text())
             if not -1 <= now - float(raw["sampled_at"]) <= 3:
                 return {}
-            return {"captured_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+            result = {"captured_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
                     "map_id": raw.get("map_id"), "map_version": raw.get("map_version"),
                     "pose": raw.get("pose"), "geo_location": raw.get("selected")}
+            point = raw.get("selected") if isinstance(raw.get("selected"), dict) else {}
+            description = raw.get("description") if isinstance(raw.get("description"), dict) else {}
+            key = f"{float(point['latitude']):.3f},{float(point['longitude']):.3f}" if point.get("latitude") is not None and point.get("longitude") is not None else None
+            if key and description.get("status") == "valid" and description.get("coordinate_key") == key:
+                result["geo_description"] = description
+                result["navigation_description"] = ""
+                text = raw.get("location_description") or ("附近参考地址：" + str(description.get("formatted_address") or ""))
+                result["geo_location_description"] = str(text)[:2000]
+                result["location_description"] = result["geo_location_description"]
+            return result
         except (OSError, ValueError, KeyError, TypeError):
             return {}
 

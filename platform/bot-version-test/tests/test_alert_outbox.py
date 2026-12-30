@@ -63,7 +63,10 @@ def test_delayed_outbox_keeps_location_captured_before_delivery(tmp_path, monkey
     now = time.time()
     position = {"source": "slam", "status": "valid", "latitude": 31.2, "longitude": 121.4,
                 "sampled_at": now, "coordinate_system": "WGS84", "calibration_version": "cal1"}
-    location_path.write_text(json.dumps({"sampled_at": now, "selected": position, "map_id": "201", "map_version": "v1"}))
+    address = {"status": "valid", "coordinate_key": "31.200,121.400", "formatted_address": "示例路10号",
+               "units": [{"name": "示例研究院", "distance_m": 169}]}
+    location_path.write_text(json.dumps({"sampled_at": now, "selected": position, "map_id": "201", "map_version": "v1",
+        "description": address, "location_description": "附近参考地址：示例路10号；周边参考地点：示例研究院（约169米）"}))
     client = SimpleNamespace(send=Mock(return_value=True))
     outbox = VehicleAlertOutbox(client, tmp_path / "outbox.sqlite3")
     event = SimpleNamespace(frame=np.zeros((20, 20, 3), np.uint8), detection=DetectionPayload(
@@ -74,6 +77,8 @@ def test_delayed_outbox_keeps_location_captured_before_delivery(tmp_path, monkey
     frozen = client.send.call_args.kwargs["detections"][0].navigation_context
     assert frozen["geo_location"]["latitude"] == 31.2
     assert frozen["geo_location"]["calibration_version"] == "cal1"
+    assert frozen["geo_description"]["formatted_address"] == "示例路10号"
+    assert "示例研究院" in frozen["location_description"]
 
 
 def test_missing_or_stale_local_location_does_not_invent_cloud_correlation(tmp_path, monkeypatch):

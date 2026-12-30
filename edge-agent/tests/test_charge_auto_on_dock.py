@@ -7,6 +7,7 @@ import pytest
 
 from roamerx_edge.charge_control_adapter import ChargeControlAdapter
 from roamerx_edge.config import ChargeControlConfig
+from roamerx_edge.protocol import ProtocolError
 
 
 class FakePowerMode:
@@ -15,6 +16,7 @@ class FakePowerMode:
         self.stage = stage
         self.mode = mode
         self.transition_state = transition_state
+        self.recovery = {}
 
     def snapshot(self):
         return {
@@ -22,6 +24,7 @@ class FakePowerMode:
             "charge_stage": self.stage,
             "mode": self.mode,
             "transition_state": self.transition_state,
+            **self.recovery,
         }
 
     def set_auto_charge_enabled(self, enabled):
@@ -29,6 +32,10 @@ class FakePowerMode:
 
     def set_charge_stage(self, stage, detail=""):
         self.stage = stage
+
+    def set_charge_recovery(self, pending, **fields):
+        self.recovery = {"normal_restore_pending": pending,
+                         **{f"normal_restore_{key}": value for key, value in fields.items()}}
 
 
 def dock_power(percent, **overrides):
@@ -41,7 +48,10 @@ def dock_power(percent, **overrides):
         "charge_pin": 1,
         "negative_contact": 1,
         "positive_contact": 1,
-        "charger_controller_active": False,
+        "charger_controller_active": True,
+        "dock_feedback_valid": True,
+        "dock_feedback_age_seconds": 0.0,
+        "dock_contact_confirmed": True,
         "thermal_protection": False,
     }
     power.update(overrides)
@@ -77,6 +87,34 @@ def make_adapter(**config_overrides):
         "dock_ready": False,
     }
     return adapter, started
+
+
+def test_start_constructor_failure_clears_pending_request_and_retains_error():
+    mode = FakePowerMode()
+    adapter = ChargeControlAdapter(ChargeControlConfig(), mode)
+    error = ProtocolError("CHARGE_AT_UNRESPONSIVE", "AT+ROLE? timeout")
+    adapter._set_legacy_pile_state = Mock(side_effect=error)
+    adapter._audit = Mock()
+    with pytest.raises(ProtocolError) as caught:
+        adapter.start()
+    assert caught.value is error
+    assert not adapter._pending_charge
+    assert adapter._pending_charge_started_at is None
+    assert mode.stage == "error"
+    assert not mode.auto
+    adapter._audit.assert_called_once_with("charge_start_error", error=str(error))
+
+
+@pytest.mark.parametrize("state,action", [
+    ("lying", "legacy-lying"),
+    ("return", "legacy-return"),
+    ("unknown", "legacy-unknown"),
+])
+def test_state_commands_are_distinct_from_read_only_status(state, action):
+    adapter = ChargeControlAdapter(ChargeControlConfig(), FakePowerMode())
+    adapter._run = Mock(return_value={"ok": True})
+    adapter._set_legacy_pile_state(state)
+    assert adapter._run.call_args.args[1].endswith(" " + action)
 
 
 def record_posture(adapter):
@@ -119,6 +157,58 @@ def test_auto_charge_with_confirmed_contact_does_not_lie_down():
 
     assert wait_for(lambda: started)
     assert posture == []
+
+
+def test_standby_unknown_uses_bounded_protocol_probe_without_posture():
+    adapter, started = make_adapter(mode="cooling_standby", percent=20, samples=3)
+    posture = record_posture(adapter)
+    for index in range(3):
+        adapter.observe_power(dock_power(19, power_sample_id=str(index), legacy_charge_module="unknown",
+                                        charge_pin=0, positive_contact=0, dock_contact_confirmed=False))
+    assert wait_for(lambda: started)
+    assert started == ["start"]
+    assert posture == []
+    assert adapter._pending_contact_timeout == 20
+    assert adapter.power_mode.snapshot()["mode"] == "cooling_standby"
+
+
+@pytest.mark.parametrize("changes", [
+    {"dock_feedback_age_seconds": 11}, {"bluetooth_connected": False},
+    {"dock_feedback_valid": False}, {"positive_contact": None},
+])
+def test_standby_probe_requires_complete_fresh_live_communication(changes):
+    adapter, started = make_adapter(mode="cooling_standby", percent=20)
+    power = dock_power(19, legacy_charge_module="unknown", charge_pin=0,
+                       positive_contact=0, dock_contact_confirmed=False)
+    power.update(changes)
+    for _ in range(3):
+        adapter.observe_power(power)
+    assert not started
+
+
+def test_waiting_for_current_times_out_without_changing_work_mode():
+    mode = FakePowerMode(auto=True, stage="waiting_current", mode="normal")
+    adapter = ChargeControlAdapter(ChargeControlConfig(), mode)
+    adapter._waiting_current_since = time.monotonic() - 31
+    adapter._rollback_charge_async = Mock()
+    adapter.observe_power(dock_power(19))
+    adapter._rollback_charge_async.assert_called_once_with("等待充电电流超时")
+    assert mode.mode == "normal"
+
+
+@pytest.mark.parametrize("stage", ["waiting_for_dock", "starting_charge", "waiting_current"])
+def test_restart_resumes_bounded_contact_or_current_confirmation(stage):
+    mode = FakePowerMode(auto=stage == "waiting_current", stage=stage, mode="cooling_standby")
+    adapter = ChargeControlAdapter(ChargeControlConfig(), mode)
+    adapter._start_dock_monitor = Mock()
+    adapter.reconcile_startup()
+    if stage == "waiting_current":
+        assert adapter._waiting_current_since is not None
+        adapter._start_dock_monitor.assert_not_called()
+    else:
+        assert adapter._pending_charge
+        assert adapter._pending_contact_timeout == 20
+        adapter._start_dock_monitor.assert_called_once()
 
 
 def test_rollback_does_not_automatically_stand_up():
@@ -210,6 +300,67 @@ def test_auto_charge_skipped_when_battery_is_above_threshold():
     assert started == []
 
 
+@pytest.mark.parametrize("mode", ["normal", "cooling_standby"])
+def test_idle_window_includes_time_before_battery_crosses_threshold(monkeypatch, mode):
+    adapter, started = make_adapter(mode=mode, percent=20, samples=3)
+    adapter.set_idle_provider(lambda: True)
+    posture = record_posture(adapter)
+    now = [1000.0]
+    monkeypatch.setattr("roamerx_edge.charge_control_adapter.time.monotonic", lambda: now[0])
+
+    adapter.observe_power(dock_power(25, charger_controller_mode="arc_platform"))
+    now[0] += 600
+    adapter.observe_power(dock_power(20, charger_controller_mode="arc_platform"))
+    assert started == []
+    assert adapter._idle_since == 1000.0
+
+    for _ in range(3):
+        adapter.observe_power(dock_power(19, charger_controller_mode="arc_platform"))
+    if adapter._auto_charge_thread:
+        adapter._auto_charge_thread.join(timeout=2)
+
+    if mode == "cooling_standby":
+        assert started == []
+        assert posture == []
+        return
+    assert started == ["start"]
+    assert posture == ["lie_down"]
+    audit = adapter._audit.call_args
+    assert audit.args == ("auto_charge_attempt",)
+    assert audit.kwargs["idle_s"] == 600.0
+    assert audit.kwargs["blind"] is True
+
+
+@pytest.mark.parametrize("idle_failure", [False, RuntimeError("navigation unavailable")])
+def test_activity_above_battery_threshold_resets_accumulated_idle(monkeypatch, idle_failure):
+    adapter, started = make_adapter(percent=20, samples=3)
+    provider = Mock(return_value=True)
+    adapter.set_idle_provider(provider)
+    now = [1000.0]
+    monkeypatch.setattr("roamerx_edge.charge_control_adapter.time.monotonic", lambda: now[0])
+    adapter.observe_power(dock_power(25))
+    assert adapter._idle_since == 1000.0
+
+    now[0] += 700
+    provider.return_value = False
+    provider.side_effect = idle_failure if isinstance(idle_failure, Exception) else None
+    adapter.observe_power(dock_power(25))
+    assert adapter._idle_since is None
+
+    now[0] += 1
+    provider.side_effect = None
+    provider.return_value = True
+    adapter.observe_power(dock_power(20))
+    now[0] += 1
+    for _ in range(3):
+        adapter.observe_power(dock_power(19, charger_controller_mode="arc_platform"))
+
+    assert started == []
+    assert adapter._auto_charge_thread is None
+    assert adapter._idle_since == 1701.0
+    assert adapter._audit.call_args.kwargs["reason"] == "waiting_idle_for_blind"
+
+
 def test_auto_charge_skipped_while_a_task_is_active():
     adapter, started = make_adapter()
     adapter.set_idle_provider(lambda: False)
@@ -258,7 +409,8 @@ def test_ready_standby_skips_idle_provider_and_requires_three_low_battery_sample
     assert adapter._auto_charge_thread is None
 
     adapter.observe_power(dock_power(19))
-    adapter._auto_charge_thread.join(timeout=2)
+    if adapter._auto_charge_thread:
+        adapter._auto_charge_thread.join(timeout=2)
 
     assert started == ["start"]
     idle_provider.assert_not_called()
@@ -304,7 +456,7 @@ def test_returning_to_normal_mode_restores_idle_check_and_resets_samples():
     assert audit.kwargs["idle_source"] == "idle_provider"
 
 
-def test_standby_preserves_blind_attempt_wait_and_contact_timeout():
+def test_standby_without_contact_does_not_request_posture_after_the_idle_window():
     adapter, started = make_adapter(mode="cooling_standby", percent=20, idle_seconds=600, samples=3)
     adapter.set_idle_provider(Mock(return_value=False))
     posture = record_posture(adapter)
@@ -318,11 +470,96 @@ def test_standby_preserves_blind_attempt_wait_and_contact_timeout():
     make_idle_for(adapter, 700)
     for _ in range(3):
         adapter.observe_power(dock_power(19, charge_pin=0))
-    adapter._auto_charge_thread.join(timeout=2)
+    assert adapter._auto_charge_thread is None
 
+    assert started == []
+    assert posture == []
+
+
+@pytest.mark.parametrize("state", [1, 2])
+def test_arc_confirmed_contact_starts_low_battery_charge_without_blind_wait_or_posture(state):
+    adapter, started = make_adapter(percent=20, samples=3, blind=False)
+    posture = record_posture(adapter)
+    adapter.set_idle_provider(lambda: True)
+    power = dock_power(19, charger_controller_mode="arc_platform", arc_platform_active=True,
+                       arc_dock_state=state, arc_dock_error_code=0, arc_dock_error="")
+    for _ in range(3):
+        adapter.observe_power(power)
+    adapter._auto_charge_thread.join(timeout=2)
     assert started == ["start"]
-    assert posture == ["lie_down"]
-    assert adapter._pending_contact_timeout == adapter.config.dock_contact_wait_timeout_seconds
+    assert posture == []
+    assert adapter._audit.call_args.kwargs["blind"] is False
+
+
+@pytest.mark.parametrize("mode", ["arc_platform", "legacy"])
+@pytest.mark.parametrize("fault", [
+    {"charger_controller_active": False}, {"dock_feedback_valid": False},
+    {"dock_feedback_age_seconds": 11.0}, {"dock_feedback_age_seconds": None},
+    {"dock_contact_confirmed": None}, {"available": False},
+])
+def test_stale_or_unavailable_contact_does_not_start_automatic_charge(mode, fault):
+    adapter, started = make_adapter(percent=20, samples=3, blind=False)
+    adapter.set_idle_provider(lambda: True)
+    power = dock_power(19, charger_controller_mode=mode, arc_platform_active=True,
+                       arc_dock_state=1, arc_dock_error_code=0, **fault)
+    for _ in range(3):
+        adapter.observe_power(power)
+    assert started == []
+    assert adapter._auto_charge_thread is None
+
+
+@pytest.mark.parametrize("state,error", [(0, 0), (3, 0), (4, 0), (5, 0), (1, 1)])
+def test_arc_noncontact_or_error_does_not_accept_cached_legacy_poles(state, error):
+    adapter, started = make_adapter(percent=20, samples=3, blind=False)
+    adapter.set_idle_provider(lambda: True)
+    power = dock_power(19, charger_controller_mode="arc_platform", arc_platform_active=True,
+                       arc_dock_state=state, arc_dock_error_code=error)
+    for _ in range(3):
+        adapter.observe_power(power)
+    assert started == []
+
+
+def test_repeated_observation_of_one_power_sample_does_not_satisfy_confirmation():
+    adapter, started = make_adapter(percent=20, samples=3)
+    adapter.set_idle_provider(lambda: True)
+    for _ in range(10):
+        adapter.observe_power(dock_power(19, power_sample_id="same"))
+    assert started == []
+    adapter.observe_power(dock_power(19, power_sample_id="second"))
+    assert started == []
+    adapter.observe_power(dock_power(19, power_sample_id="third"))
+    adapter._auto_charge_thread.join(timeout=2)
+    assert started == ["start"]
+
+
+def test_already_charging_bms_does_not_start_another_charge_request():
+    adapter, started = make_adapter(percent=20, samples=3)
+    adapter.set_idle_provider(lambda: True)
+    for _ in range(5):
+        adapter.observe_power(dock_power(19, charging=True))
+    assert started == []
+
+
+def test_failed_blind_attempt_posture_does_not_enable_the_charge_controller():
+    adapter, started = make_adapter(percent=20, samples=3)
+    adapter.set_idle_provider(lambda: True)
+    adapter.set_posture_handlers(Mock(side_effect=RuntimeError("motion unavailable")), Mock())
+    make_idle_for(adapter, 700)
+    for _ in range(3):
+        adapter.observe_power(dock_power(19, charge_pin=0))
+    adapter._auto_charge_thread.join(timeout=2)
+    assert started == []
+    assert adapter._auto_charge_active is False
+
+
+def test_manual_disconnect_while_auto_charge_prepares_prevents_a_late_start():
+    adapter, started = make_adapter(percent=20, samples=3)
+    adapter.set_idle_provider(lambda: True)
+    adapter._latest_power = dock_power(19)
+    adapter._manual_disconnect_inhibit_until = time.monotonic() + 300
+    adapter._auto_charge_on_dock(19)
+    assert started == []
+    assert adapter._auto_charge_active is False
 
 
 @pytest.mark.parametrize("missing", [
@@ -409,22 +646,26 @@ def test_full_charge_stays_down_when_stand_up_disabled():
     adapter, _ = make_adapter()
     adapter.config.auto_charge_stand_up_after_full_charge = False
     posture = record_posture(adapter)
-    adapter.stop = lambda manual=False: {"ok": True}
+    adapter.stop = Mock(return_value={"ok": True})
+    adapter._set_charge_recovery(True, source="full_charge")
     adapter._auto_charge_active = True
 
     adapter._finish_full_charge()
 
     assert posture == []
     assert adapter._auto_charge_active is False
+    adapter.stop.assert_called_once_with(manual=False)
 
 
 def test_full_charge_does_not_stand_up_even_with_legacy_option_enabled():
     adapter, _ = make_adapter()
     posture = record_posture(adapter)
-    adapter.stop = lambda manual=False: {"ok": True}
+    adapter.stop = Mock(return_value={"ok": True})
+    adapter._set_charge_recovery(True, source="full_charge")
     adapter._auto_charge_active = True
     adapter.config.auto_charge_stand_up_after_full_charge = True
 
     adapter._finish_full_charge()
 
     assert posture == []
+    adapter.stop.assert_called_once_with(manual=False)

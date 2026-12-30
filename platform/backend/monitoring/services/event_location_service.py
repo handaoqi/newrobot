@@ -10,7 +10,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from ..models import RobotStatusLatest
-from .geo_location_service import normalize_position, valid_position
+from .geo_location_service import finite, normalize_position, valid_position
 
 
 def _time(value):
@@ -49,7 +49,29 @@ def freeze_location(context, occurred_at) -> dict:
     geo = normalize_position(context.get("geo_location"), captured.timestamp())
     if valid_position(geo):
         result["geo_location"] = geo
-        result["satellite_map"] = {"status": "pending", "url": "", "attempts": 0}
+        result["satellite_map"] = {"status": "pending", "url": "", "attempts": 0, "preferred_provider": "amap", "mode": "hybrid"}
+        description = context.get("geo_description")
+        identity = f"{float(geo['latitude']):.3f},{float(geo['longitude']):.3f}"
+        if isinstance(description, dict) and description.get("status") == "valid" and description.get("coordinate_key") == identity:
+            saved = {key: str(description[key])[:512] for key in (
+                "status", "coordinate_key", "provider", "country", "country_code", "city", "region", "district", "township",
+                "road", "street_number", "formatted_address", "refresh_error") if isinstance(description.get(key), str)}
+            saved["stale"] = description.get("stale") is True
+            saved["queried_at"] = finite(description.get("queried_at"))
+            saved["units"] = []
+            units = description.get("units")
+            for unit in units[:5] if isinstance(units, list) else []:
+                if not isinstance(unit, dict) or not isinstance(unit.get("name"), str):
+                    continue
+                item = {key: str(unit[key])[:512] for key in ("id", "name", "type", "address") if isinstance(unit.get(key), str)}
+                item["distance_m"] = finite(unit.get("distance_m"))
+                saved["units"].append(item)
+            result["geo_description"] = saved
+            result["geo_location_description"] = str(context.get("geo_location_description") or "")[:2000]
+    if "navigation_description" in context:
+        result["navigation_description"] = str(context.get("navigation_description") or "")[:2000]
+        result["location_description"] = "；".join(part for part in (
+            result["navigation_description"], result.get("geo_location_description")) if part)[:2000]
     rtk = context.get("rtk")
     if isinstance(rtk, dict) and valid_rtk(rtk):
         try:
@@ -58,7 +80,7 @@ def freeze_location(context, occurred_at) -> dict:
             received_age = math.inf
         if -1 <= received_age <= 3:
             result["rtk"] = deepcopy(rtk)
-            result["satellite_map"] = {"status": "pending", "url": "", "attempts": 0}
+            result["satellite_map"] = {"status": "pending", "url": "", "attempts": 0, "preferred_provider": "amap", "mode": "hybrid"}
     return result
 
 

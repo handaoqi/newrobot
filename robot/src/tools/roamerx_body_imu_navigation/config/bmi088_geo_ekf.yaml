@@ -1,0 +1,33 @@
+bmi088_geo_filter:
+  ros__parameters:
+    frequency: 50.0
+    sensor_timeout: 0.10
+    two_d_mode: false
+    publish_tf: false
+    publish_acceleration: false
+    predict_to_current_time: false
+    print_diagnostics: true
+    map_frame: bmi088_map_unused
+    odom_frame: bmi088_odom
+    base_link_frame: bmi088_link
+    world_frame: bmi088_odom
+    imu0: /imu/bmi088/inertial_input
+    imu0_config: [false, false, false,
+                  true, true, false,
+                  false, false, false,
+                  true, true, true,
+                  true, true, true]
+    imu0_queue_size: 1000
+    imu0_nodelay: true
+    imu0_differential: false
+    imu0_relative: false
+    imu0_remove_gravitational_acceleration: false
+    gravitational_acceleration: 9.81
+    twist0: /bmi088_geolocation/zero_velocity
+    twist0_config: [false, false, false,
+                    false, false, false,
+                    true, true, true,
+                    false, false, false,
+                    false, false, false]
+    twist0_queue_size: 10
+    twist0_nodelay: true

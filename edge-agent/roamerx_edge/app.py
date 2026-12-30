@@ -15,6 +15,7 @@ from pathlib import Path
 from .alert_bridge import AlertBridge
 from .alert_location import capture_alert_location
 from .geo_location import LocationTracker
+from .modem_location import ModemLocationProbe
 from .audio_control_adapter import AudioControlAdapter
 from .charge_control_adapter import ChargeControlAdapter
 from .command_processor import CommandProcessor
@@ -146,6 +147,7 @@ class EdgeAgentApplication:
             config.charge_control,
             audio_config=config.audio_control,
         )
+        self.modem_location = ModemLocationProbe(config.telemetry, self.telemetry, store=self.store)
         self.mqtt = EdgeMqttClient(config, self.store)
         if navigation is None:
             self._startup_presence = StartupPresence(self.mqtt, config, self.stop_event, _watchdog_ping)
@@ -182,6 +184,7 @@ class EdgeAgentApplication:
                 unexpected_exit_callback=self._terminate_after_ros_executor_exit,
             )
         self.navigation = navigation
+        self.modem_location.reset_imu_service = getattr(navigation, "reset_geographic_imu", None)
         self.map_activation_adapter = MapActivationAdapter(config, self.safety_state, config_path)
         self.navigation_stack_adapter = NavigationStackAdapter(config.navigation_stack)
         self._localization_recovery_lock = threading.Lock()
@@ -317,6 +320,7 @@ class EdgeAgentApplication:
         self.audio_control_adapter = AudioControlAdapter(config.audio_control)
         self.safety = SafetyPolicy(config.safety, self.safety_state)
         self.commands = CommandProcessor(
+            geographic_adapter=self.modem_location,
             robot_id=config.robot.id,
             store=self.store,
             safety=self.safety,
@@ -381,6 +385,7 @@ class EdgeAgentApplication:
         # Report liveness before and during that work, or systemd would kill us.
         _watchdog_ping()
         self.power_mode_controller.reconcile_startup()
+        self.charge_control_adapter.reconcile_startup()
         if self.ros_runtime:
             self.ros_runtime.start()
             self.navigation.wait_until_ready(timeout_seconds=10.0)
@@ -414,7 +419,11 @@ class EdgeAgentApplication:
             threading.Thread(target=self._trajectory_loop, daemon=True, name="trajectory"),
             threading.Thread(target=self._outbox_loop, daemon=True, name="outbox"),
             threading.Thread(target=self._system_telemetry_loop, daemon=True, name="system-telemetry"),
+            threading.Thread(target=self._power_telemetry_loop, daemon=True, name="power-telemetry"),
             threading.Thread(target=self._geo_location_loop, daemon=True, name="geo-location"),
+            threading.Thread(target=self._modem_location_loop, daemon=True, name="modem-location"),
+            threading.Thread(target=self._cellular_location_loop, daemon=True, name="cellular-location"),
+            threading.Thread(target=self._location_description_loop, daemon=True, name="location-description"),
             threading.Thread(target=self._boundary_loop, daemon=True, name="navigation-boundary"),
             threading.Thread(target=self._log_flush_loop, daemon=True, name="structured-log-flush"),
             threading.Thread(target=self._ssh_activity_loop, daemon=True, name="ssh-activity"),
@@ -560,9 +569,7 @@ class EdgeAgentApplication:
         action("stand_up")
 
     def _refresh_charge_power(self) -> dict:
-        power = self.system_telemetry.poll_power()
-        self.power_mode_controller.refresh_service_status(power)
-        return power
+        return self.system_telemetry.poll_power()
 
     def _handle_charge_started(self, result: dict) -> None:
         self.task_executor.report_docking_charge(
@@ -572,9 +579,9 @@ class EdgeAgentApplication:
         )
 
     def _finish_docking_undock(self) -> None:
-        """Charge control restores normal services without initiating posture changes."""
+        """Clear docking bookkeeping without changing posture or work mode."""
         self._docking_undock_pending = False
-        LOGGER.info("full charge complete; normal work mode restored")
+        LOGGER.info("full charge complete; selected work mode preserved")
 
     def _publish_online(self) -> None:
         self.mqtt.publish_presence(
@@ -716,9 +723,34 @@ class EdgeAgentApplication:
     def _geo_location_loop(self) -> None:
         while not self.stop_event.is_set():
             try:
+                self.modem_location.poll_inertial()
                 self.telemetry.update_geo_location()
             except Exception:
                 LOGGER.warning("geographic location update failed", exc_info=True)
+            self.stop_event.wait(1)
+
+    def _modem_location_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.modem_location.poll_native()
+            except Exception:
+                LOGGER.warning("modem position query failed", exc_info=True)
+            self.stop_event.wait(max(0.5, self.config.telemetry.modem_location_poll_seconds))
+
+    def _cellular_location_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.modem_location.poll_cellular()
+            except Exception:
+                LOGGER.warning("cellular position lookup failed", exc_info=True)
+            self.stop_event.wait(1)
+
+    def _location_description_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.modem_location.poll_description()
+            except Exception:
+                LOGGER.warning("geographic description lookup failed", exc_info=True)
             self.stop_event.wait(1)
 
     def _heartbeat_loop(self) -> None:
@@ -982,10 +1014,16 @@ class EdgeAgentApplication:
             )
             if self.stop_event.wait(interval):
                 break
-            self.system_telemetry.poll()
-            power = self.telemetry.latest_power()
-            self.charge_control_adapter.observe_power(power)
-            self.power_mode_controller.refresh_service_status(power)
+            self.system_telemetry.poll(include_power=False)
+            self.power_mode_controller.refresh_service_status(self.telemetry.latest_power())
+
+    def _power_telemetry_loop(self) -> None:
+        while not self.stop_event.wait(1.0):
+            try:
+                power = self.system_telemetry.poll_power()
+                self.charge_control_adapter.observe_power(power)
+            except Exception:
+                LOGGER.warning("failed to refresh battery/dock feedback", exc_info=True)
 
     def _observe_mapping_health(self, mapping_status: dict) -> None:
         progress = mapping_status.get("save_progress") or {}

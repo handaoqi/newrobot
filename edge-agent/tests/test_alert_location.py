@@ -48,6 +48,29 @@ def test_navigation_snapshot_contains_distances_and_is_immutable():
     assert snapshot["rtk"]["latitude"] == 31.2
 
 
+def test_alert_freezes_detailed_address_and_nearby_units_from_the_same_coordinate():
+    telemetry, executor, _ = fixtures()
+    position = {"latitude": 31.2, "longitude": 121.4, "source": "cellular", "status": "valid",
+                "coordinate_system": "WGS84", "sampled_at": NOW, "accuracy_m": 104.5}
+    description = {"status": "valid", "coordinate_key": "31.200,121.400", "provider": "google",
+                   "formatted_address": "上海市浦东新区示例路10号", "road": "示例路", "street_number": "10号",
+                   "units": [{"name": "示例研究院", "address": "示例路12号", "distance_m": 169}]}
+    telemetry.geo_tracker = object()
+    telemetry.update_geo_location = lambda: {"selected": position, "description": description}
+    snapshot = capture_alert_location(telemetry, executor, now=NOW)
+    assert "示例路10号" in snapshot["location_description"]
+    assert "示例研究院" in snapshot["location_description"]
+    assert "104.5" in snapshot["location_description"]
+    assert "A至B航段" in snapshot["location_description"]
+    description["formatted_address"] = "later address"
+    description["units"][0]["name"] = "later unit"
+    assert snapshot["geo_description"]["units"][0]["name"] == "示例研究院"
+    description["coordinate_key"] = "40.000,116.000"
+    mismatched = capture_alert_location(telemetry, executor, now=NOW)
+    assert "geo_description" not in mismatched
+    assert "later address" not in mismatched["location_description"]
+
+
 def test_crossing_route_uses_current_target_and_return_direction():
     telemetry, executor, _ = fixtures()
     executor.context.route_snapshot["waypoints"] += [{"x": 10, "y": 0, "name": "C"}, {"x": 0, "y": 0, "name": "D"}]

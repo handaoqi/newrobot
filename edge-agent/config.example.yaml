@@ -16,6 +16,8 @@ mqtt:
   session_expiry_seconds: 86400
 
 ros:
+  geographic_inertial_odometry_topic: /odom/bmi088_ins
+  geographic_inertial_status_topic: /bmi088_geolocation/status
   localization_topic: "/localization_info"
   scan_matching_status_topic: "/status"
   odometry_topic: "/odom/localization_odom"
@@ -51,6 +53,18 @@ telemetry:
   system_probe_stale_seconds: 30
   battery_ssh_host: "3588"
   modem_at_device: "/dev/ttyUSB2"
+  modem_location_enabled: true
+  modem_location_poll_seconds: 1
+  # Supported providers: disabled, opencellid, google. Keys stay outside Git.
+  cellular_location_provider: "disabled"
+  cellular_location_api_key_env: "ROAMERX_CELLULAR_LOCATION_API_KEY"
+  cellular_location_api_key_file: "/home/dogrobot/runtime/nx-edge/conf/cellular-location.key"
+  cellular_location_proxy_url: ""
+  cellular_location_timeout_seconds: 3
+  cellular_location_min_interval_seconds: 600
+  cellular_location_cache_seconds: 86400
+  cellular_inertial_enabled: true
+  location_description_enabled: false
   charging_current_threshold_ma: 300
   charging_overheat_threshold_c: 49
   battery_rated_capacity_wh: 216
@@ -299,6 +313,7 @@ charge_control:
   return_executable: "/home/firefly/charge_pile_v1.0.3b/charge_pile_xg_lib_v1.0.3b/dog_send_three_states/dog_returning"
   controller_service_name: "robot-launch.service"
   arbiter_path: "/usr/local/sbin/roamerx-charge-pile-arbiter"
+  status_probe_path: "/usr/local/sbin/roamerx-charge-pile-status"
   arc_platform_egg: "arc_platform"
   ros_setup: "/opt/ros/humble/setup.bash"
   ros_domain_id: 24
@@ -311,6 +326,8 @@ charge_control:
   command_timeout_seconds: 90
   full_battery_percent: 95
   full_confirmation_samples: 3
+  dock_probe_timeout_seconds: 20
+  dock_current_wait_timeout_seconds: 30
   low_battery_start_percent: 20
   low_battery_confirmation_samples: 2
   low_battery_start_cooldown_seconds: 60

@@ -107,6 +107,8 @@ class PowerModeController:
             expected = True if egg in self.config.controller_always_eggs else not cooling
             if egg == "arc_platform" and legacy_charge_session:
                 expected = False
+            if egg in {"motion_control", "dog_task"} and legacy_charge_session:
+                expected = False
             services[key] = {
                 "name": CONTROLLER_EGG_NAMES.get(egg, f"3588 · {egg}"),
                 "active": active,
@@ -132,9 +134,7 @@ class PowerModeController:
 
     def reconcile_startup(self) -> dict:
         state = self.snapshot()
-        if state.get("mode") == "cooling_standby" or state.get("auto_charge_enabled") or state.get("charge_stage") not in {None, "idle"}:
-            with self._lock:
-                self._update(mode="cooling_standby")
+        if state.get("mode") == "cooling_standby":
             self._set_cooling_marker(True)
             self._run_optional(
                 ["sudo", "systemctl", "disable", "--now", self.config.monitoring_service],
@@ -144,20 +144,29 @@ class PowerModeController:
             self._run_required(["sudo", "systemctl", "start", self.config.standby_audio_service], 20)
             self._stop_sensor_processes()
             self._stop_remote_cooling_services()
+            try:
+                self._ensure_standby_charge_controller()
+            except Exception as exc:
+                with self._lock:
+                    self._update(transition_state="error", last_error=f"待机充电控制器启动失败：{exc}")
+                return self.snapshot()
             with self._lock:
-                self._update(transition_state="ready", reboot_required=False, last_error="", last_warning="")
+                self._update(transition_state="ready", reboot_required=False,
+                             last_error="", last_warning="", standby_charge_controller_enabled=True)
             return self.snapshot()
         self._set_cooling_marker(False)
         try:
-            return self._start_normal_services(skip_arc=self._legacy_charge_session_active())
+            return self._start_normal_services(skip_arc=self._legacy_charge_session_active()
+                                               or bool(state.get("normal_restore_pending")))
         except ProtocolError:
             # Keep Edge online so the platform can display the failure and retry.
             LOGGER.exception("failed to reconcile normal-mode services during startup")
             return self.snapshot()
 
-    def enter_cooling(self) -> dict:
+    def enter_cooling(self, *, maintain_charge_controller: bool = True) -> dict:
         with self._lock:
-            self._update(mode="cooling_standby", transition_state="entering", last_error="", last_warning="")
+            self._update(mode="cooling_standby", transition_state="entering", last_error="", last_warning="",
+                         standby_charge_controller_enabled=True)
         try:
             self._set_cooling_marker(True)
             passive_confirmed = self._request_motor_passive()
@@ -166,7 +175,10 @@ class PowerModeController:
             self._run_required([self.config.navigation_script, "full-stop"], 30)
             self._stop_sensor_processes()
             self._stop_remote_cooling_services()
+            self._ensure_standby_charge_controller()
             with self._lock:
+                if self._state.get("charge_stage") in {None, "idle"}:
+                    self._state["charge_stage_detail"] = "充电已禁止，保持桩端监测"
                 self._update(
                     mode="cooling_standby",
                     transition_state="ready",
@@ -186,7 +198,8 @@ class PowerModeController:
         try:
             self._set_cooling_marker(False)
             self._run_required(["sudo", "systemctl", "enable", self.config.monitoring_service], 20)
-            return self._start_normal_services()
+            return self._start_normal_services(skip_arc=self._legacy_charge_session_active()
+                                               or bool(self.snapshot().get("normal_restore_pending")))
         except Exception as exc:
             with self._lock:
                 self._update(transition_state="error", last_error=str(exc))
@@ -205,6 +218,8 @@ class PowerModeController:
             self._run_required(
                 ["sudo", "systemctl", "enable", "--now", *local_units], 30
             )
+            if skip_arc:
+                self._ensure_standby_charge_controller()
             self._start_remote_normal_services(skip_arc=skip_arc)
         except Exception as exc:
             message = str(exc)
@@ -217,7 +232,6 @@ class PowerModeController:
                 mode="normal",
                 transition_state="ready",
                 reboot_required=False,
-                auto_charge_enabled=False,
                 last_error="",
                 last_warning="",
             )
@@ -242,11 +256,13 @@ class PowerModeController:
         services = (*self.config.controller_always_services, *self.config.controller_runtime_services)
         eggs = (*self.config.controller_always_eggs, *self.config.controller_runtime_eggs)
         if skip_arc:
-            eggs = tuple(egg for egg in eggs if egg != "arc_platform")
+            eggs = tuple(egg for egg in eggs if egg not in {"arc_platform", "motion_control", "dog_task"})
         quoted_services = " ".join(shlex.quote(service) for service in services)
         quoted_eggs = " ".join(shlex.quote(egg) for egg in eggs)
+        arc_start = (f"sudo {shlex.quote(self.config.charge_arbiter_path)} arc; "
+                     if not skip_arc and "arc_platform" in eggs else "")
         command = (
-            "set -e; "
+            f"set -e; {arc_start}"
             f"sudo systemctl start {quoted_services}; "
             f"for egg in {quoted_eggs}; do "
             "if ! robot-launch egg \"$egg\" 2>/dev/null | grep -q running; then "
@@ -288,17 +304,47 @@ class PowerModeController:
 
     def _legacy_charge_session_active(self) -> bool:
         state = self.snapshot()
-        return state.get("charge_stage") in {
+        return not state.get("normal_restore_pending") and (state.get("auto_charge_enabled") or state.get("charge_stage") in {
             "waiting_for_dock", "starting_charge", "waiting_current", "charging", "thermal_protection",
-        }
+        })
+
+    def _ensure_standby_charge_controller(self) -> None:
+        action = "legacy-lying" if self._legacy_charge_session_active() else "legacy-unknown"
+        self._run_required(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", self.config.controller_host,
+             f"sudo {shlex.quote(self.config.charge_arbiter_path)} {action}"],
+            45,
+        )
 
     def set_auto_charge_enabled(self, enabled: bool) -> None:
         with self._lock:
             self._update(auto_charge_enabled=bool(enabled))
 
+    def set_manual_disconnect_pause(self, until_epoch: float) -> None:
+        with self._lock:
+            self._update(manual_disconnect_until_epoch=until_epoch)
+
     def set_charge_stage(self, stage: str, detail: str = "") -> None:
         with self._lock:
-            self._update(charge_stage=stage, charge_stage_detail=detail)
+            intent = {"standby_charge_controller_enabled": True} if stage in {
+                "waiting_for_dock", "starting_charge", "waiting_current", "charging", "thermal_protection",
+            } else {}
+            self._update(charge_stage=stage, charge_stage_detail=detail, **intent)
+
+    def set_charge_recovery(self, pending: bool, *, source: str = "", attempts: int = 0,
+                            retry_at: float = 0, error: str = "") -> None:
+        with self._lock:
+            values = {
+                "normal_restore_pending": pending,
+                "normal_restore_source": source if pending else "",
+                "normal_restore_attempts": attempts if pending else 0,
+                "normal_restore_retry_at": retry_at if pending else 0,
+            }
+            if error:
+                values.update(charge_error=error, charge_stage="error", charge_stage_detail=error)
+            else:
+                values.update(charge_error="")
+            self._update(**values)
 
     def _run_required(self, command: list[str], timeout: float) -> None:
         result = self.runner(command, timeout)
@@ -407,6 +453,10 @@ class PowerModeController:
             "mode": "normal",
             "transition_state": "ready",
             "auto_charge_enabled": False,
+            "normal_restore_pending": False,
+            "normal_restore_source": "",
+            "normal_restore_attempts": 0,
+            "normal_restore_retry_at": 0,
             "charge_stage": "idle",
             "charge_stage_detail": "",
             "reboot_required": False,

@@ -1,5 +1,6 @@
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -12,10 +13,16 @@ from roamerx_edge.power_mode_controller import PowerModeController
 @pytest.fixture(autouse=True)
 def isolate_charge_audit(monkeypatch):
     monkeypatch.setattr(ChargeControlAdapter, "_audit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ChargeControlAdapter, "_run", Mock(return_value={}))
 
 
 def result(returncode=0, stdout="", stderr=""):
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def contact_feedback():
+    return {"available": True, "charger_controller_active": True, "dock_feedback_valid": True,
+            "dock_feedback_age_seconds": 0.0, "dock_contact_confirmed": True}
 
 
 def test_start_motion_control_is_idempotent_when_dog_task_is_running():
@@ -100,6 +107,22 @@ def test_normal_mode_startup_reconciles_required_services(tmp_path):
     assert all(egg in remote[-1] for egg in (*config.controller_always_eggs, *config.controller_runtime_eggs))
     assert all(service in remote[-1] for service in (*config.controller_always_services, *config.controller_runtime_services))
     assert any(config.navigation_script in " ".join(command) for command in commands)
+
+
+def test_charge_initialization_error_survives_restart_without_restore_intent(tmp_path):
+    config = PowerModeConfig(
+        state_path=str(tmp_path / "power-mode.json"),
+        cooling_marker_path=str(tmp_path / "cooling"),
+    )
+    controller = PowerModeController(config, runner=lambda *_args: result())
+    controller.set_charge_recovery(False, error="AT+ROLE? timeout")
+    restarted = PowerModeController(config, runner=lambda *_args: result())
+    state = restarted.reconcile_startup()
+    assert state["normal_restore_pending"] is False
+    assert state["mode"] == "normal"
+    assert state["transition_state"] == "ready"
+    assert state["charge_error"] == "AT+ROLE? timeout"
+    assert state["charge_stage"] == "error"
 
 
 def test_navigation_start_failure_keeps_normal_mode_available(tmp_path):
@@ -210,7 +233,7 @@ def test_cooling_does_not_switch_nx_power_profile(tmp_path):
     assert not any("nvpmodel" in " ".join(command) for command in commands)
 
 
-def test_full_charge_stops_charger_and_restores_normal(tmp_path):
+def test_full_charge_stops_charger_and_preserves_standby(tmp_path):
     config = PowerModeConfig(
         state_path=str(tmp_path / "power-mode.json"),
         cooling_marker_path=str(tmp_path / "cooling"),
@@ -221,10 +244,11 @@ def test_full_charge_stops_charger_and_restores_normal(tmp_path):
     adapter = ChargeControlAdapter(
         ChargeControlConfig(full_battery_percent=95, full_confirmation_samples=3),
         controller,
-        power_refresh=lambda: {"available": True, "charging": False, "charger_controller_mode": "arc_platform"},
+        power_refresh=Mock(return_value={"available": True, "charging": False,
+                                        "charger_controller_mode": "legacy", "legacy_charge_module": "unknown"}),
     )
     calls = []
-    adapter._return_legacy_and_restore_arc = lambda: calls.append("stop")
+    adapter._set_legacy_pile_state = lambda state: calls.append(state) or {}
     def restore():
         calls.append("normal")
         controller._update(mode="normal", transition_state="ready")
@@ -245,14 +269,14 @@ def test_full_charge_stops_charger_and_restores_normal(tmp_path):
     adapter._completion_thread.join(timeout=1)
 
     assert not adapter._completion_thread.is_alive()
-    assert calls == ["stop", "normal"]
+    assert calls == ["unknown"]
     state = controller.snapshot()
-    assert state["mode"] == "normal"
+    assert state["mode"] == "cooling_standby"
     assert state["auto_charge_enabled"] is False
     assert state["charge_stage"] == "idle"
 
 
-def test_manual_charge_stop_restores_normal_mode(tmp_path):
+def test_manual_charge_stop_preserves_standby_mode(tmp_path):
     config = PowerModeConfig(
         state_path=str(tmp_path / "power-mode.json"),
         cooling_marker_path=str(tmp_path / "cooling"),
@@ -262,18 +286,19 @@ def test_manual_charge_stop_restores_normal_mode(tmp_path):
     controller.set_auto_charge_enabled(True)
     adapter = ChargeControlAdapter(
         ChargeControlConfig(), controller,
-        power_refresh=lambda: {"available": True, "charging": False, "charger_controller_mode": "arc_platform"},
+        power_refresh=Mock(return_value={"available": True, "charging": False,
+                                        "charger_controller_mode": "legacy", "legacy_charge_module": "unknown"}),
     )
     calls = []
-    adapter._return_legacy_and_restore_arc = lambda: calls.append("stop") or {}
+    adapter._set_legacy_pile_state = lambda state: calls.append(state) or {}
     controller.restore_normal = lambda: calls.append("normal") or {"mode": "normal"}
     adapter.start_motion_control = lambda: calls.append("motion") or {"motion_control": "running"}
     adapter._audit = lambda *_args, **_kwargs: None
 
     response = adapter.stop()
 
-    assert calls == ["stop", "normal"]
-    assert response["auto_restore_on_full"] is True
+    assert calls == ["unknown"]
+    assert response["auto_restore_on_full"] is False
     assert response["motion"]["skipped"] is True
     assert controller.snapshot()["auto_charge_enabled"] is False
 
@@ -416,7 +441,12 @@ def test_manual_disconnect_pauses_low_battery_alert():
     )
     adapter._return_legacy_and_restore_arc = lambda: {"disconnect_requested": True}
     adapter.start_motion_control = lambda: {"motion_control": "running"}
-    adapter._power_refresh = lambda: {"available": True, "charging": False, "charger_controller_mode": "arc_platform"}
+    adapter._power_refresh = Mock(side_effect=[
+        {"available": True, "charging": False, "charger_controller_mode": "legacy", "legacy_charge_module": "unknown"},
+        {"available": True, "charging": False, "charger_controller_mode": "legacy", "legacy_charge_module": "unknown"},
+        {"available": True, "charging": False, "charger_controller_mode": "arc_platform"},
+        {"available": True, "charging": False, "charger_controller_mode": "arc_platform"},
+    ])
     adapter.stop()
 
     calls = []
@@ -476,6 +506,7 @@ def test_charge_start_refreshes_legacy_status_before_reporting_missing_condition
             self.stages.append((stage, detail))
 
     refreshed = {
+        **contact_feedback(),
         "charger_controller_mode": "legacy",
         "bluetooth_connected": True,
         "charge_pin": 0,
@@ -507,6 +538,7 @@ def test_pending_dock_monitor_starts_charge_once_after_contact():
 
     samples = [
         {
+            **contact_feedback(),
             "charger_controller_mode": "legacy",
             "bluetooth_connected": True,
             "charge_pin": 0,
@@ -514,6 +546,7 @@ def test_pending_dock_monitor_starts_charge_once_after_contact():
             "positive_contact": 0,
         },
         {
+            **contact_feedback(),
             "charger_controller_mode": "legacy",
             "bluetooth_connected": True,
             "charge_pin": 1,
@@ -524,6 +557,7 @@ def test_pending_dock_monitor_starts_charge_once_after_contact():
 
     def refresh():
         return samples.pop(0) if samples else {
+            **contact_feedback(),
             "charger_controller_mode": "legacy",
             "bluetooth_connected": True,
             "charge_pin": 1,
@@ -585,6 +619,7 @@ def test_charge_commands_stop_and_restore_3588_runtime_eggs():
     commands = []
     adapter._run = lambda action, command: commands.append((action, command)) or {"action": action}
     adapter._latest_power = {
+        **contact_feedback(),
         "charger_controller_mode": "legacy",
         "bluetooth_connected": True,
         "charge_pin": 1,
@@ -592,8 +627,15 @@ def test_charge_commands_stop_and_restore_3588_runtime_eggs():
         "positive_contact": 1,
     }
 
+    power = dict(adapter._latest_power)
+    adapter._power_refresh = lambda: power
     adapter.start()
-    adapter._power_refresh = lambda: {"available": True, "charging": False, "charger_controller_mode": "arc_platform"}
+    adapter._power_refresh = Mock(side_effect=[
+        {"available": True, "charging": False, "charger_controller_mode": "legacy", "legacy_charge_module": "unknown"},
+        {"available": True, "charging": False, "charger_controller_mode": "legacy", "legacy_charge_module": "unknown"},
+        {"available": True, "charging": False, "charger_controller_mode": "arc_platform"},
+        {"available": True, "charging": False, "charger_controller_mode": "arc_platform"},
+    ])
     adapter.stop()
 
     assert commands[0][0] == "pile_lying"
@@ -601,8 +643,86 @@ def test_charge_commands_stop_and_restore_3588_runtime_eggs():
     assert "robot-launch stop 3 4" in commands[1][1]
     assert commands[2][0] == "legacy_charge_confirm"
     assert "pgrep -f" in commands[2][1]
-    restore = commands[3][1]
-    assert commands[3][0] == "legacy_return"
-    assert "roamerx-charge-pile-arbiter legacy-return" in restore
-    assert "arc_platform" in restore
-    assert len(commands) == 4
+    assert commands[3][0] == "pile_unknown"
+    assert "roamerx-charge-pile-arbiter legacy-unknown" in commands[3][1]
+    assert commands[4][0] == "arc_restore"
+    assert commands[5][0] == "motion_start"
+    assert len(commands) == 6
+
+
+def test_charging_standby_switches_to_legacy_lying_before_reading_contacts(tmp_path):
+    events = []
+    commands = []
+
+    def runner(command, _timeout):
+        commands.append(command)
+        return result()
+
+    config = PowerModeConfig(
+        state_path=str(tmp_path / "power-mode.json"),
+        cooling_marker_path=str(tmp_path / "cooling"),
+    )
+    controller = PowerModeController(config, runner=runner)
+
+    def refresh():
+        events.append("refresh_contacts")
+        assert events == ["pile_lying", "refresh_contacts"]
+        return {
+            **contact_feedback(),
+            "available": True,
+            "percent": 19,
+            "charging": False,
+            "charger_controller_mode": "legacy",
+            "legacy_charge_module": "lying",
+            "bluetooth_connected": True,
+            "charge_pin": 1,
+            "negative_contact": 1,
+            "positive_contact": 1,
+        }
+
+    adapter = ChargeControlAdapter(ChargeControlConfig(), controller, power_refresh=refresh)
+    adapter._run = lambda action, command: events.append(action) or {"action": action}
+    response = adapter.start()
+
+    assert events == ["pile_lying", "refresh_contacts", "motion_stop", "legacy_charge_confirm"]
+    assert response["dock_ready"] is True
+    assert response["power_mode"]["mode"] == "normal"
+    assert response["power_mode"]["transition_state"] == "ready"
+    assert controller.snapshot()["auto_charge_enabled"] is True
+
+    commands.clear()
+    restarted = PowerModeController(config, runner=runner)
+    state = restarted.reconcile_startup()
+    assert state["mode"] == "normal"
+    assert state["transition_state"] == "ready"
+    assert state["auto_charge_enabled"] is True
+    assert state["charge_stage"] == "waiting_current"
+    assert any("roamerx-charge-pile-arbiter legacy-lying" in " ".join(command) for command in commands)
+    assert not any("roamerx-charge-pile-arbiter arc" in " ".join(command) for command in commands)
+
+
+def test_cancelled_standby_does_not_restart_the_helper_on_edge_startup(tmp_path):
+    commands = []
+    config = PowerModeConfig(state_path=str(tmp_path / "mode.json"),
+                             cooling_marker_path=str(tmp_path / "cooling"))
+    runner = lambda command, timeout: commands.append(command) or result()
+    controller = PowerModeController(config, runner=runner)
+    controller.enter_cooling(maintain_charge_controller=False)
+    restarted = PowerModeController(config, runner=runner)
+    state = restarted.reconcile_startup()
+    assert state["standby_charge_controller_enabled"] is True
+    assert any("legacy-unknown" in " ".join(command) for command in commands)
+    assert not any("legacy-lying" in " ".join(command) for command in commands)
+
+
+def test_startup_retains_a_failed_standby_controller_instead_of_reporting_ready(tmp_path):
+    config = PowerModeConfig(state_path=str(tmp_path / "mode.json"),
+                             cooling_marker_path=str(tmp_path / "cooling"))
+    def runner(command, timeout):
+        return result(returncode=1, stderr="AT+ROLE? timeout") if "legacy-unknown" in command[-1] else result()
+    controller = PowerModeController(config, runner=runner)
+    controller._update(mode="cooling_standby", charge_stage="idle")
+    state = controller.reconcile_startup()
+    assert state["transition_state"] == "error"
+    assert state["charge_stage"] == "idle"
+    assert "AT+ROLE? timeout" in state["last_error"]

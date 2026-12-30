@@ -82,3 +82,23 @@ window data and 98 Hz independent odometry. Stationary selection to body INS
 reported status 3 for ten consecutive samples, then selection returned to LIO.
 FAST-LIO's live subscription was `/front_lidar/imu` with 600 initialization
 samples and zero relative time offset. Moving navigation accuracy is untested.
+
+# BMI088 Geographic Display Pipeline
+
+The separate `bmi088_geolocation.launch.py` uses the existing `/imu/bmi088`
+stream. A bounded 10 ms mean feeds `imu_filter_madgwick`, stationary bias
+calibration, and a full 3D `robot_localization` EKF. Outputs are
+`/odom/bmi088_ins` and `/bmi088_geolocation/status`; TF publication is disabled.
+The original body IMU navigation pipeline and hardware publisher are retained.
+
+`roamerx-bmi088-geolocation.service` starts only these display filters. It does
+not start or reset the RK3588 hardware publisher. The BMI088 mounting transform
+is currently uncalibrated. Manual geographic alignment refers to the sensor X
+axis; automatic body-heading alignment requires measured `mounting_yaw_deg`
+and `mounting_calibrated=true` on the input node. Do not assume zero mounting yaw.
+
+The geographic consumer rejects stale data, source/epoch changes and excessive
+covariance. Pure inertial position uncertainty grows rapidly, so an active
+filter is not by itself evidence that geographic estimates are usable. No
+geographic result is supplied to navigation, and loss of INS does not schedule
+an extra Google Geolocation query.

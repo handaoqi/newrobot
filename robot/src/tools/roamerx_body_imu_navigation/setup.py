@@ -15,6 +15,8 @@ setup(
     zip_safe=True,
     entry_points={'console_scripts': [
         'inertial_input = roamerx_body_imu_navigation.inertial_input:main',
+        'bmi088_geo_input = roamerx_body_imu_navigation.inertial_input:bmi088_main',
+        'bmi088_geo_window = roamerx_body_imu_navigation.imu_window:main',
         'navigation_source = roamerx_body_imu_navigation.navigation_source:main',
     ]},
 )

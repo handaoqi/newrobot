@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import threading
 from unittest.mock import Mock
 
 import pytest
@@ -33,6 +34,78 @@ def sample(client, percent, **fields):
         client.observe_power({"available": True, "percent": percent, "charging": False, **fields})
     if client._low_battery_alert_thread:
         client._low_battery_alert_thread.join(timeout=2)
+
+
+def contact_feedback():
+    return {"available": True, "charger_controller_active": True, "dock_feedback_valid": True,
+            "dock_feedback_age_seconds": 0.0, "dock_contact_confirmed": True}
+
+
+def disconnected():
+    return {"available": True, "charging": False, "current_a": -1.0,
+            "charger_controller_mode": "legacy", "legacy_charge_module": "unknown"}
+
+
+@pytest.mark.parametrize("mode", ["normal", "cooling_standby"])
+@pytest.mark.parametrize("charging", [False, True])
+def test_restart_restores_all_four_independent_mode_combinations(adapter, mode, charging):
+    adapter.power_mode._update(mode=mode, transition_state="ready", auto_charge_enabled=charging,
+                               charge_stage="charging" if charging else "idle")
+    adapter.power_mode.reconcile_startup()
+    state = adapter.power_mode.snapshot()
+    assert state["mode"] == mode
+    assert state["auto_charge_enabled"] is charging
+    commands = [" ".join(call.args[0]) for call in adapter.power_mode.runner.call_args_list]
+    expected = "legacy-lying" if charging else "legacy-unknown" if mode == "cooling_standby" else "arbiter arc"
+    assert any(expected in command for command in commands)
+    if charging:
+        assert not any("arbiter arc;" in command for command in commands)
+
+
+@pytest.mark.parametrize("mode", ["normal", "cooling_standby"])
+def test_disconnect_verifies_unknown_current_before_optional_arc_handoff(adapter, mode):
+    adapter.power_mode._update(mode=mode, auto_charge_enabled=True, charge_stage="charging")
+    events = []
+    hardware = {"mode": "legacy", "module": "lying"}
+    def run(action, _command):
+        events.append(action)
+        if action == "pile_unknown":
+            hardware.update(mode="legacy", module="unknown")
+        elif action == "arc_restore":
+            hardware.update(mode="arc_platform", module=None)
+        return {}
+    def refresh():
+        events.append("sample_" + hardware["mode"])
+        return {"available": True, "charging": False, "current_a": -1.0,
+                "power_sample_id": str(len(events)), "charger_controller_mode": hardware["mode"],
+                "legacy_charge_module": hardware["module"]}
+    adapter._run = Mock(side_effect=run)
+    adapter._power_refresh = refresh
+    result = adapter.stop()
+    assert result["power_mode"]["mode"] == mode
+    assert events[:3] == ["pile_unknown", "sample_legacy", "sample_legacy"]
+    assert hardware["mode"] == ("arc_platform" if mode == "normal" else "legacy")
+    if mode == "normal":
+        assert events[3:] == ["arc_restore", "sample_arc_platform", "sample_arc_platform", "motion_start"]
+
+
+def test_manual_disconnect_pause_survives_adapter_restart(adapter):
+    adapter.power_mode._update(mode="cooling_standby")
+    adapter._power_refresh = Mock(return_value=disconnected())
+    adapter.stop()
+    restarted = ChargeControlAdapter(adapter.config, adapter.power_mode)
+    import time
+    assert restarted._manual_disconnect_inhibit_until > time.monotonic() + 290
+
+
+def test_normal_restart_keeps_unknown_until_failed_disconnect_is_confirmed(adapter):
+    adapter.power_mode._update(mode="normal", normal_restore_pending=True,
+                               auto_charge_enabled=False, charge_stage="error")
+    adapter.power_mode.reconcile_startup()
+    commands = [" ".join(call.args[0]) for call in adapter.power_mode.runner.call_args_list]
+    assert any("arbiter legacy-unknown" in command for command in commands)
+    assert not any("arbiter arc;" in command for command in commands)
+    assert adapter.power_mode.snapshot()["normal_restore_pending"] is True
 
 
 def test_each_battery_tier_fires_once_and_survives_restart(adapter):
@@ -115,29 +188,35 @@ def test_low_battery_samples_must_be_consecutive_and_valid(adapter):
 
 
 @pytest.mark.parametrize("restore_normal", [None, True])
-def test_manual_disconnect_restores_normal_after_bms_confirmation(adapter, restore_normal):
+def test_manual_disconnect_preserves_standby_after_bms_confirmation(adapter, restore_normal):
     adapter.power_mode._update(mode="cooling_standby", transition_state="ready")
-    adapter._power_refresh = Mock(return_value={"available": True, "charging": False, "charger_controller_mode": "arc_platform"})
+    adapter._power_refresh = Mock(return_value=disconnected())
     adapter.power_mode.restore_normal = Mock(wraps=adapter.power_mode.restore_normal)
     result = adapter.stop(restore_normal=restore_normal)
-    assert result["power_mode"]["mode"] == "normal"
+    assert result["power_mode"]["mode"] == "cooling_standby"
     assert result["power_mode"]["transition_state"] == "ready"
     assert result["motion"]["skipped"]
-    adapter._power_refresh.assert_called_once()
-    adapter.power_mode.restore_normal.assert_called_once()
+    assert adapter._power_refresh.call_count == 2
+    adapter._run.assert_called_once_with("pile_unknown", "sudo /usr/local/sbin/roamerx-charge-pile-arbiter legacy-unknown")
+    adapter.power_mode.restore_normal.assert_not_called()
 
 
 def test_internal_charge_cancel_can_keep_standby(adapter):
+    adapter.power_mode._update(mode="cooling_standby")
+    adapter._power_refresh = Mock(return_value=disconnected())
     adapter.power_mode.restore_normal = Mock()
     result = adapter.stop(manual=False, restore_normal=False)
     assert result["power_mode"]["mode"] == "cooling_standby"
     adapter.power_mode.restore_normal.assert_not_called()
 
 
-def test_normal_button_disconnects_charging_before_restoring_services(adapter):
+def test_normal_button_preserves_charging_while_restoring_services(adapter):
     adapter.power_mode._update(mode="cooling_standby", auto_charge_enabled=True, charge_stage="charging")
     adapter._latest_power = {"charging": True}
-    adapter._power_refresh = Mock(return_value={"available": True, "charging": False, "charger_controller_mode": "arc_platform"})
+    adapter._power_refresh = Mock(side_effect=[
+        {"available": True, "charging": True, "charger_controller_mode": "legacy"},
+        {"available": True, "charging": False, "charger_controller_mode": "arc_platform"},
+    ])
     events = []
     adapter._return_legacy_and_restore_arc = lambda: events.append("disconnect") or {}
     def restore():
@@ -146,17 +225,18 @@ def test_normal_button_disconnects_charging_before_restoring_services(adapter):
         return adapter.power_mode.snapshot()
     adapter.power_mode.restore_normal = restore
     result = adapter.set_work_mode("normal")
-    assert events == ["disconnect", "restore"]
+    assert events == ["restore"]
     assert result["power_mode"]["mode"] == "normal"
+    assert result["power_mode"]["auto_charge_enabled"] is True
 
 
-def test_disconnect_failure_does_not_wake_normal_services(adapter):
+def test_normal_mode_button_does_not_call_charge_disconnect(adapter):
     adapter.power_mode._update(mode="cooling_standby", charge_stage="charging")
     adapter._return_legacy_and_restore_arc = Mock(side_effect=ProtocolError("CHARGE_CONTROL_FAILED", "disconnect failed"))
     adapter.power_mode.restore_normal = Mock()
-    with pytest.raises(ProtocolError):
-        adapter.set_work_mode("normal")
-    adapter.power_mode.restore_normal.assert_not_called()
+    adapter.set_work_mode("normal")
+    adapter._return_legacy_and_restore_arc.assert_not_called()
+    adapter.power_mode.restore_normal.assert_called_once()
     assert adapter.power_mode.snapshot()["mode"] == "cooling_standby"
 
 
@@ -185,6 +265,150 @@ def test_disconnect_requires_a_power_refresh_provider(adapter):
     with pytest.raises(ProtocolError, match="power telemetry"):
         adapter.stop()
     adapter.power_mode.restore_normal.assert_not_called()
+
+
+def fail_disconnect(client, *, manual=True):
+    client.power_mode._update(mode="cooling_standby", transition_state="ready", auto_charge_enabled=True)
+    client._power_refresh = Mock(return_value={"available": True, "charging": True, "charger_controller_mode": "legacy"})
+    client._set_legacy_pile_state = Mock(side_effect=ProtocolError("CHARGE_CONTROL_FAILED", "AT+ROLE? timeout"))
+    with pytest.raises(ProtocolError, match="AT\\+ROLE"):
+        client.stop(manual=manual)
+
+
+def test_failed_disconnect_and_pending_intent_survive_telemetry_and_restart(adapter):
+    fail_disconnect(adapter)
+    state = adapter.power_mode.snapshot()
+    for charging in (True, False):
+        adapter.observe_power({"available": True, "percent": 98, "charging": charging,
+                               "charger_controller_mode": "arc_platform"})
+        assert adapter.power_mode.snapshot()["charge_stage"] == "error"
+        assert adapter.power_mode.snapshot()["charge_error"] == state["charge_error"]
+    restarted = PowerModeController(adapter.power_mode.config, runner=adapter.power_mode.runner)
+    assert restarted.snapshot()["normal_restore_pending"] is True
+    assert restarted.snapshot()["normal_restore_attempts"] == 1
+    restored = restarted.reconcile_startup()
+    assert restored["mode"] == "cooling_standby"
+    assert restored["transition_state"] == "ready"
+    assert restored["charge_error"] == state["charge_error"]
+
+
+def test_recovery_retries_have_a_cooldown_and_a_persistent_attempt_limit(adapter, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("roamerx_edge.charge_control_adapter.time.time", lambda: now[0])
+    fail_disconnect(adapter)
+    power = {"available": True, "percent": 98, "charging": True, "charger_controller_mode": "legacy"}
+    now[0] += 59
+    adapter.observe_power(power)
+    assert adapter._set_legacy_pile_state.call_count == 1
+    for attempt in (2, 3):
+        now[0] = 1000 + (attempt - 1) * 60
+        adapter.observe_power(power)
+        adapter._completion_thread.join(timeout=2)
+        assert not adapter._completion_thread.is_alive()
+        assert adapter.power_mode.snapshot()["normal_restore_attempts"] == attempt
+    now[0] += 600
+    adapter.observe_power(power)
+    assert adapter._set_legacy_pile_state.call_count == 3
+    assert "自动重试次数已用尽" in adapter.power_mode.snapshot()["charge_error"]
+
+
+def test_delayed_bms_disconnect_recovers_without_repeating_return_or_posture(adapter, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("roamerx_edge.charge_control_adapter.time.time", lambda: now[0])
+    fail_disconnect(adapter, manual=False)
+    adapter._power_refresh = Mock(return_value=disconnected())
+    adapter._set_legacy_pile_state = Mock(return_value={})
+    adapter._lie_down_handler = Mock()
+    adapter._stand_up_handler = Mock()
+    completed = Mock()
+    adapter.set_full_charge_handler(completed)
+    now[0] += 60
+    adapter.observe_power({"available": True, "percent": 100, "charging": False,
+                           "charger_controller_mode": "arc_platform"})
+    adapter._completion_thread.join(timeout=2)
+    assert not adapter._completion_thread.is_alive()
+    assert adapter.power_mode.snapshot()["mode"] == "cooling_standby"
+    assert adapter.power_mode.snapshot()["normal_restore_pending"] is False
+    assert adapter.power_mode.snapshot()["charge_error"] == ""
+    adapter._set_legacy_pile_state.assert_called_once_with("unknown")
+    adapter._run.assert_not_called()
+    completed.assert_called_once()
+    adapter._lie_down_handler.assert_not_called()
+    adapter._stand_up_handler.assert_not_called()
+
+
+def test_work_mode_change_preserves_pending_disconnect_recovery(adapter, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("roamerx_edge.charge_control_adapter.time.time", lambda: now[0])
+    fail_disconnect(adapter)
+    now[0] += 60
+    adapter.observe_power({"available": False, "charging": False, "percent": 98})
+    assert adapter._completion_thread is None
+    adapter.set_work_mode("cooling_standby")
+    assert adapter.power_mode.snapshot()["normal_restore_pending"] is True
+    adapter.observe_power({"available": True, "charging": False, "percent": 98})
+    adapter._completion_thread.join(timeout=2)
+    assert adapter._set_legacy_pile_state.call_count == 2
+
+
+def test_normal_service_restore_error_is_retained_and_retried(adapter):
+    adapter.power_mode._update(mode="normal")
+    adapter._power_refresh = Mock(return_value=disconnected())
+    def run(action, command):
+        if action == "arc_restore":
+            raise RuntimeError("ARC exited 134")
+        return {}
+    adapter._run = Mock(side_effect=run)
+    with pytest.raises(ProtocolError, match="ARC exited 134"):
+        adapter.stop()
+    state = adapter.power_mode.snapshot()
+    assert state["normal_restore_pending"] is True
+    assert state["charge_stage"] == "error"
+    assert "切换正常模式充电控制器失败" in state["charge_error"]
+
+
+def test_return_shell_cannot_mask_the_arbiter_exit_status(adapter):
+    adapter._return_legacy_and_restore_arc()
+    command = adapter._run.call_args.args[1]
+    assert command.startswith("set -e; ")
+
+
+def test_native_at_timeout_has_an_actionable_error_and_retains_diagnostics(adapter, monkeypatch):
+    monkeypatch.setattr("roamerx_edge.charge_control_adapter.subprocess.run", Mock(return_value=SimpleNamespace(
+        returncode=1, stdout="", stderr="Timeout waiting for OK response to command: AT+ROLE?",
+    )))
+    with pytest.raises(ProtocolError) as caught:
+        ChargeControlAdapter._run(adapter, "arc_restore", "sudo fake-arbiter arc")
+    assert caught.value.code == "CHARGE_AT_UNRESPONSIVE"
+    assert "模块供电及串口连接" in str(caught.value)
+    assert caught.value.details["action"] == "arc_restore"
+    assert "AT+ROLE?" in caught.value.details["stderr"]
+
+
+def test_concurrent_observations_do_not_queue_duplicate_restore_workers(adapter, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("roamerx_edge.charge_control_adapter.time.time", lambda: now[0])
+    fail_disconnect(adapter)
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_return(_state):
+        entered.set()
+        assert release.wait(timeout=2)
+        raise ProtocolError("CHARGE_CONTROL_FAILED", "AT+ROLE? timeout")
+
+    adapter._set_legacy_pile_state = Mock(side_effect=blocked_return)
+    power = {"available": True, "percent": 98, "charging": True, "charger_controller_mode": "legacy"}
+    now[0] += 60
+    try:
+        adapter.observe_power(power)
+        assert entered.wait(timeout=1)
+        for _ in range(10):
+            adapter.observe_power(power)
+        adapter._set_legacy_pile_state.assert_called_once()
+    finally:
+        release.set()
+        adapter._completion_thread.join(timeout=2)
+    assert adapter.power_mode.snapshot()["normal_restore_attempts"] == 2
 
 
 def test_standby_confirms_task_stop_before_stopping_services(adapter):
@@ -236,7 +460,7 @@ def test_only_below_twenty_percent_starts_automatic_charge(adapter):
     adapter.config.auto_charge_on_dock_confirmation_samples = 2
     adapter.start = Mock(return_value={})
     adapter.set_idle_provider(lambda: True)
-    power = {"available": True, "charger_controller_mode": "legacy", "bluetooth_connected": True,
+    power = {**contact_feedback(), "charger_controller_mode": "legacy", "bluetooth_connected": True,
              "charge_pin": 1, "negative_contact": 1, "positive_contact": 1}
     sample(adapter, 20, **power)
     assert not adapter.start.called
@@ -245,35 +469,40 @@ def test_only_below_twenty_percent_starts_automatic_charge(adapter):
     adapter.start.assert_called_once()
 
 
-def test_confirmed_charge_enters_standby_and_keeps_bms_enabled(adapter):
-    adapter._latest_power = {"charger_controller_mode": "legacy", "bluetooth_connected": True,
-                             "charge_pin": 1, "negative_contact": 1, "positive_contact": 1}
+def test_confirmed_charge_preserves_normal_mode_and_keeps_bms_enabled(adapter):
+    adapter._power_refresh = Mock(return_value={**contact_feedback(), "charger_controller_mode": "legacy",
+                                               "bluetooth_connected": True, "charge_pin": 1,
+                                               "negative_contact": 1, "positive_contact": 1})
     adapter.start()
     state = adapter.power_mode.snapshot()
-    assert state["mode"] == "cooling_standby"
+    assert state["mode"] == "normal"
     assert state["auto_charge_enabled"] is True
 
 
 def test_controller_start_waits_for_bms_current_before_reporting_charging(adapter):
-    power = {"available": True, "percent": 19, "charging": False,
+    power = {**contact_feedback(), "percent": 19, "charging": False,
              "charger_controller_mode": "legacy", "bluetooth_connected": True,
              "charge_pin": 1, "negative_contact": 1, "positive_contact": 1}
-    adapter._latest_power = power
+    adapter._power_refresh = Mock(return_value=power)
 
     adapter.start()
     assert adapter.power_mode.snapshot()["charge_stage"] == "waiting_current"
 
     adapter.observe_power({**power, "charging": True})
     state = adapter.power_mode.snapshot()
-    assert state["mode"] == "cooling_standby"
+    assert state["mode"] == "normal"
     assert state["charge_stage"] == "charging"
 
 
-def test_above_ninety_five_stops_charge_and_restores_normal(adapter):
-    adapter.power_mode._update(mode="cooling_standby", transition_state="ready", auto_charge_enabled=True,
+@pytest.mark.parametrize("mode", ["normal", "cooling_standby"])
+def test_above_ninety_five_stops_charge_and_preserves_mode(adapter, mode):
+    adapter.power_mode._update(mode=mode, transition_state="ready", auto_charge_enabled=True,
                                charge_stage="charging")
     adapter.power_mode.restore_normal = Mock(wraps=adapter.power_mode.restore_normal)
-    adapter._power_refresh = Mock(return_value={"available": True, "charging": False, "charger_controller_mode": "arc_platform"})
+    adapter._power_refresh = (Mock(side_effect=[disconnected(), disconnected(),
+        {"available": True, "charging": False, "current_a": -1.0, "charger_controller_mode": "arc_platform"},
+        {"available": True, "charging": False, "current_a": -1.0, "charger_controller_mode": "arc_platform"},
+    ]) if mode == "normal" else Mock(return_value=disconnected()))
     stand_up = Mock()
     adapter.set_posture_handlers(Mock(), stand_up)
     adapter.stop = Mock(wraps=adapter.stop)
@@ -290,17 +519,41 @@ def test_above_ninety_five_stops_charge_and_restores_normal(adapter):
 
     adapter.stop.assert_called_once_with(manual=False)
     state = adapter.power_mode.snapshot()
-    assert state["mode"] == "normal"
+    assert state["mode"] == mode
     assert state["transition_state"] == "ready"
     assert state["auto_charge_enabled"] is False
-    adapter.power_mode.restore_normal.assert_called_once()
+    adapter.power_mode.restore_normal.assert_not_called()
     stand_up.assert_not_called()
 
 
-def test_restart_keeps_a_charging_robot_in_standby(adapter):
+def test_standby_bms_charging_is_adopted_into_full_charge_management(adapter):
+    adapter.power_mode._update(mode="cooling_standby", transition_state="ready", auto_charge_enabled=False)
+    power = {"available": True, "percent": 50, "charging": True,
+             "charger_controller_active": True, "charger_controller_mode": "legacy",
+             "legacy_charge_module": "lying"}
+    adapter.observe_power(power)
+    assert adapter.power_mode.snapshot()["auto_charge_enabled"] is True
+    adapter.stop = Mock(return_value={})
+    for index in range(3):
+        adapter.observe_power({**power, "percent": 96, "power_sample_id": str(index)})
+    adapter._completion_thread.join(timeout=2)
+    adapter.stop.assert_called_once_with(manual=False)
+
+
+def test_one_repeated_full_bms_sample_cannot_trigger_disconnect(adapter):
+    adapter.power_mode._update(mode="cooling_standby", transition_state="ready", auto_charge_enabled=True)
+    adapter.stop = Mock()
+    for _ in range(10):
+        adapter.observe_power({"available": True, "percent": 96, "charging": True,
+                               "charger_controller_active": True, "power_sample_id": "same"})
+    adapter.stop.assert_not_called()
+    assert adapter._completion_thread is None
+
+
+def test_restart_preserves_normal_charging_mode(adapter):
     adapter.power_mode._update(mode="normal", charge_stage="charging", auto_charge_enabled=True)
     state = adapter.power_mode.reconcile_startup()
-    assert state["mode"] == "cooling_standby"
+    assert state["mode"] == "normal"
     assert state["auto_charge_enabled"] is True
 
 

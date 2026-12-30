@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
 import DashboardLayout from '../views/DashboardLayout.vue'
+import AmapSetupPage from '../views/AmapSetupPage.vue'
 import ConfigurationErrorPage from '../views/ConfigurationErrorPage.vue'
 import LoginPage from '../views/LoginPage.vue'
 import ModuleNotInstalledPage from '../views/ModuleNotInstalledPage.vue'
@@ -25,6 +26,8 @@ const routes = [
     component: DashboardLayout,
     meta: { requiresAuth: true },
     children: [
+      { path: 'map-services/amap', name: 'amap-setup', component: AmapSetupPage,
+        meta: { title: '高德地图接入', moduleId: 'robots', requiresAuth: true } },
       ...MODULES.map((module) => ({
         path: module.path.replace(/^\/dashboard\/?/, ''),
         name: module.id,

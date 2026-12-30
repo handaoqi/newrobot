@@ -110,6 +110,7 @@ class CommandProcessor:
         structured_logs=None,
         navigation_boundary=None,
         temporary_fusion_release_callback: Callable[[str], bool] | None = None,
+        geographic_adapter=None,
     ) -> None:
         self.robot_id = robot_id
         self.store = store
@@ -128,6 +129,7 @@ class CommandProcessor:
         self.structured_logs = structured_logs
         self.navigation_boundary = navigation_boundary
         self.temporary_fusion_release_callback = temporary_fusion_release_callback
+        self.geographic_adapter = geographic_adapter
         self.publish_ack = publish_ack
         self.publish_result = publish_result
         self.publish_progress = publish_progress or (lambda *_args, **_kwargs: None)
@@ -182,7 +184,9 @@ class CommandProcessor:
                 "mapping.slam_start", "mapping.begin", "mapping.origin_start", "sensor.restart",
                 "camera.config", "realsense.config", "lidar.config",
             }:
-                self._assert_normal_work_mode()
+                self._assert_normal_work_mode(allow_charging=envelope.message_type in {
+                    "sensor.restart", "camera.config", "realsense.config", "lidar.config",
+                })
             if envelope.message_type.startswith("teleop.") and envelope.message_type not in {
                 "teleop.passive", "teleop.move_stop", "teleop.takeover_exit", "teleop.person_follow_stop",
                 "teleop.person_follow_status", "teleop.skill_status", "teleop.skill_list", "teleop.skill_cancel",
@@ -995,6 +999,16 @@ class CommandProcessor:
             return self._execute_motion_control(envelope, started_at)
         if envelope.message_type.startswith("audio."):
             return self._execute_audio(envelope, started_at)
+        if envelope.message_type.startswith("geo_location."):
+            if self.geographic_adapter is None:
+                raise ProtocolError("GEO_UNAVAILABLE", "Geographic display adapter is unavailable")
+            command = envelope.payload.get("command") or {}
+            handlers = {"geo_location.align_heading": self.geographic_adapter.align_heading,
+                        "geo_location.reanchor": self.geographic_adapter.reanchor,
+                        "geo_location.reset_imu": self.geographic_adapter.reset_imu}
+            handler = handlers[envelope.message_type]
+            result = handler(command)
+            return build_result(envelope, status="succeeded", result=result, started_at=started_at)
         execution_id = envelope.payload["task_execution_id"]
         if envelope.message_type == "task.force_exit":
             result_payload = self.task_executor.force_exit(envelope.payload["task_execution_id"])
@@ -1842,12 +1856,16 @@ class CommandProcessor:
             raise ProtocolError("UNSUPPORTED_COMMAND", envelope.message_type)
         return build_result(envelope, status="succeeded", result=result_payload, started_at=started_at)
 
-    def _assert_normal_work_mode(self) -> None:
+    def _assert_normal_work_mode(self, *, allow_charging: bool = False) -> None:
         if not self.charge_control_adapter:
             return
         state = self.charge_control_adapter.power_mode.snapshot()
         if self.charge_control_adapter.work_mode_changing or state.get("mode") == "cooling_standby" or state.get("transition_state") in {"entering", "restoring"}:
             raise ProtocolError("POWER_MODE_STANDBY", "请先切换到正常工作模式")
+        if not allow_charging and (state.get("auto_charge_enabled") or state.get("normal_restore_pending") or state.get("charge_stage") in {
+            "waiting_for_dock", "starting_charge", "waiting_current", "charging", "thermal_protection", "stopping_charge",
+        }):
+            raise ProtocolError("CHARGING_ACTIVE", "请先断开充电，再启动运动或导航")
 
     def _prepare_power_standby(self) -> dict:
         if (

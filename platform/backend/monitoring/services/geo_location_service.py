@@ -12,7 +12,7 @@ from django.utils.dateparse import parse_datetime
 from ..models import MapData, MapDisplayGeoreference
 
 EARTH_RADIUS_M = 6378137.0
-SOURCE_NAMES = {"rtk", "slam", "module_gnss", "standalone_gnss", "cellular"}
+SOURCE_NAMES = {"rtk", "slam", "module_gnss", "standalone_gnss", "cellular_imu", "cellular"}
 
 
 def finite(value):

@@ -36,6 +36,8 @@ class RosConfig:
     odometry_topic: str = "/odom/localization_odom"
     lio_odometry_topic: str = "/odom/lio_odom"
     lio_status_topic: str = "/lio_odometry/status"
+    geographic_inertial_odometry_topic: str = "/odom/bmi088_ins"
+    geographic_inertial_status_topic: str = "/bmi088_geolocation/status"
     battery_topic: str = ""
     follow_waypoints_action: str = "/follow_waypoints"
     navigate_through_poses_action: str = "/navigate_through_poses"
@@ -67,6 +69,17 @@ class TelemetryConfig:
     system_probe_stale_seconds: float = 30
     battery_ssh_host: str = "3588"
     modem_at_device: str = "/dev/ttyUSB2"
+    modem_location_enabled: bool = False
+    modem_location_poll_seconds: float = 1.0
+    cellular_location_provider: str = "disabled"
+    cellular_location_api_key_env: str = "ROAMERX_CELLULAR_LOCATION_API_KEY"
+    cellular_location_api_key_file: str = "/home/dogrobot/runtime/nx-edge/conf/cellular-location.key"
+    cellular_location_proxy_url: str = ""
+    cellular_location_timeout_seconds: float = 3.0
+    cellular_location_min_interval_seconds: float = 600.0
+    cellular_location_cache_seconds: float = 86400.0
+    cellular_inertial_enabled: bool = False
+    location_description_enabled: bool = False
     charging_current_threshold_ma: int = 300
     charging_overheat_threshold_c: float = 49.0
     battery_rated_capacity_wh: float = 216.0
@@ -415,12 +428,15 @@ class ChargeControlConfig:
     rmw_implementation: str = "rmw_zenoh_cpp"
     arc_state_topic: str = "/arc/arc_state"
     dock_state_topic: str = "/arc/dock_state"
+    status_probe_path: str = "/usr/local/sbin/roamerx-charge-pile-status"
     pile_command_topic: str = "/arc/pile_ele_cmd"
     pile_result_topic: str = "/arc/pile_ele_result"
     arc_command_timeout_seconds: int = 18
     command_timeout_seconds: int = 90
     full_battery_percent: int = 95
     full_confirmation_samples: int = 3
+    normal_restore_retry_seconds: float = 60.0
+    normal_restore_max_attempts: int = 3
     thermal_recovery_delay_seconds: float = 10.0
     thermal_retry_cooldown_seconds: float = 60.0
     low_battery_start_percent: int = 20
@@ -445,6 +461,8 @@ class ChargeControlConfig:
     auto_charge_stand_up_after_full_charge: bool = False
     dock_status_poll_interval_seconds: float = 1.0
     dock_contact_wait_timeout_seconds: float = 300.0
+    dock_probe_timeout_seconds: float = 20.0
+    dock_current_wait_timeout_seconds: float = 30.0
     cooling_stop_eggs: tuple[str, ...] = (
         "push_image", "spline_daemon", "motion_control", "dog_task",
         "imu_daemon", "ecal2ros", "monitor", "zenoh_route",
@@ -476,6 +494,7 @@ class PowerModeConfig:
         "roamerx-zenoh.service", "roamerx-5g-share.service",
     )
     controller_host: str = "3588"
+    charge_arbiter_path: str = "/usr/local/sbin/roamerx-charge-pile-arbiter"
     controller_always_eggs: tuple[str, ...] = (
         # Keep only battery telemetry alive while charging. All sensor and
         # motion related eggs are stopped in cooling standby.

@@ -83,3 +83,28 @@ def test_watchdog_does_not_mask_a_stuck_status_loop_or_dead_executor(monkeypatch
     monkeypatch.setattr("roamerx_edge.app._watchdog_ping", ping)
     value._watchdog_loop()
     ping.assert_not_called()
+
+
+def test_bms_loop_does_not_wait_for_network_audio_or_service_status_probes():
+    value = object.__new__(EdgeAgentApplication)
+    value.stop_event = Mock()
+    value.stop_event.wait.side_effect = [False, True]
+    value.system_telemetry = Mock()
+    value.system_telemetry.poll_power.return_value = {"available": True, "percent": 19}
+    value.charge_control_adapter = Mock()
+    value.power_mode_controller = Mock()
+    value._power_telemetry_loop()
+    value.charge_control_adapter.observe_power.assert_called_once_with({"available": True, "percent": 19})
+    value.system_telemetry.poll.assert_not_called()
+    value.power_mode_controller.refresh_service_status.assert_not_called()
+
+
+def test_bms_loop_recovers_after_a_transient_collection_failure():
+    value = object.__new__(EdgeAgentApplication)
+    value.stop_event = Mock()
+    value.stop_event.wait.side_effect = [False, False, True]
+    value.system_telemetry = Mock()
+    value.system_telemetry.poll_power.side_effect = [RuntimeError("SSH timeout"), {"available": True}]
+    value.charge_control_adapter = Mock()
+    value._power_telemetry_loop()
+    value.charge_control_adapter.observe_power.assert_called_once_with({"available": True})

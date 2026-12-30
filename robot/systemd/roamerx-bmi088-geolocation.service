@@ -1,0 +1,21 @@
+[Unit]
+Description=RoamerX BMI088 inertial odometry for geographic display
+After=network-online.target roamerx-zenoh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dogrobot
+WorkingDirectory=/home/dogrobot/robot
+Environment=ROS_DOMAIN_ID=24
+Environment=RMW_IMPLEMENTATION=rmw_zenoh_cpp
+ExecStartPre=/bin/bash /home/dogrobot/robot/script/robot/wait_for_valid_time.sh
+ExecStart=/bin/bash -c 'source /opt/ros/humble/setup.bash && source /home/dogrobot/robot/install/setup.bash && exec ros2 launch roamerx_body_imu_navigation bmi088_geolocation.launch.py'
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=10
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

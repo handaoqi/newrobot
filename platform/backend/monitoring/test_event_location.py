@@ -17,6 +17,9 @@ from .services.event_location_service import freeze_location, telemetry_event_lo
 
 class EventLocationTests(TestCase):
     def setUp(self):
+        provider = patch('monitoring.services.alert_satellite_service.preferred_provider', return_value='esri')
+        provider.start()
+        self.addCleanup(provider.stop)
         self.robot = Robot.objects.create(code="LOCATION-01", name="Location")
         self.when = timezone.now()
         self.location = {
@@ -41,6 +44,25 @@ class EventLocationTests(TestCase):
         data = EventSerializer(duplicate).data
         self.assertIn("A至B", data["location_description"])
         self.assertEqual(data["satellite_map_url"], "")
+
+    def test_geographic_address_and_buildings_are_frozen_and_never_follow_later_robot_position(self):
+        self.location.update({"geo_location": {"source": "cellular", "status": "valid", "latitude": 31.2, "longitude": 121.4,
+            "coordinate_system": "WGS84", "sampled_at": self.when.timestamp(), "accuracy_m": 104.5},
+            "navigation_description": "东区；巡检线", "geo_location_description": "附近参考地址：示例路10号；周边参考地点：示例研究院；基站参考精度104.5米",
+            "geo_description": {"status": "valid", "coordinate_key": "31.200,121.400", "provider": "google", "formatted_address": "示例路10号",
+                "road": "示例路", "street_number": "10号", "units": [{"name": "示例研究院", "address": "示例路12号", "distance_m": 169}], "api_key": "must-not-be-stored"}})
+        event, _ = AlertService.ingest_edge_alert(self.robot, self.payload)
+        self.location["geo_description"]["formatted_address"] = "later address"
+        self.location["geo_location_description"] = "later location"
+        duplicate, _ = AlertService.ingest_edge_alert(self.robot, self.payload)
+        saved = EventSerializer(duplicate).data
+        self.assertIn("示例路10号", saved["location_description"])
+        self.assertEqual(saved["navigation_context"]["geo_description"]["units"][0]["name"], "示例研究院")
+        self.assertNotIn("api_key", saved["navigation_context"]["geo_description"])
+        self.location["geo_description"]["coordinate_key"] = "40.000,116.000"
+        rejected = freeze_location(self.location, self.when)
+        self.assertNotIn("geo_description", rejected)
+        self.assertEqual(rejected["location_description"], "东区；巡检线")
 
     def test_historical_event_with_no_evidence_has_blank_fields(self):
         event = InspectionEvent.objects.create(robot=self.robot, title="old", location="robot current area", detected_at=self.when)

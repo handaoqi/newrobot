@@ -49,12 +49,17 @@ for (const width of [1440, 390]) {
     await page.getByRole('combobox', { name: '3588 蓝牙音响设备' }).selectOption(address)
     await page.locator('.bluetooth-connect').click()
     await expect(slider).toBeEnabled()
+    await slider.fill('45')
     await slider.fill('72')
     await slider.dispatchEvent('input')
+    await page.waitForTimeout(600)
+    expect(commands.filter(command => command.action === 'audio_volume')).toHaveLength(0)
+    await page.getByRole('button', { name: '保存扬声器音量', exact: true }).click()
     await expect(page.getByText('音量下发成功', { exact: true })).toBeVisible()
-    expect(commands.find(command => command.action === 'audio_volume')).toEqual({
+    expect(commands.filter(command => command.action === 'audio_volume')).toEqual([{
       action: 'audio_volume', payload: { target: 'speaker_3588_bluetooth', volume: 72 },
-    })
+    }])
+    await expect(page.getByRole('button', { name: '保存扬声器音量', exact: true })).toBeDisabled()
     const panel = page.locator('.bluetooth-control')
     await panel.scrollIntoViewIfNeeded()
     await page.screenshot({ path: info.outputPath(`bluetooth-${width}.png`) })

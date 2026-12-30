@@ -308,7 +308,11 @@ class EventSerializer(serializers.ModelSerializer):
         return context if isinstance(context, dict) else {}
 
     def get_location_description(self, obj):
-        return str(self.get_navigation_context(obj).get("location_description") or "")
+        context = self.get_navigation_context(obj)
+        attachment = context.get("satellite_map") or {}
+        if attachment.get("status") == "ready" and attachment.get("provider") == "amap" and attachment.get("location_description"):
+            return str(attachment["location_description"])
+        return str(context.get("location_description") or "")
 
     def get_satellite_map_url(self, obj):
         satellite = self.get_navigation_context(obj).get("satellite_map") or {}

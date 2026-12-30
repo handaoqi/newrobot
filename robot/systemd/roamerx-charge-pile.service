@@ -2,13 +2,18 @@
 Description=RoamerX charge pile Bluetooth controller
 After=bluetooth.service
 Wants=bluetooth.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/home/firefly/charge_pile_v1.0.3b/charge_pile_xg_lib_v1.0.3b/dog_send_three_states
 ExecStart=/usr/local/sbin/roamerx-charge-pile-controller
-Restart=always
+ExecStopPost=/bin/sh -c 'printf "1\n" > /sys/class/gpio/gpio63/value'
+Restart=on-failure
+SuccessExitStatus=143
+RestartPreventExitStatus=134
 RestartSec=2
 
 [Install]

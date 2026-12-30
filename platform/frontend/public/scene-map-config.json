@@ -3,12 +3,18 @@
   "amap": {
     "enabled": false,
     "key": "",
-    "securityJsCode": "",
+    "serviceHost": "/api/amap-service",
     "version": "2.0"
+  },
+  "esri": {
+    "imagery": "/map-tiles/esri/{z}/{y}/{x}",
+    "streets": "/map-tiles/esri/streets/{z}/{y}/{x}",
+    "transportation": "/map-tiles/esri/transportation/{z}/{y}/{x}",
+    "places": "/map-tiles/esri/places/{z}/{y}/{x}"
   },
   "satellite": {
     "enabled": true,
-    "tileUrl": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    "tileUrl": "/map-tiles/esri/{z}/{y}/{x}",
     "attribution": "Imagery © Esri"
   }
 }

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from copy import deepcopy
 import logging
 import math
 import time
+
+from .geo_location import coordinate_key, geographic_location_description
 
 LOGGER = logging.getLogger(__name__)
 ACTIVE_STATES = {"accepted", "running", "pausing", "paused", "resuming", "interrupted"}
@@ -77,8 +80,13 @@ def _capture(telemetry, task_executor, now):
         "route_name": str(route.get("route_name") or "") if navigating else "",
     }
     raw_pose = diagnostics.get("raw_pose") or {}
+    geo_snapshot = {}
     if getattr(telemetry, "geo_tracker", None) is not None:
-        result["geo_location"] = telemetry.update_geo_location().get("selected")
+        geo_snapshot = telemetry.update_geo_location()
+        result["geo_location"] = deepcopy(geo_snapshot.get("selected"))
+        place = geo_snapshot.get("description") or {}
+        if place.get("status") == "valid" and place.get("coordinate_key") == coordinate_key(result["geo_location"]):
+            result["geo_description"] = deepcopy(place)
     stamp = _stamp(raw_pose.get("sampled_at"))
     x, y = _number(raw_pose.get("x")), _number(raw_pose.get("y"))
     fresh_pose = (stamp is not None and -1 <= now - stamp <= 3
@@ -113,7 +121,10 @@ def _capture(telemetry, task_executor, now):
                         "cross_track_m": round(off_route, 2), "progress_percent": round(ratio * 100, 1),
                     }
                     description.append(f"{a['name']}至{b['name']}航段，沿线已行 {ratio * length:.1f} 米 / {length:.1f} 米，距航线 {off_route:.1f} 米")
-    result["location_description"] = "；".join(part for part in description if part)
+    result["navigation_description"] = "；".join(part for part in description if part)
+    result["geo_location_description"] = geographic_location_description(result.get("geo_location"), geo_snapshot.get("description"))
+    result["location_description"] = "；".join(part for part in (
+        result["navigation_description"], result["geo_location_description"]) if part)[:2000]
     raw_rtk = diagnostics.get("raw_rtk") or {}
     lat, lon = _number(raw_rtk.get("latitude")), _number(raw_rtk.get("longitude"))
     received = _stamp(raw_rtk.get("received_at", raw_rtk.get("received_at_unix")))

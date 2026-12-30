@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { mapPointToWgs84 } from '../../services/sceneData'
+import { amapConfigured, loadAmap as loadAmapSdk, wgs84ToGcj02 } from '../../services/amap.js'
 
 const props = defineProps({
   backgroundMode: { type: String, default: 'grid' },
@@ -29,41 +30,12 @@ let animationFrame
 let map
 let AMapApi
 let amapConfig
-let amapPromise
 let mounted = false
 let offsetX = 0
 let offsetY = 0
 let scale = 26
 const pointers = new Map()
 let pinchDistance = 0
-
-function wgs84ToGcj02(longitude, latitude) {
-  const a = 6378245
-  const ee = 0.006693421622965943
-  const transformLatitude = (x, y) => {
-    let result = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x))
-    result += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3
-    result += (20 * Math.sin(y * Math.PI) + 40 * Math.sin(y / 3 * Math.PI)) * 2 / 3
-    result += (160 * Math.sin(y / 12 * Math.PI) + 320 * Math.sin(y * Math.PI / 30)) * 2 / 3
-    return result
-  }
-  const transformLongitude = (x, y) => {
-    let result = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x))
-    result += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3
-    result += (20 * Math.sin(x * Math.PI) + 40 * Math.sin(x / 3 * Math.PI)) * 2 / 3
-    result += (150 * Math.sin(x / 12 * Math.PI) + 300 * Math.sin(x / 30 * Math.PI)) * 2 / 3
-    return result
-  }
-  const radLatitude = latitude / 180 * Math.PI
-  let magic = Math.sin(radLatitude)
-  magic = 1 - ee * magic * magic
-  const rootMagic = Math.sqrt(magic)
-  let latitudeDelta = transformLatitude(longitude - 105, latitude - 35)
-  let longitudeDelta = transformLongitude(longitude - 105, latitude - 35)
-  latitudeDelta = latitudeDelta * 180 / ((a * (1 - ee)) / (magic * rootMagic) * Math.PI)
-  longitudeDelta = longitudeDelta * 180 / (a / rootMagic * Math.cos(radLatitude) * Math.PI)
-  return [longitude + longitudeDelta, latitude + latitudeDelta]
-}
 
 function localToGcj02(point) {
   const value = mapPointToWgs84(point, props.geoReference)
@@ -218,24 +190,13 @@ async function loadConfig() {
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
   const config = await response.json()
   amapConfig = config?.amap || {}
-  const available = amapConfig.enabled === true && Boolean(String(amapConfig.key || '').trim())
+  const available = amapConfigured(amapConfig)
   emit('amap-availability', { available, message: available ? '' : '未配置高德地图 Key' })
   return available
 }
 
 function loadAmap() {
-  if (amapPromise) return amapPromise
-  amapPromise = new Promise((resolve, reject) => {
-    if (window.AMap) { resolve(window.AMap); return }
-    if (String(amapConfig.securityJsCode || '').trim()) window._AMapSecurityConfig = { securityJsCode: amapConfig.securityJsCode }
-    const script = document.createElement('script')
-    script.src = `https://webapi.amap.com/maps?v=${encodeURIComponent(amapConfig.version || '2.0')}&key=${encodeURIComponent(amapConfig.key)}`
-    script.async = true
-    script.onload = () => window.AMap ? resolve(window.AMap) : reject(new Error('高德 API 未加载'))
-    script.onerror = () => reject(new Error('高德地图脚本加载失败'))
-    document.head.appendChild(script)
-  })
-  return amapPromise
+  return loadAmapSdk(amapConfig)
 }
 
 function destroyMap() {
@@ -254,7 +215,7 @@ async function updateBackground() {
     return
   }
   try {
-    const available = amapConfig ? amapConfig.enabled === true && Boolean(String(amapConfig.key || '').trim()) : await loadConfig()
+    const available = amapConfig ? amapConfigured(amapConfig) : await loadConfig()
     if (!available) { amapMessage.value = '未配置高德地图 Key'; scheduleRender(); return }
     AMapApi = await loadAmap()
     if (!mounted || props.backgroundMode === 'grid') return

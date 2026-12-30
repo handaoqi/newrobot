@@ -66,6 +66,7 @@ let renameNoticeTimer = null
 const connectionState = ref('idle')
 const viewMode = ref('2d')
 const mapMode = ref('scene')
+const geographicProvider = ref('esri')
 const cameraPreset = ref('overview')
 const panel = ref('localization')
 const layers = reactive({ ...SCENE_LAYER_DEFAULTS })
@@ -678,13 +679,13 @@ onBeforeUnmount(() => {
           <span v-else-if="viewMode === '3d' && mapMode !== 'satellite'" class="mode-hint">3D：左键旋转 · 右键平移 · 滚轮缩放 · W/A/S/D 平移 · Q/E 升降 · 方向键旋转 · Shift 加速</span>
           <span v-else-if="mapMode !== 'satellite'" class="mode-hint">2D：左键/右键拖动平移 · 滚轮缩放 · 方向键平移</span>
           <span v-else class="mode-hint">卫星图：左键拖动平移 · 滚轮或＋/－缩放 · 方向键平移</span>
-          <span v-if="mapMode === 'satellite'" class="mode-hint">高德卫星来源</span>
+          <span v-if="mapMode === 'satellite'" class="mode-hint">{{ geographicProvider === 'amap' ? '高德地图' : 'Esri 地图' }}</span>
           <span class="render-stats">{{ renderStats.fps }} FPS · {{ renderStats.points.toLocaleString() }} 点</span>
         </div>
         <div ref="viewportStageRef" class="viewport-wrap" :class="{ fullscreen: viewportFullscreen }">
           <MapReplayViewport v-if="mapMode === 'replay'" :manifest="manifest" :map-meta="selectedMap" :cloud-buffer="cloudBuffer" :mapping-trace="mappingTrace" :map-name="selectedMap?.name || ''" @stats="renderStats = $event" @error="error = $event" @rename-map="openRenameDialog" />
           <SceneViewport v-else-if="mapMode !== 'satellite'" :manifest="manifest" :cloud-buffer="cloudBuffer" :live-cloud="liveCloud" :obstacles="obstacles" :trail="trail" :correction="correction" :robot-pose="robotPose" :waypoints="routeWaypoints" :static-assets="staticAssets" :dynamic-objects="dynamicObjects" :layers="layers" :mode="viewMode" :map-mode="mapMode" :camera-preset="cameraPreset" @mode-change="viewMode = $event" @camera-preset-change="cameraPreset = $event" @stats="renderStats = $event" @error="error = $event" @cloud-height="cloudHeight = $event" />
-          <AmapSatelliteViewport v-else :geo-reference="manifest?.geo_reference" :robot-pose="robotPose" :trail="trail" :waypoints="routeWaypoints" />
+          <AmapSatelliteViewport v-else :geo-reference="manifest?.geo_reference" :robot-pose="robotPose" :trail="trail" :waypoints="routeWaypoints" @provider-state="geographicProvider = $event.provider" />
           <div v-if="mapMode !== 'replay' && mapMode !== 'satellite' && layers.globalCloud && cloudHeight.count" class="cloud-height-legend">
             <span>地图点云高度</span>
             <i class="cloud-height-bar"></i>

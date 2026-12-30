@@ -74,6 +74,7 @@ known_hosts*
 # One-off browser probes and quarantined ROS build trees are local diagnostics,
 # not reproducible project sources.
 /platform/frontend/*.tmp.mjs
+/runtime/platform/artifacts/
 /runtime/roamerx-build-quarantine-*/
 # Temporary Livox SDK source/build workspace. The reproducible source patch is
 # tracked under robot/patches instead.

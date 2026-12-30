@@ -1,10 +1,22 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from roamerx_edge.config import TelemetryConfig
 from roamerx_edge.safety_policy import RuntimeSafetyState
 from roamerx_edge.system_telemetry import CommandResult, SystemTelemetryProbe
 from roamerx_edge.telemetry_collector import TelemetryCollector
+
+
+def bms_output(**dock):
+    return ("power: 61\nvolt: 46358\ncurrent: -1700\ntemp: 49000\nerror: 1034\n"
+            "__PILE_STATUS_JSON__\n" + json.dumps({
+                "charger_controller_mode": "arc_platform", "charger_controller_active": True,
+                "arc_platform_active": True, "arc_dock_state": 2, "arc_dock_error_code": 0,
+                "arc_dock_error": "", "dock_feedback_valid": True, "dock_feedback_age_seconds": 1.0,
+                "dock_contact_confirmed": True, **dock,
+            }))
 
 
 def make_probe(outputs):
@@ -46,9 +58,7 @@ def test_probe_parses_bms_and_5g_status():
 def test_charger_state_reports_thermal_protection_when_hot_and_current_is_missing():
     collector, probe = make_probe(
         [
-            "power: 61\nvolt: 46358\ntemp: 49000\nerror: 1034\n"
-            "__ARC_PLATFORM__\nrunning\n__ARC_DOCK_STATE__\nstate: 2\nerror_msg: ''\n"
-            "__ARC_SERIAL_OWNER__\narc_platform\n",
+            bms_output().replace("current: -1700\n", ""),
             '+CSQ: 21,99\n+QNWINFO: "NR5G-SA"\n',
             "Volume: front-left: 65536 / 100% / 0.00 dB\nMute: no\n",
             "Front Left: Playback 6400 [56%] [on]\n",
@@ -70,9 +80,7 @@ def test_charger_state_reports_thermal_protection_when_hot_and_current_is_missin
 def test_bms_error_1034_keeps_thermal_protection_latched_below_ui_threshold():
     collector, probe = make_probe(
         [
-            "power: 89\nvolt: 48313\ntemp: 47000\nerror: 1034\n"
-            "__ARC_PLATFORM__\nrunning\n__ARC_DOCK_STATE__\nstate: 2\nerror_msg: ''\n"
-            "__ARC_SERIAL_OWNER__\narc_platform\n",
+            bms_output().replace("temp: 49000", "temp: 47000"),
             '+CSQ: 21,99\n+QNWINFO: "NR5G-SA"\n',
             "Volume: front-left: 65536 / 100% / 0.00 dB\nMute: no\n",
             "Front Left: Playback 6400 [56%] [on]\n",
@@ -91,9 +99,7 @@ def test_bms_error_1034_keeps_thermal_protection_latched_below_ui_threshold():
 def test_persistent_charge_controller_is_ready_without_requesting_charge():
     collector, probe = make_probe(
         [
-            "power: 61\nvolt: 46358\ncurrent: -1700\ntemp: 45000\nerror: 0\n"
-            "__ARC_PLATFORM__\nrunning\n__ARC_DOCK_STATE__\nstate: 0\nerror_msg: ''\n"
-            "__ARC_SERIAL_OWNER__\narc_platform\n",
+            bms_output(arc_dock_state=0, dock_contact_confirmed=False),
             '+CSQ: 21,99\n+QNWINFO: "NR5G-SA"\n',
             "Volume: front-left: 65536 / 100% / 0.00 dB\nMute: no\n",
             "Front Left: Playback 6400 [56%] [on]\n",
@@ -111,11 +117,7 @@ def test_persistent_charge_controller_is_ready_without_requesting_charge():
 
 def test_running_arc_does_not_trigger_intrusive_legacy_probe():
     outputs = [
-        "power: 61\nvolt: 46358\ncurrent: -1700\ntemp: 45000\nerror: 0\n"
-        "__ARC_PLATFORM__\nrunning\n__ARC_DOCK_STATE__\nstate: 0\nerror_msg: ''\n"
-        "__LEGACY_SERVICE__\ninactive\n__LEGACY_MODE__\nunknown\n"
-        "__LEGACY_MODULE__\nunknown\n__LEGACY_STATUS__\n"
-        "__ARC_SERIAL_OWNER__\narc_platform\n",
+        bms_output(arc_dock_state=0, dock_contact_confirmed=False),
     ]
     calls = []
     collector = TelemetryCollector(
@@ -132,6 +134,36 @@ def test_running_arc_does_not_trigger_intrusive_legacy_probe():
 
     assert len(calls) == 1
     assert all("legacy-status" not in " ".join(command) for command in calls)
+
+
+def test_fresh_bms_does_not_revive_expired_dock_feedback(monkeypatch):
+    collector, probe = make_probe([bms_output()])
+    now = [100.0]
+    monkeypatch.setattr("roamerx_edge.telemetry_collector.time.monotonic", lambda: now[0])
+    probe.poll_power()
+    assert collector.latest_power()["dock_contact_confirmed"] is True
+    now[0] += 11
+    power = collector.build_status_snapshot()["power"]
+    assert power["available"] is True
+    assert power["dock_feedback_valid"] is False
+    assert power["dock_contact_confirmed"] is None
+
+
+def test_missing_status_probe_keeps_bms_available_without_guessing_arc_mode():
+    collector, probe = make_probe(["power: 61\nvolt: 46358\ncurrent: -1700\n"])
+    probe.poll_power()
+    power = collector.latest_power()
+    assert power["available"] is True
+    assert power["charger_controller_mode"] == "unknown"
+    assert power["charger_controller_active"] is None
+    assert power["dock_contact_confirmed"] is None
+
+
+@pytest.mark.parametrize("percent", [0, 1, 2, 19, 20, 95, 100])
+def test_bms_integer_percent_is_not_scaled_as_a_fraction(percent):
+    collector, probe = make_probe([f"power: {percent}\ncurrent: -1700\n"])
+    probe.poll_power()
+    assert collector.latest_power()["percent"] == percent
 
 
 def test_probe_decodes_unsigned_bms_current_as_signed_discharge():

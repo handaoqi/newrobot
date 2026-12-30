@@ -10,6 +10,7 @@ from .config import RobotConfig
 from .protocol import now_iso
 from .safety_policy import RuntimeSafetyState
 from .geo_location import LocationTracker
+from .cellular_inertial import body_sample, healthy_body
 
 
 LOCALIZATION_STATUS = {
@@ -96,16 +97,86 @@ class TelemetryCollector:
         self._audio_sampled_monotonic = 0.0
         self._power_details: dict = {}
         self._network_details: dict = {}
+        self._location_details: dict = {}
         self._audio_details: dict = {}
         self._system_probe_stale_seconds = 30.0
         self._sensor_samples: dict[str, deque[float]] = {}
         self._sensor_details: dict[str, dict] = {}
         self.geo_tracker = LocationTracker()
+        self._body_inertial_status = {}
+        self._body_inertial_sample = {}
+        self._body_inertial_samples = deque(maxlen=1200)
+        self._body_stationary_since = None
+
+    def on_body_inertial_status(self, value):
+        if not isinstance(value, dict):
+            return
+        with self._lock:
+            if value.get("generation") != self._body_inertial_status.get("generation") or value.get("state") != "ready":
+                self._body_stationary_since = None
+            self._body_inertial_status = {**value, "received_at": time.time()}
+
+    def on_body_inertial_odometry(self, message, publisher_id):
+        now = time.time()
+        with self._lock:
+            sample = body_sample(message, publisher_id, self._body_inertial_status, now)
+            previous = self._body_inertial_sample
+            if (previous.get("publisher_id") != publisher_id or now - previous.get("received_at", 0) > .2):
+                self._body_stationary_since = None
+            self._body_inertial_sample = sample
+            if healthy_body(sample, self._body_inertial_status, now):
+                if sample["speed_mps"] <= .03 and sample["angular_speed_rps"] <= .025:
+                    if self._body_stationary_since is None:
+                        self._body_stationary_since = now
+                else:
+                    self._body_stationary_since = None
+                if not self._body_inertial_samples or now - self._body_inertial_samples[-1]["received_at"] >= .09:
+                    self._body_inertial_samples.append(sample)
+            else:
+                self._body_stationary_since = None
+
+    def body_inertial_evidence(self):
+        with self._lock:
+            return {"sample": dict(self._body_inertial_sample), "status": dict(self._body_inertial_status),
+                    "stationary_seconds": max(0, time.time() - self._body_stationary_since)
+                    if self._body_stationary_since is not None else 0}
+
+    def body_inertial_at(self, when):
+        with self._lock:
+            candidates = list(self._body_inertial_samples)
+        if not candidates:
+            return None
+        sample = min(candidates, key=lambda value: abs(value["sampled_at"] - when))
+        return dict(sample) if abs(sample["sampled_at"] - when) <= .5 else None
 
     def update_geo_location(self):
         with self._lock:
-            network = dict(self._network_details)
+            network = self._network_with_locations_locked()
         return self.geo_tracker.update(self.localization_diagnostics(), network, self.robot)
+
+    def _network_with_locations_locked(self):
+        network = {**self._network_details, **self._location_details}
+        network["module_capabilities"] = {
+            **(self._network_details.get("module_capabilities") or {}),
+            **(self._location_details.get("module_capabilities") or {}),
+        }
+        return network
+
+    def latest_network(self):
+        with self._lock:
+            return self._network_with_locations_locked()
+
+    def location_motion(self):
+        with self._lock:
+            pose = self._pose
+            return {"x": pose.x, "y": pose.y, "speed_mps": pose.speed_mps,
+                    "sampled_at": pose.sampled_at, "localization_status": pose.localization_status,
+                    "frame_id": "map", "map_id": self.robot.current_map_id,
+                    "map_version": self.robot.current_map_version} if pose else {}
+
+    def on_location_sources(self, **sources):
+        with self._lock:
+            self._location_details.update(sources)
 
     def on_sensor_message(self, name: str, **details) -> None:
         now = time.time()
@@ -371,13 +442,14 @@ class TelemetryCollector:
     def configure_system_probe_staleness(self, stale_seconds: float) -> None:
         self._system_probe_stale_seconds = max(1.0, float(stale_seconds))
 
-    def on_battery(self, percentage: float, charging: bool, **details) -> None:
+    def on_battery(self, percentage: float, charging: bool, *, percentage_is_fraction: bool | None = None, **details) -> None:
         with self._lock:
             self.power_available = True
-            self.battery_percent = max(0, min(100, round(percentage * 100 if percentage <= 1 else percentage)))
+            fraction = percentage <= 1 if percentage_is_fraction is None else percentage_is_fraction
+            self.battery_percent = max(0, min(100, round(percentage * 100 if fraction else percentage)))
             self.charging = charging
             self._power_sampled_monotonic = time.monotonic()
-            self._power_details = details
+            self._power_details = {**details, "power_sample_id": str(time.monotonic_ns())}
             self.safety_state.power_available = True
             self.safety_state.battery_percent = self.battery_percent
 
@@ -437,8 +509,23 @@ class TelemetryCollector:
                 "available": fresh,
                 "percent": self.battery_percent if fresh else None,
                 "charging": self.charging if fresh else None,
-                **(self._power_details if fresh else {}),
+                **(self._power_details_locked() if fresh else {}),
             }
+
+    def _power_details_locked(self) -> dict:
+        details = dict(self._power_details)
+        if "dock_feedback_valid" not in details:
+            return details
+        age = details.get("dock_feedback_age_seconds")
+        if age is not None:
+            age = float(age) + max(0.0, time.monotonic() - self._power_sampled_monotonic)
+            details["dock_feedback_age_seconds"] = round(age, 3)
+        if details.get("dock_feedback_valid") is not True or age is None or age > 10.0:
+            details["dock_feedback_valid"] = False
+            for key in ("dock_contact_confirmed", "bluetooth_connected", "charge_pin",
+                        "negative_contact", "positive_contact", "arc_dock_contact"):
+                details[key] = None
+        return details
 
     def build_status_snapshot(self, task_execution_id: str | None = None) -> dict:
         with self._lock:
@@ -515,13 +602,13 @@ class TelemetryCollector:
                     "available": power_fresh,
                     "percent": self.battery_percent if power_fresh else None,
                     "charging": self.charging if power_fresh else None,
-                    **(self._power_details if power_fresh else {}),
+                    **(self._power_details_locked() if power_fresh else {}),
                 },
                 "network": {
                     "available": network_fresh,
                     "type": self.network_type if network_fresh else "",
                     "signal_percent": self.signal_percent if network_fresh else None,
-                    **(self._network_details if network_fresh else {}),
+                    **(self._network_with_locations_locked() if network_fresh else {}),
                 },
                 "audio": {
                     "available": audio_fresh,

@@ -14,6 +14,7 @@ from .task_service import TaskExecutionService, TaskStateError
 
 class CommandService:
     INTERNAL_ROBOT_COMMAND_TYPES = {"diagnostics.nav_rosbag_stop"}
+    GEOGRAPHIC_COMMAND_TYPES = {"geo_location.align_heading", "geo_location.reanchor", "geo_location.reset_imu"}
     LOW_BATTERY_PERCENT = getattr(settings, "LOW_BATTERY_STOP_PERCENT", 20)
     COMMAND_TARGET_STATES = {
         "task.start": "dispatching",
@@ -341,7 +342,7 @@ class CommandService:
     ) -> RemoteCommand:
         supported = {
             choice[0] for choice in RemoteCommand.TYPE_CHOICES
-        } | cls.INTERNAL_ROBOT_COMMAND_TYPES
+        } | cls.INTERNAL_ROBOT_COMMAND_TYPES | cls.GEOGRAPHIC_COMMAND_TYPES
         if command_type not in supported:
             raise ValueError(f"unsupported command type: {command_type}")
         expiry_seconds = expiry_seconds or getattr(settings, "COMMAND_CONTROL_EXPIRY_SECONDS", 15)

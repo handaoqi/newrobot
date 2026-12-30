@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg libgomp1 \
+    && apt-get install -y --no-install-recommends ffmpeg libgomp1 fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 RUN python -m pip install --upgrade pip
 COPY requirements.txt .

@@ -418,6 +418,17 @@ class RosAdapter(Node):
             callback_group=self._control_callback_group,
         )
         self.create_subscription(String, "/sensor_health", self._on_sensor_health, 2)
+        self._geographic_body_topic = ros_config.geographic_inertial_odometry_topic
+        self._geographic_body_gid = ""
+        self._geographic_body_gid_checked_at = 0.0
+        self.create_subscription(
+            Odometry, ros_config.geographic_inertial_odometry_topic, self._on_geographic_body_odometry,
+            qos_profile_sensor_data, callback_group=self._safety_callback_group,
+        )
+        self.create_subscription(
+            String, ros_config.geographic_inertial_status_topic, self._on_geographic_body_status, 10,
+            callback_group=self._safety_callback_group,
+        )
         self.create_subscription(String, "/localization/decision", self._on_localization_decision, 10)
         self.create_subscription(
             String, ros_config.lio_status_topic, self._on_lio_odometry_status,
@@ -2091,6 +2102,25 @@ class RosAdapter(Node):
             report = self._imu_cross_check.evaluate(now)
         self._publish_imu_cross_check(report)
 
+    def _on_geographic_body_status(self, msg):
+        try:
+            self.telemetry.on_body_inertial_status(json.loads(msg.data))
+        except (ValueError, TypeError):
+            return
+
+    def _on_geographic_body_odometry(self, msg, info=None):
+        gid = bytes(getattr(info, "publisher_gid", b""))
+        publisher = gid.hex() if any(gid) else ""
+        if not publisher:
+            now = time.monotonic()
+            if now - self._geographic_body_gid_checked_at >= 1:
+                self._geographic_body_gid_checked_at = now
+                endpoints = self.get_publishers_info_by_topic(self._geographic_body_topic)
+                gids = [bytes(endpoint.endpoint_gid) for endpoint in endpoints]
+                self._geographic_body_gid = gids[0].hex() if len(gids) == 1 and any(gids[0]) else ""
+            publisher = self._geographic_body_gid
+        self.telemetry.on_body_inertial_odometry(msg, publisher)
+
     def _process_body_imu(self, msg) -> None:
         gyro = msg.gyro
         with self._imu_cross_check_lock:
@@ -2330,6 +2360,17 @@ class RosAdapter(Node):
                 )
                 clients[key] = client
             return client
+
+    def reset_geographic_imu(self):
+        client = self._persistent_service_client(Trigger, "/bmi088_geolocation/reset")
+        if not client.wait_for_service(timeout_sec=2.0):
+            raise ProtocolError("GEO_RESET_UNAVAILABLE", "BMI088 reset service is unavailable")
+        future = client.call_async(Trigger.Request())
+        if not self._wait_for_future(future, 3.0):
+            raise ProtocolError("GEO_RESET_TIMEOUT", "BMI088 reset service did not respond")
+        response = future.result()
+        if response is None or not response.success:
+            raise ProtocolError("GEO_RESET_REJECTED", response.message if response else "BMI088 reset returned no response")
 
     def _lifecycle_node_is_active(self, node_name: str) -> bool:
         client = self._persistent_service_client(

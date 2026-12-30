@@ -144,6 +144,13 @@ function getSatelliteImage(event) {
   return failedSatelliteUrls.value.has(url) ? '' : url
 }
 
+function eventMapLabel(event) {
+  const map = event?.navigation_context?.satellite_map || {}
+  if ((map.provider || map.preferred_provider) === 'amap') return '高德卫星＋路网'
+  if (['esri', 'Esri World Imagery'].includes(map.provider)) return 'Esri 卫星图'
+  return '卫星地图'
+}
+
 function satelliteImageFailed(event) {
   failedSatelliteUrls.value.add(event.satellite_map_url)
 }
@@ -318,7 +325,7 @@ function openFullscreenImage(event, satellite = false) {
   if (!src) return
   fullscreenImage.value = {
     src,
-    alt: `${event?.title || '事件'}${satellite ? '卫星地图' : '图片'}`,
+    alt: `${event?.title || '事件'}${satellite ? eventMapLabel(event) : '图片'}`,
   }
   previousBodyOverflow = document.body.style.overflow
   document.body.style.overflow = 'hidden'
@@ -337,7 +344,8 @@ async function refreshPendingSatellites() {
       const index = events.value.findIndex(event => event.id === update.value.id)
       if (index !== -1) {
         // Refresh the attachment while preserving operator input.
-        const attachment = { navigation_context: update.value.navigation_context, satellite_map_url: update.value.satellite_map_url }
+        const attachment = { navigation_context: update.value.navigation_context, satellite_map_url: update.value.satellite_map_url,
+          location_description: update.value.location_description }
         events.value[index] = { ...events.value[index], ...attachment }
         if (selectedEvent.value?.id === update.value.id) selectedEvent.value = { ...selectedEvent.value, ...attachment }
       }
@@ -657,10 +665,10 @@ onBeforeUnmount(() => {
                 v-if="getSatelliteImage(event)"
                 type="button"
                 class="event-satellite-thumb"
-                :aria-label="`全屏查看 ${event.title} 卫星地图`"
-                title="查看卫星地图"
+                :aria-label="`全屏查看 ${event.title} ${eventMapLabel(event)}`"
+                :title="eventMapLabel(event)"
                 @click.stop="openFullscreenImage(event, true)"
-              ><img :src="getSatelliteImage(event)" alt="卫星地图" @error="satelliteImageFailed(event)" /></button>
+              ><img :src="getSatelliteImage(event)" :alt="eventMapLabel(event)" @error="satelliteImageFailed(event)" /></button>
               <div v-else class="event-satellite-thumb event-satellite-empty" :data-testid="`event-satellite-empty-${event.id}`"></div>
             </div>
           </article>
@@ -718,19 +726,19 @@ onBeforeUnmount(() => {
             <p>{{ selectedEvent.location_description || '' }}</p>
           </div>
           <div class="event-satellite-detail" data-testid="event-satellite-detail">
-            <strong>卫星地图</strong>
+            <strong>{{ eventMapLabel(selectedEvent) }}</strong>
             <button
               v-if="getSatelliteImage(selectedEvent)"
               type="button"
               class="event-satellite-image event-image-trigger"
-              aria-label="全屏查看卫星地图"
-              title="查看卫星地图"
+              :aria-label="`全屏查看${eventMapLabel(selectedEvent)}`"
+              :title="eventMapLabel(selectedEvent)"
               @click="openFullscreenImage(selectedEvent, true)"
             >
-              <img :src="getSatelliteImage(selectedEvent)" alt="事件发生位置的卫星地图" @error="satelliteImageFailed(selectedEvent)" />
+              <img :src="getSatelliteImage(selectedEvent)" :alt="`事件发生位置的${eventMapLabel(selectedEvent)}`" @error="satelliteImageFailed(selectedEvent)" />
               <Expand :size="18" class="satellite-expand" aria-hidden="true" />
             </button>
-            <div v-else class="event-satellite-image event-satellite-empty"></div>
+            <div v-else class="event-satellite-image event-satellite-empty"><span v-if="selectedEvent.navigation_context?.satellite_map?.status === 'pending'" role="status">正在生成{{ eventMapLabel(selectedEvent) }}</span></div>
             <p v-if="selectedEvent.navigation_context?.geo_location" class="event-rtk-coordinate">
               WGS84 · {{ selectedEvent.navigation_context.geo_location.latitude }}，{{ selectedEvent.navigation_context.geo_location.longitude }}
               · {{ locationSources[selectedEvent.navigation_context.geo_location.source] || selectedEvent.navigation_context.geo_location.source }}
@@ -825,6 +833,7 @@ onBeforeUnmount(() => {
 .event-satellite-thumb { display: block; width: 96px; height: 64px; padding: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: transparent; cursor: pointer; }
 .event-satellite-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .event-satellite-empty { background: transparent; cursor: default; }
+.event-satellite-image.event-satellite-empty { display: grid; place-items: center; font-size: 12px; color: var(--muted); }
 .event-camera-empty { border: 1px solid var(--line); background: transparent; }
 .event-location-detail, .event-satellite-detail { min-width: 0; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
 .event-location-detail strong, .event-satellite-detail strong { display: block; font-size: 13px; margin-bottom: 8px; }

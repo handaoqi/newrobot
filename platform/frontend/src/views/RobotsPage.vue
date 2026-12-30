@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { Bluetooth, Link2, RefreshCw, Save, Search, Unplug } from '@lucide/vue'
+import { Activity, Bluetooth, Leaf, Link2, RefreshCw, Save, Search, Unplug, Zap } from '@lucide/vue'
 import { cacheRobotImuSettings, refreshRobotImuCapabilities, refreshRobotLidarCapabilities, saveRobotLidarSettings } from '../services/api'
 
 import { fetchMapSummaries, fetchRobotCommand, fetchRobotDetail, fetchRobots, fetchRobotSessions, fetchRobotStatus, fetchRoutes, fetchTaskExecution, refreshRobotCameraCapabilities, refreshRobotRealsenseCapabilities, saveRobotCameraSettings, saveRobotRealsenseSettings, sendRobotCommand, startRobotChargingDock } from '../services/api'
@@ -19,9 +19,19 @@ const commandBusy = ref('')
 const commandMessage = ref('')
 const chargeCommandMessage = ref('')
 const modeAlignMessage = ref('')
+const chargeFeedbackMode = ref(null)
+const modeFeedbackMode = ref(null)
 const speaker3588Volume = ref(100)
 const speakerNxVolume = ref(50)
 const speakerBluetoothVolume = ref(100)
+const speakerVolumeControls = {
+  speaker_3588: speaker3588Volume,
+  speaker_nx: speakerNxVolume,
+  speaker_3588_bluetooth: speakerBluetoothVolume,
+}
+const defaultSpeakerVolumes = { speaker_3588: 100, speaker_nx: 50, speaker_3588_bluetooth: 100 }
+const savedSpeakerVolumes = ref({ ...defaultSpeakerVolumes })
+const volumeSaving = ref(false)
 const selectedBluetoothAddress = ref('')
 const bluetoothScanDevices = ref([])
 const bluetoothBusy = ref('')
@@ -47,8 +57,8 @@ const batterySamples = ref([])
 const chargeStatusNow = ref(Date.now())
 let chargeRefreshTimer = null
 let dockProgressTimer = null
-const volumeDebounceTimers = {}
 const volumeRequestVersions = { speaker_3588: 0, speaker_nx: 0, speaker_3588_bluetooth: 0 }
+let volumeSaveVersion = 0
 let bluetoothRequestVersion = 0
 
 const CAMERA_SETTINGS_DEFAULTS = { enabled: true, source_rtsp: '', width: 0, height: 0, fps: 0, model: '' }
@@ -95,6 +105,14 @@ const network = computed(() => status.value?.network || null)
 const audio = computed(() => status.value?.audio || null)
 const bluetooth = computed(() => audio.value?.bluetooth_3588 || {})
 const bluetoothSpeaker = computed(() => audio.value?.speaker_3588_bluetooth || {})
+const changedSpeakerTargets = computed(() => Object.keys(speakerVolumeControls).filter(target => (
+  speakerVolumeControls[target].value !== savedSpeakerVolumes.value[target]
+)))
+const volumeSaveDisabled = computed(() => (
+  volumeSaving.value || Boolean(commandBusy.value) || Boolean(bluetoothBusy.value)
+  || !changedSpeakerTargets.value.length
+  || changedSpeakerTargets.value.some(target => !audio.value?.[target]?.online)
+))
 const bluetoothDevices = computed(() => {
   const devices = new Map()
   for (const device of [...bluetoothScanDevices.value, ...(bluetooth.value.devices || [])]) {
@@ -105,16 +123,12 @@ const bluetoothDevices = computed(() => {
 watch(bluetooth, value => {
   if (!selectedBluetoothAddress.value) selectedBluetoothAddress.value = value.selected_address || ''
 })
-watch(bluetoothSpeaker, value => {
-  if (value.volume_percent != null && volumeFeedback.value.speaker_3588_bluetooth !== '音量下发中') {
-    speakerBluetoothVolume.value = value.volume_percent
-  }
-})
+watch(audio, syncSpeakerVolumes)
 const powerMode = computed(() => status.value?.power_mode || null)
 const navigation = computed(() => status.value?.navigation || null)
 const sensors = computed(() => status.value?.sensors || {})
 const chargeControlMode = computed(() => (
-  power.value?.charging || power.value?.charging_requested || powerMode.value?.auto_charge_enabled
+  power.value?.charging || (power.value?.charger_controller_mode === 'legacy' && power.value?.charging_requested) || powerMode.value?.auto_charge_enabled
     || ['waiting_for_dock', 'starting_charge', 'waiting_current', 'charging', 'thermal_protection', 'stopping_charge'].includes(powerMode.value?.charge_stage)
     ? 'stop' : 'start'
 ))
@@ -139,8 +153,8 @@ const motionControlText = computed(() => {
 })
 const chargeStageText = computed(() => ({
   idle: '未请求充电',
-  waiting_for_dock: '低电量，等待放入充电桩',
-  starting_charge: '充电桩已确认，正在停止运控',
+  waiting_for_dock: '正在检测充电桩接触',
+  starting_charge: '接触已确认，正在启动充电',
   waiting_current: '等待充电电流',
   charging: '正在充电',
   thermal_protection: '温度保护',
@@ -174,6 +188,39 @@ const batteryEnergyText = computed(() => {
 
 const chargeStatus = computed(() => resolveChargingStatus(liveStatus.value, chargeStatusNow.value))
 const chargeText = computed(() => chargeStatus.value.text)
+
+watch(chargeCommandMessage, message => {
+  chargeFeedbackMode.value = message ? powerMode.value : null
+}, { flush: 'sync' })
+watch(modeAlignMessage, message => {
+  modeFeedbackMode.value = message ? powerMode.value : null
+}, { flush: 'sync' })
+
+function powerControlProgressed(previous, current) {
+  if (!previous || !current) return false
+  const previousTime = Date.parse(previous.updated_at || '')
+  const currentTime = Date.parse(current.updated_at || '')
+  if (Number.isFinite(previousTime) && Number.isFinite(currentTime) && currentTime < previousTime) return false
+  return ['mode', 'transition_state', 'charge_stage', 'charge_stage_detail', 'last_error', 'auto_charge_enabled', 'normal_restore_pending']
+    .some(key => previous[key] !== current[key])
+}
+
+// Retire request feedback only after fresh telemetry reports a different state.
+watch([powerMode, () => chargeStatus.value.available, chargeFeedbackMode, modeFeedbackMode,
+  chargeTogglePending, modeTogglePending, modeAlignPending], ([current, available]) => {
+  if (!available || !current) return
+  const fault = current.last_error || (current.charge_stage === 'error' ? current.charge_stage_detail : '')
+  const recovered = current.transition_state === 'ready' && current.charge_stage !== 'error' && !current.normal_restore_pending
+  if (!fault && !recovered) return
+  for (const [message, baseline, pending] of [
+    [chargeCommandMessage, chargeFeedbackMode, chargeTogglePending.value],
+    [modeAlignMessage, modeFeedbackMode, modeTogglePending.value || modeAlignPending.value],
+  ]) {
+    if (!pending && message.value && powerControlProgressed(baseline.value, current)) {
+      message.value = fault || ''
+    }
+  }
+})
 
 const chargingEtaText = computed(() => {
   if (!power.value?.charging || power.value?.thermal_protection) return ''
@@ -283,10 +330,15 @@ async function chooseRobot(robotId) {
   bluetoothBusy.value = bluetoothFeedback.value = ''
   selectedBluetoothAddress.value = ''
   bluetoothScanDevices.value = []
-  for (const target of Object.keys(volumeRequestVersions)) {
-    volumeRequestVersions[target] += 1
-    window.clearTimeout(volumeDebounceTimers[target])
-    volumeFeedback.value[target] = ''
+  if (String(selectedRobot.value?.id || '') !== String(robotId || '')) {
+    volumeSaveVersion += 1
+    volumeSaving.value = false
+    savedSpeakerVolumes.value = { ...defaultSpeakerVolumes }
+    for (const target of Object.keys(volumeRequestVersions)) {
+      volumeRequestVersions[target] += 1
+      volumeFeedback.value[target] = ''
+      speakerVolumeControls[target].value = defaultSpeakerVolumes[target]
+    }
   }
   chargeTogglePending.value = modeAlignPending.value = modeTogglePending.value = false
   chargeCommandMessage.value = modeAlignMessage.value = ''
@@ -305,15 +357,7 @@ async function chooseRobot(robotId) {
   ])
   recordBatterySample(liveStatus.value?.status?.power, liveStatus.value?.status?.sampled_at)
   const liveAudio = liveStatus.value?.status?.audio
-  if (liveAudio?.speaker_3588?.volume_percent != null) {
-    speaker3588Volume.value = liveAudio.speaker_3588.volume_percent
-  }
-  if (liveAudio?.speaker_nx?.volume_percent != null) {
-    speakerNxVolume.value = liveAudio.speaker_nx.volume_percent
-  }
-  if (liveAudio?.speaker_3588_bluetooth?.volume_percent != null) {
-    speakerBluetoothVolume.value = liveAudio.speaker_3588_bluetooth.volume_percent
-  }
+  syncSpeakerVolumes(liveAudio)
   selectedBluetoothAddress.value = liveAudio?.bluetooth_3588?.selected_address || ''
 }
 
@@ -402,6 +446,7 @@ async function toggleChargeControl() {
   if (!robotId) return
   const action = chargeControlMode.value === 'start' ? 'charge_start' : 'charge_stop'
   const expectedChargeRequested = action === 'charge_start'
+  const initialMode = powerMode.value
   chargeTogglePending.value = true
   chargeCommandMessage.value = ''
   modeAlignMessage.value = ''
@@ -410,20 +455,23 @@ async function toggleChargeControl() {
     if (version !== controlVersion) return
     chargeCommandMessage.value = action === 'charge_start'
       ? '正在上报充电准备状态并检查蓝牙、极片和正负极'
-      : '正在断开充电并恢复正常工作'
+      : '正在断开充电，保持当前工作模式'
     const latest = await waitForWorkMode({
       initialCommand: command,
       fetchCommand: id => fetchRobotCommand(robotId, id),
       fetchStatus: refreshChargeStatus,
-      expectedMode: action === 'charge_stop' ? 'normal' : undefined,
+      expectedMode: initialMode?.mode,
       expectedChargeRequested,
       isCurrent: () => version === controlVersion,
     })
     if (latest) chargeCommandMessage.value = action === 'charge_stop'
-      ? '充电已断开，已恢复正常工作'
+      ? '充电已断开，工作模式保持不变'
       : latest.powerMode.charge_stage === 'waiting_for_dock' ? '充电请求已接受，等待充电桩接触' : '充电状态已确认'
   } catch (error) {
-    if (version === controlVersion) chargeCommandMessage.value = error.message || '充电控制失败'
+    if (version === controlVersion) {
+      chargeCommandMessage.value = error.message || '充电控制失败'
+      chargeFeedbackMode.value = initialMode
+    }
   } finally {
     if (version === controlVersion) chargeTogglePending.value = false
   }
@@ -433,9 +481,10 @@ async function setWorkMode(expectedMode, align = false) {
   if (powerControlPending.value || !selectedRobot.value?.id) return
   const robotId = selectedRobot.value.id
   const version = controlVersion
+  const initialMode = powerMode.value
   const pending = align ? modeAlignPending : modeTogglePending
   pending.value = true
-  modeAlignMessage.value = expectedMode === 'normal' ? '正在断开充电并恢复正常工作' : '正在停车并进入省电待机'
+  modeAlignMessage.value = expectedMode === 'normal' ? '正在恢复正常工作，保持充电状态' : '正在进入省电待机，保持充电状态'
   try {
     const command = await sendRobotCommand(robotId, { action: 'power_mode', payload: { mode: expectedMode } })
     const latest = await waitForWorkMode({
@@ -448,7 +497,10 @@ async function setWorkMode(expectedMode, align = false) {
     })
     if (latest) modeAlignMessage.value = expectedMode === 'normal' ? '正常工作模式已恢复' : '已进入省电待机'
   } catch (error) {
-    if (version === controlVersion) modeAlignMessage.value = error.message || '工作模式切换失败'
+    if (version === controlVersion) {
+      modeAlignMessage.value = error.message || '工作模式切换失败'
+      modeFeedbackMode.value = initialMode
+    }
   } finally {
     if (version === controlVersion) pending.value = false
   }
@@ -458,15 +510,34 @@ async function forceModeAlignment() {
   return setWorkMode(powerMode.value?.mode, true)
 }
 
-function queueSpeakerVolume(target, volume) {
-  volumeRequestVersions[target] += 1
-  const version = volumeRequestVersions[target]
-  volumeFeedback.value = { ...volumeFeedback.value, [target]: '音量下发中' }
-  if (volumeDebounceTimers[target]) window.clearTimeout(volumeDebounceTimers[target])
+function syncSpeakerVolumes(snapshot) {
+  if (volumeSaving.value) return
+  for (const [target, control] of Object.entries(speakerVolumeControls)) {
+    const volume = snapshot?.[target]?.volume_percent
+    if (volume == null || changedSpeakerTargets.value.includes(target)) continue
+    savedSpeakerVolumes.value[target] = volume
+    control.value = volume
+  }
+}
+
+function editSpeakerVolume(target) {
+  volumeFeedback.value[target] = changedSpeakerTargets.value.includes(target) ? '未保存' : ''
+}
+
+async function saveSpeakerVolumes() {
   const robotId = selectedRobot.value?.id
-  volumeDebounceTimers[target] = window.setTimeout(() => {
-    setSpeakerVolume(target, Number(volume), version, robotId)
-  }, 250)
+  if (!robotId || volumeSaveDisabled.value) return
+  const version = ++volumeSaveVersion
+  const changes = changedSpeakerTargets.value.map(target => ({ target, volume: Number(speakerVolumeControls[target].value) }))
+  volumeSaving.value = true
+  try {
+    await Promise.all(changes.map(({ target, volume }) => {
+      volumeFeedback.value[target] = '音量下发中'
+      return setSpeakerVolume(target, volume, ++volumeRequestVersions[target], robotId)
+    }))
+  } finally {
+    if (version === volumeSaveVersion) volumeSaving.value = false
+  }
 }
 
 async function setSpeakerVolume(target, volume, version, robotId) {
@@ -486,6 +557,7 @@ async function setSpeakerVolume(target, volume, version, robotId) {
     if (version !== volumeRequestVersions[target]) return
     if (result.status === 'succeeded') {
       if (target === 'speaker_3588_bluetooth') applyBluetoothStatus(result.result_payload || result.result || {})
+      savedSpeakerVolumes.value[target] = volume
       volumeFeedback.value = { ...volumeFeedback.value, [target]: '音量下发成功' }
       return
     }
@@ -510,13 +582,12 @@ function applyBluetoothStatus(payload) {
   for (const device of payload.bluetooth_3588.devices || []) devices.set(device.address, device)
   bluetoothScanDevices.value = [...devices.values()]
   if (!selectedBluetoothAddress.value) selectedBluetoothAddress.value = payload.bluetooth_3588.selected_address || ''
-  const volume = payload.speaker_3588_bluetooth?.volume_percent
-  if (volume != null) speakerBluetoothVolume.value = volume
+  syncSpeakerVolumes(payload)
 }
 
 async function controlBluetooth(operation) {
   const robotId = selectedRobot.value?.id
-  if (!robotId || bluetoothBusy.value) return
+  if (!robotId || bluetoothBusy.value || volumeSaving.value) return
   const version = ++bluetoothRequestVersion
   bluetoothBusy.value = operation
   bluetoothFeedback.value = { status: '正在读取状态', scan: '正在扫描', connect: '正在连接', disconnect: '正在断开' }[operation]
@@ -891,9 +962,10 @@ onBeforeUnmount(() => window.clearInterval(dockProgressTimer))
 
 onBeforeUnmount(() => {
   bluetoothRequestVersion += 1
+  volumeSaveVersion += 1
+  for (const target of Object.keys(volumeRequestVersions)) volumeRequestVersions[target] += 1
   controlVersion += 1
   if (chargeRefreshTimer) window.clearInterval(chargeRefreshTimer)
-  Object.values(volumeDebounceTimers).forEach((timer) => window.clearTimeout(timer))
 })
 </script>
 
@@ -971,7 +1043,7 @@ onBeforeUnmount(() => {
                 :class="[chargeControlMode === 'start' ? 'primary-btn' : 'ghost-btn', 'compact-command', { 'danger-command': chargeControlMode === 'stop' }]"
                 :disabled="powerControlPending || !power?.available"
                 @click="toggleChargeControl"
-              >{{ chargeTogglePending ? '状态刷新中' : chargeControlMode === 'start' ? '开始充电' : '断开充电' }}</button>
+              ><Zap v-if="chargeControlMode === 'start'" :size="16" aria-hidden="true" /><Unplug v-else :size="16" aria-hidden="true" />{{ chargeTogglePending ? '状态刷新中' : chargeControlMode === 'start' ? '开始充电' : '断开充电' }}</button>
               <small v-if="chargeCommandMessage" class="charge-command-feedback">
                 {{ chargeCommandMessage }}
               </small>
@@ -1004,20 +1076,20 @@ onBeforeUnmount(() => {
             <strong>{{ selectedRobot.firmware_version }}</strong>
             <span>固件版本</span>
           </div>
-          <div class="metric-card battery-metric-card" :class="{ 'metric-card-active': powerMode?.mode === 'cooling_standby', 'metric-card-warning': powerMode?.transition_state === 'error' }">
+          <div class="metric-card battery-metric-card work-mode-metric-card" :class="{ 'metric-card-active': powerMode?.mode === 'cooling_standby', 'metric-card-warning': powerMode?.transition_state === 'error' }">
             <div class="battery-metric-copy">
               <strong>{{ powerModeText }}</strong>
               <span>工作模式</span>
-              <small>{{ powerModeStateText }}</small>
+              <small class="work-mode-feedback" role="status">{{ modeAlignMessage || powerModeStateText }}</small>
             </div>
             <div class="battery-charge-actions">
-              <button
-                type="button"
-                class="primary-btn compact-command"
-                :disabled="powerControlPending || !['normal', 'cooling_standby'].includes(powerMode?.mode) || liveStatus?.connection_status !== 'online'"
-                @click="setWorkMode(powerMode.mode === 'normal' ? 'cooling_standby' : 'normal')"
-              >{{ modeTogglePending ? '切换中' : powerMode?.mode === 'normal' ? '省电待机' : '正常工作' }}</button>
-              <small v-if="modeAlignMessage" class="charge-command-feedback" role="status">{{ modeAlignMessage }}</small>
+              <div class="work-mode-segments" role="group" aria-label="工作模式">
+                <button v-for="option in [{ mode: 'normal', label: '正常工作' }, { mode: 'cooling_standby', label: '省电待机' }]"
+                  :key="option.mode" type="button" :aria-pressed="powerMode?.mode === option.mode"
+                  :disabled="powerControlPending || powerMode?.mode === option.mode || liveStatus?.connection_status !== 'online'"
+                  @click="setWorkMode(option.mode)"
+                ><Activity v-if="option.mode === 'normal'" :size="15" aria-hidden="true" /><Leaf v-else :size="15" aria-hidden="true" />{{ option.label }}</button>
+              </div>
             </div>
           </div>
         </div>
@@ -1026,28 +1098,35 @@ onBeforeUnmount(() => {
           {{ statusSampleTime }} · 数据源：机器狗实时遥测
         </p>
 
-        <RobotGeoLocation :key="selectedRobot.id" :location="status?.geo_location" :connection-status="liveStatus?.connection_status" />
+        <RobotGeoLocation :key="selectedRobot.id" :robot-id="selectedRobot.id" :location="status?.geo_location" :connection-status="liveStatus?.connection_status" />
 
-          <div class="detail-card management-control-card">
+          <div class="detail-card management-control-card charge-state-panel">
           <div class="detail-card-head">
             <strong>充电与充电桩</strong>
-            <span :class="['state-chip', { ok: chargeStatus.charging, warning: chargeStatus.thermalProtection }]">{{ chargeText }}</span>
+            <span :class="['state-chip', { ok: chargeStatus.charging, warning: chargeStatus.thermalProtection }]">{{ chargeStatus.summaryText }}</span>
           </div>
-          <div class="status-facts">
-            <span>充电桩连接 <b>{{ chargeStatus.dockText }}</b></span>
+          <div class="status-facts charging-state-facts">
+            <span>实际充电 <b>{{ chargeText }}</b></span>
+            <span>桩端通信 <b>{{ chargeStatus.communicationText }}</b></span>
+            <span>停靠接触 <b>{{ chargeStatus.dockText }}</b></span>
             <span>充电控制器 <b>{{ chargeStatus.controllerText }}</b></span>
+            <span>控制模式 <b :class="{ 'controller-mismatch': chargeStatus.controllerMatches === false }">{{ chargeStatus.modeText }}</b></span>
+            <span>目标控制器 <b>{{ chargeStatus.expectedModeText }}</b></span>
+            <span>充电授权 <b>{{ chargeStatus.authorizationText }}</b></span>
+            <span class="charging-wide">停靠反馈 <b>{{ chargeStatus.feedbackText }}</b></span>
             <span>蓝牙 <b>{{ chargeStatus.bluetoothText }}</b></span>
-            <span>充电极片 <b>{{ chargeStatus.chargePinText }}</b></span>
-            <span>负极 <b>{{ chargeStatus.negativeContactText }}</b></span>
-            <span>正极 <b>{{ chargeStatus.positiveContactText }}</b></span>
+            <span :title="power?.charge_pin == null ? '' : `charge_pin=${power.charge_pin}`">极片检测 <b>{{ chargeStatus.chargePinText }}</b></span>
+            <span :title="power?.negative_contact == null ? '' : `cmin_status=${power.negative_contact}`">负极检测 <b>{{ chargeStatus.negativeContactText }}</b></span>
+            <span :title="power?.positive_contact == null ? '' : `cplus_status=${power.positive_contact}`">正极检测 <b>{{ chargeStatus.positiveContactText }}</b></span>
+            <span>电池电流 <b>{{ power?.available && power.current_a != null ? `${power.current_a} A` : '未知' }}</b></span>
             <span>电池温度 <b>{{ power?.temperature_c != null ? `${power.temperature_c} °C` : '未知' }}</b></span>
             <span>温度保护 <b>{{ power?.thermal_protection ? `已触发（阈值 ${power.charging_overheat_threshold_c ?? '未知'} °C）` : `未触发（阈值 ${power?.charging_overheat_threshold_c != null ? `${power.charging_overheat_threshold_c} °C` : '未知'}）` }}</b></span>
             <span>BMS 状态码 <b>{{ power?.error_code ?? '未知' }}</b></span>
             <span>工作模式 <b>{{ powerModeText }}</b></span>
             <span>模式状态 <b>{{ powerModeStateText }}</b></span>
-            <span>3588 运控 <b>{{ motionControlText }}（{{ motionControlService?.expected_active ? '正常模式应启动' : '省电待机应停止' }}）</b></span>
+            <span>3588 运控 <b>{{ motionControlText }}（{{ motionControlService?.expected_active ? '应启动' : '应停止' }}）</b></span>
             <span>充电流程 <b>{{ chargeStageText }}</b></span>
-            <span v-if="powerMode?.charge_stage_detail">充电条件 <b>{{ powerMode.charge_stage_detail }}</b></span>
+            <span v-if="powerMode?.charge_stage_detail" class="charging-wide">充电条件 <b>{{ powerMode.charge_stage_detail }}</b></span>
             <span>充电管理 <b>{{ powerMode?.auto_charge_enabled ? '已启用' : '未启用' }}</b></span>
             <span v-if="powerMode?.last_warning">模式告警 <b>{{ powerMode.last_warning }}</b></span>
           </div>
@@ -1073,12 +1152,14 @@ onBeforeUnmount(() => {
               <b>{{ service.matches_mode ? '一致' : '不一致' }}</b>
             </div>
           </div>
-          <p v-else class="service-state-empty">尚未收到服务状态，请刷新机器人状态。</p>
-          <p v-if="modeAlignMessage" class="command-feedback mode-align-feedback">{{ modeAlignMessage }}</p>
+          <p v-else class="service-state-empty">等待服务状态</p>
         </div>
 
-        <div class="detail-card management-control-card">
-          <strong>扬声器音量</strong>
+        <div class="detail-card management-control-card speaker-volume-settings" data-testid="speaker-volume-settings">
+          <div class="detail-card-head">
+            <strong>扬声器音量</strong>
+            <button type="button" class="primary-btn compact-command icon-command volume-save-button" aria-label="保存扬声器音量" title="保存扬声器音量" :disabled="volumeSaveDisabled" @click="saveSpeakerVolumes"><Save :size="16" aria-hidden="true" />{{ volumeSaving ? '保存中' : '保存' }}</button>
+          </div>
           <label class="volume-control">
             <span><b>3588 告警音响</b><small>{{ audio?.speaker_3588?.online ? '在线' : '离线' }}</small></span>
             <input
@@ -1086,8 +1167,9 @@ onBeforeUnmount(() => {
               type="range"
               min="0"
               max="100"
-              :disabled="Boolean(commandBusy) || !audio?.speaker_3588?.online"
-              @input="queueSpeakerVolume('speaker_3588', speaker3588Volume)"
+              aria-label="3588 告警音响音量"
+              :disabled="volumeSaving || Boolean(commandBusy) || !audio?.speaker_3588?.online"
+              @input="editSpeakerVolume('speaker_3588')"
             >
             <span class="volume-result">
               <output>{{ speaker3588Volume }}%</output>
@@ -1103,8 +1185,9 @@ onBeforeUnmount(() => {
               type="range"
               min="0"
               max="100"
-              :disabled="Boolean(commandBusy) || !audio?.speaker_nx?.online"
-              @input="queueSpeakerVolume('speaker_nx', speakerNxVolume)"
+              aria-label="NX 扬声器音量"
+              :disabled="volumeSaving || Boolean(commandBusy) || !audio?.speaker_nx?.online"
+              @input="editSpeakerVolume('speaker_nx')"
             >
             <span class="volume-result">
               <output>{{ speakerNxVolume }}%</output>
@@ -1121,8 +1204,8 @@ onBeforeUnmount(() => {
               min="0"
               max="100"
               aria-label="3588 蓝牙扬声器音量"
-              :disabled="Boolean(commandBusy) || Boolean(bluetoothBusy) || !bluetoothSpeaker.online"
-              @input="queueSpeakerVolume('speaker_3588_bluetooth', speakerBluetoothVolume)"
+              :disabled="volumeSaving || Boolean(commandBusy) || Boolean(bluetoothBusy) || !bluetoothSpeaker.online"
+              @input="editSpeakerVolume('speaker_3588_bluetooth')"
             >
             <span class="volume-result">
               <output>{{ speakerBluetoothVolume }}%</output>
@@ -1137,16 +1220,16 @@ onBeforeUnmount(() => {
           <div class="bluetooth-heading">
             <strong><Bluetooth :size="16" aria-hidden="true" />3588 蓝牙音响</strong>
             <span class="state-chip" :class="{ ok: bluetoothSpeaker.online }">{{ bluetoothSpeaker.online ? '已连接' : bluetooth.available ? '未连接' : '未就绪' }}</span>
-            <button type="button" class="bluetooth-icon-button" title="刷新蓝牙状态" aria-label="刷新蓝牙状态" :disabled="Boolean(bluetoothBusy)" @click="controlBluetooth('status')"><RefreshCw :size="16" /></button>
+            <button type="button" class="bluetooth-icon-button" title="刷新蓝牙状态" aria-label="刷新蓝牙状态" :disabled="volumeSaving || Boolean(bluetoothBusy)" @click="controlBluetooth('status')"><RefreshCw :size="16" /></button>
           </div>
           <div class="bluetooth-toolbar">
-            <select v-model="selectedBluetoothAddress" aria-label="3588 蓝牙音响设备" :disabled="Boolean(bluetoothBusy)">
+            <select v-model="selectedBluetoothAddress" aria-label="3588 蓝牙音响设备" :disabled="volumeSaving || Boolean(bluetoothBusy)">
               <option value="">选择蓝牙音响</option>
               <option v-for="device in bluetoothDevices" :key="device.address" :value="device.address">{{ device.name }} · {{ device.address }}{{ device.connected ? ' · 已连接' : '' }}</option>
             </select>
-            <button type="button" class="bluetooth-icon-button" title="扫描蓝牙音响" aria-label="扫描蓝牙音响" :disabled="Boolean(bluetoothBusy)" @click="controlBluetooth('scan')"><Search :size="16" /></button>
-            <button type="button" class="primary-btn compact-command bluetooth-connect" :disabled="Boolean(bluetoothBusy) || !selectedBluetoothAddress" @click="controlBluetooth('connect')"><Link2 :size="16" />{{ bluetoothBusy === 'connect' ? '连接中' : '连接' }}</button>
-            <button type="button" class="bluetooth-icon-button" title="断开蓝牙音响" aria-label="断开蓝牙音响" :disabled="Boolean(bluetoothBusy) || !bluetoothSpeaker.online" @click="controlBluetooth('disconnect')"><Unplug :size="16" /></button>
+            <button type="button" class="bluetooth-icon-button" title="扫描蓝牙音响" aria-label="扫描蓝牙音响" :disabled="volumeSaving || Boolean(bluetoothBusy)" @click="controlBluetooth('scan')"><Search :size="16" /></button>
+            <button type="button" class="primary-btn compact-command bluetooth-connect" :disabled="volumeSaving || Boolean(bluetoothBusy) || !selectedBluetoothAddress" @click="controlBluetooth('connect')"><Link2 :size="16" />{{ bluetoothBusy === 'connect' ? '连接中' : '连接' }}</button>
+            <button type="button" class="bluetooth-icon-button" title="断开蓝牙音响" aria-label="断开蓝牙音响" :disabled="volumeSaving || Boolean(bluetoothBusy) || !bluetoothSpeaker.online" @click="controlBluetooth('disconnect')"><Unplug :size="16" /></button>
           </div>
           <p v-if="bluetoothFeedback" class="command-feedback" :class="{ error: bluetoothFeedback.startsWith('操作失败') }" role="status">{{ bluetoothFeedback }}</p>
         </div>
@@ -1424,6 +1507,9 @@ onBeforeUnmount(() => {
 .sensor-parameter-fields input, .sensor-parameter-fields select { width: 100%; min-width: 0; box-sizing: border-box; }
 .sensor-settings-group .status-facts b, [data-testid="lidar-settings"] .status-facts b { overflow-wrap: anywhere; }
 .icon-command { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.volume-save-button { width: 96px; min-width: 96px; flex: 0 0 96px; }
+.speaker-volume-settings .detail-card-head strong { white-space: nowrap; }
+.speaker-volume-settings .volume-result small { white-space: normal; overflow-wrap: anywhere; }
 .bluetooth-control { min-width: 0; }
 .bluetooth-heading { display: flex; align-items: center; gap: 8px; }
 .bluetooth-heading strong { display: inline-flex; align-items: center; gap: 6px; margin-right: auto; }
@@ -1453,6 +1539,21 @@ onBeforeUnmount(() => {
   .charge-command-feedback { width: auto; }
 }
 .imu-calibration-details { font-size: 12px; color: var(--muted); }
+.battery-charge-actions > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 112px; min-height: 40px; font-size: 14px; line-height: 20px; }
+.work-mode-metric-card { grid-template-columns: minmax(0, 1fr); }
+.work-mode-metric-card .battery-charge-actions { align-items: stretch; }
+.work-mode-feedback { min-height: 18px; line-height: 18px; overflow-wrap: anywhere; }
+.work-mode-segments { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 3px; border: 1px solid var(--line); border-radius: 6px; }
+.work-mode-segments button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 0; width: 100%; min-height: 36px; padding: 6px; border: 0; border-radius: 4px; color: var(--muted); background: transparent; font-size: 13px; line-height: 20px; }
+.work-mode-segments button[aria-pressed="true"] { color: var(--text); background: var(--stage-bg); opacity: 1; }
+.management-control-card > .detail-card-head { flex-wrap: wrap; }
+.management-control-card .state-chip { white-space: normal; overflow-wrap: anywhere; }
+.management-control-card .charging-state-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+.charging-state-facts .charging-wide { grid-column: 1 / -1; }
+.charging-state-facts .controller-mismatch { color: var(--warning); }
+@media (orientation: portrait) {
+  .charge-state-panel > .detail-card-head { padding-right: 48px; }
+}
 .imu-calibration-details summary { cursor: pointer; margin-bottom: 10px; }
 [data-testid="body-imu-settings"] .detail-card-head { flex-wrap: wrap; }
 </style>

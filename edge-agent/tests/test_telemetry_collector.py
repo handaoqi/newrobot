@@ -138,6 +138,7 @@ def test_power_and_network_are_only_reported_while_fresh(monkeypatch):
     collector.on_network("5G SA", 68, csq=21)
 
     fresh = collector.build_status_snapshot()
+    assert isinstance(fresh["power"].pop("power_sample_id"), str)
     assert fresh["power"] == {
         "available": True,
         "percent": 48,
