@@ -22,12 +22,19 @@ const operation = ref('')
 const operationError = ref('')
 const operationResult = ref('')
 const inertial = computed(() => props.location?.inertial || {})
-const controlsUnavailable = computed(() => props.connectionStatus === 'offline'
-  || (inertial.value.observed_at != null && now.value - inertial.value.observed_at > 10))
+const controlsUnavailable = computed(() => props.connectionStatus !== 'online'
+  || !Number.isFinite(inertial.value.observed_at)
+  || now.value - inertial.value.observed_at > 10 || inertial.value.observed_at - now.value > 1)
 const alignReason = computed(() => controlsUnavailable.value ? '设备离线或 IMU 状态已过期'
   : locationStates[inertial.value.align_blocked_reason] || (!inertial.value.can_align ? '等待 IMU、锚点和静止状态确认' : ''))
+const reanchorReason = computed(() => controlsUnavailable.value ? '设备离线或 IMU 状态已过期'
+  : inertial.value.can_reanchor ? '' : locationStates[inertial.value.detail_reason]
+    || (inertial.value.stationary_seconds < 1 ? locationStates.not_stationary : '等待 IMU 和静止状态确认'))
 const resetReason = computed(() => controlsUnavailable.value ? '设备离线或 IMU 状态已过期'
   : locationStates[inertial.value.reset_blocked_reason] || (!inertial.value.can_reset ? '等待 IMU 静止状态确认' : ''))
+const alignmentStatus = computed(() => inertial.value.align_blocked_reason === 'anchor_unpaired'
+  && !controlsUnavailable.value && inertial.value.can_reanchor
+  ? '基站锚点未配对，重新锚定可用' : alignReason.value)
 const operationNames = { align_heading: '朝向对齐', reanchor: '重新锚定', reset_imu: 'IMU 静止重置与校准' }
 watch([() => props.robotId, () => inertial.value.generation, () => inertial.value.heading_reference], () => {
   headingEdited.value = false
@@ -129,14 +136,13 @@ async function geographicCommand(action) {
           <strong>地理位置推算</strong><small>{{ locationStates[inertial.status] || (inertial.status === 'ready' ? 'IMU 推算已就绪' : '等待 IMU 状态') }}<template v-if="inertial.alignment_source"> · {{ { manual: '人工朝向', rtk: 'RTK 航向', map: '地图方位' }[inertial.alignment_source] }}</template></small>
           <small v-if="inertial.detail_reason">{{ locationStates[inertial.detail_reason] || inertial.detail_reason }}<template v-if="inertial.position_stddev_m != null"> · 位移标准差 {{ inertial.position_stddev_m.toFixed(2) }} 米</template></small>
           <div class="geo-heading-controls">
-            <label>{{ inertial.heading_reference === 'sensor_x' ? 'BMI088 X轴朝向（°，北为0）' : '初始朝向（°，正北为0）' }}<input v-model.number="heading" type="number" min="0" max="359.9" step="0.1" :disabled="Boolean(operation)" @input="headingEdited = true" /></label>
+            <label><span class="geo-heading-caption">{{ inertial.heading_reference === 'sensor_x' ? 'BMI088 X轴朝向（°，北为0）' : '初始朝向（°，正北为0）' }}</span><input v-model.number="heading" type="number" min="0" max="359.9" step="0.1" :disabled="Boolean(operation)" @input="headingEdited = true" /></label>
             <button type="button" :title="operation ? '正在' + operationNames[operation] : alignReason || '对齐初始朝向'" aria-label="对齐初始朝向" :disabled="Boolean(alignReason) || Boolean(operation)" @click="geographicCommand('align_heading')"><Compass :size="18" /></button>
-            <button type="button" title="重新获取 Google 锚点，会额外调用一次定位" aria-label="重新获取 Google 锚点" :disabled="!inertial.can_reanchor || controlsUnavailable || Boolean(operation)" @click="geographicCommand('reanchor')"><RefreshCw :size="18" :class="{ spinning: operation === 'reanchor' }" /></button>
+            <button type="button" :title="operation ? '正在' + operationNames[operation] : reanchorReason || '重新获取 Google 锚点，会额外调用一次定位'" aria-label="重新获取 Google 锚点" :disabled="Boolean(reanchorReason) || Boolean(operation)" @click="geographicCommand('reanchor')"><RefreshCw :size="18" :class="{ spinning: operation === 'reanchor' }" /></button>
             <button type="button" :title="operation ? '正在' + operationNames[operation] : resetReason || '静止重置 IMU，重新校准零偏与推算原点'" aria-label="静止重置 IMU" :disabled="Boolean(resetReason) || Boolean(operation)" @click="geographicCommand('reset_imu')"><RotateCcw :size="18" :class="{ spinning: operation === 'reset_imu' }" /></button>
           </div>
           <small v-if="operation" role="status">等待机器狗完成{{ operationNames[operation] }}</small>
-          <small v-else-if="operationResult" role="status">{{ operationResult }}</small>
-          <small v-else-if="alignReason" role="status">{{ alignReason }}</small>
+          <small v-else role="status"><template v-if="operationResult">{{ operationResult }}<template v-if="alignmentStatus"> · </template></template>{{ alignmentStatus }}</small>
           <small v-if="inertial.automatic_heading_blocked_reason">{{ locationStates[inertial.automatic_heading_blocked_reason] }}</small>
           <p v-if="operationError" class="geo-map-error" role="alert">{{ operationError }}</p>
         </div>
@@ -212,7 +218,13 @@ dl { margin: 8px 0; line-height: 1.7; }dd { margin: 0; color: #66747c; overflow-
 .geo-units-heading strong { font-size: 12px; }.geo-units-heading select { box-sizing: border-box; min-width: 0; width: 200px; max-width: 100%; height: 30px; padding: 3px 6px; border: 1px solid #cbd8d2; border-radius: 4px; color: #304443; background: #fff; font-size: 12px; }
 .geo-unit-select { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
 .geo-unit-select svg,.geo-unit-select span { flex-shrink: 0; }.geo-unit-select b { flex: 1; min-width: 0; overflow-wrap: anywhere; }.geo-unit-select:disabled { cursor: default; }.selected-unit { border-left: 3px solid #087d68; padding-left: 8px !important; background: #eff8f5; }.selected-unit .geo-unit-select { color: #087d68; }
-.geo-inertial-controls { border-top: 1px solid #e0e7e5; margin-top: 14px; padding: 12px 8px; font-size: 12px; }.geo-heading-controls { display: flex; align-items: flex-end; gap: 7px; margin-top: 8px; }.geo-heading-controls label { flex: 1; min-width: 0; font-size: 11px; color: #64756e; }.geo-heading-controls input { display: block; box-sizing: border-box; width: 100%; height: 34px; margin-top: 5px; border: 1px solid #cbd8d2; border-radius: 4px; padding: 4px 7px; }.geo-heading-controls button { display: grid; place-items: center; flex-shrink: 0; width: 34px; height: 34px; padding: 0; border: 1px solid #cbd8d2; border-radius: 4px; background: #fff; color: #286356; cursor: pointer; }.geo-heading-controls button:disabled { opacity: .4; cursor: default; }.spinning { animation: geo-spin 1s linear infinite; }@keyframes geo-spin { to { transform: rotate(360deg); } }
+.geo-inertial-controls { border-top: 1px solid #e0e7e5; margin-top: 14px; padding: 12px 8px; font-size: 12px; }
+.geo-heading-controls { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, 34px); align-items: end; gap: 5px 7px; margin-top: 8px; }
+.geo-heading-controls label { display: contents; font-size: 11px; color: #64756e; }
+.geo-heading-caption { grid-column: 1 / -1; white-space: nowrap; line-height: 1.5; }
+.geo-heading-controls input { display: block; box-sizing: border-box; min-width: 0; width: 100%; height: 34px; min-height: 34px !important; border: 1px solid #cbd8d2; border-radius: 4px; padding: 4px 7px; }
+.geo-heading-controls button { display: grid; place-items: center; box-sizing: border-box; width: 34px; min-width: 34px; max-width: 34px; height: 34px; min-height: 34px !important; padding: 0; border: 1px solid #cbd8d2; border-radius: 4px; background: #fff; color: #286356; cursor: pointer; }
+.geo-heading-controls button:disabled { opacity: .4; cursor: default; }.spinning { animation: geo-spin 1s linear infinite; }@keyframes geo-spin { to { transform: rotate(360deg); } }
 @media (max-width: 760px) { .geo-layout { grid-template-columns: minmax(0, 1fr); }.geo-map { width: 100%; } }
 @media (max-width: 420px) { .geo-map-location { flex-wrap: wrap; }.geo-map-location > div { flex-basis: calc(100% - 27px); }.geo-place-provider { margin-left: 27px; }.geo-map-actions { gap: 6px; } }
 </style>

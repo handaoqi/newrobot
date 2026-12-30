@@ -1,14 +1,15 @@
 import { expect, test } from '@playwright/test'
 import { defaultRuntimeConfig } from '../../src/services/runtimeConfig.js'
 
-for (const width of [1440, 390]) {
+for (const width of [1440, 390, 320]) {
   test(`stationary IMU reset and heading controls at ${width}px`, async ({ page, context }, info) => {
-    test.setTimeout(45000)
+    test.setTimeout(60000)
     await page.setViewportSize({ width, height: 1000 })
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
     const commands = []
     let online = true
+    let observedAge = 0
     let inertial = { status: 'heading_unaligned', can_align: true, can_reanchor: true, can_reset: true,
       heading_reference: 'body', generation: 1, suggested_heading_deg: 90 }
     let pending = false
@@ -24,11 +25,13 @@ for (const width of [1440, 390]) {
       if (path === '/api/robots/') return route.fulfill({ json: [robot] })
       if (path === '/api/robots/1/') return route.fulfill({ json: robot })
       if (path === '/api/robots/1/status/') return route.fulfill({ json: { connection_status: online ? 'online' : 'offline',
-        status: { geo_location: { enabled: true, inertial: { ...inertial, observed_at: Date.now() / 1000 } },
+        status: { geo_location: { enabled: true, inertial: { ...inertial, observed_at: Date.now() / 1000 - observedAge } },
           power: { available: true, percent: 80 } } } })
       if (path === '/api/robots/1/geo-location/' && route.request().method() === 'POST') {
         const command = route.request().postDataJSON()
         commands.push(command)
+        if (command.action === 'reanchor') inertial = { ...inertial, status: 'heading_unaligned',
+          can_align: true, align_blocked_reason: null }
         return route.fulfill({ status: 202, json: { command: { id: command.action, status: pending ? 'sent' : 'succeeded' } } })
       }
       if (path === '/api/robots/1/commands/reset_imu/') return route.fulfill({ json: { id: 'reset_imu', status: pending ? 'sent' : 'succeeded' } })
@@ -39,6 +42,7 @@ for (const width of [1440, 390]) {
     await controls.scrollIntoViewIfNeeded()
     const heading = controls.getByRole('spinbutton')
     const align = controls.getByRole('button', { name: '对齐初始朝向', exact: true })
+    const reanchor = controls.getByRole('button', { name: '重新获取 Google 锚点', exact: true })
     const reset = controls.getByRole('button', { name: '静止重置 IMU', exact: true })
     await expect(heading).toHaveValue('90')
     await heading.fill('37')
@@ -67,6 +71,17 @@ for (const width of [1440, 390]) {
     await expect(align).toHaveAttribute('title', '等待配对基站锚点')
     await expect(heading).toHaveValue('')
     await expect(controls).toContainText('BMI088 安装朝向未标定')
+    await expect(controls.getByRole('status')).toContainText('基站锚点未配对，重新锚定可用')
+    await expect(align).toBeDisabled()
+    await expect(reanchor).toBeEnabled()
+    const caption = controls.locator('.geo-heading-caption')
+    await expect(heading).toHaveAccessibleName('BMI088 X轴朝向（°，北为0）')
+    const captionLines = await caption.evaluate(element => {
+      const range = document.createRange()
+      range.selectNodeContents(element)
+      return [...range.getClientRects()].map(rect => ({ top: rect.top, bottom: rect.bottom }))
+    })
+    expect(captionLines).toHaveLength(1)
     expect(commands).toEqual([{ action: 'align_heading', heading_deg: 37 }, { action: 'reset_imu' }])
     await controls.scrollIntoViewIfNeeded()
     await page.screenshot({ path: info.outputPath(`imu-reset-${width}.png`) })
@@ -80,6 +95,28 @@ for (const width of [1440, 390]) {
       expect(button.width).toBe(button.height)
       expect(button.width).toBeGreaterThanOrEqual(34)
     }
+
+    await reanchor.click()
+    await expect(controls.getByRole('status')).toHaveText('重新锚定已完成')
+    await expect(align).toBeEnabled({ timeout: 8000 })
+    await expect(controls).not.toContainText('等待配对基站锚点')
+    expect(commands.at(-1)).toEqual({ action: 'reanchor' })
+    await heading.fill('37')
+    await align.click()
+    expect(commands.at(-1)).toEqual({ action: 'align_heading', heading_deg: 37 })
+    await expect(controls.getByRole('status')).toHaveText('朝向对齐已完成')
+
+    inertial = { ...inertial, can_reanchor: false, can_align: false,
+      align_blocked_reason: 'position_uncertainty', detail_reason: 'position_uncertainty' }
+    await expect(reanchor).toHaveAttribute('title', 'IMU 位移误差越限', { timeout: 8000 })
+    await expect(reanchor).toBeDisabled()
+    await expect(controls.getByRole('status')).toContainText('IMU 位移误差越限')
+
+    inertial = { ...inertial, can_reanchor: true, can_align: true, align_blocked_reason: null, detail_reason: null }
+    observedAge = 20
+    await expect(reanchor).toHaveAttribute('title', '设备离线或 IMU 状态已过期', { timeout: 8000 })
+    await expect(reanchor).toBeDisabled()
+    await expect(align).toBeDisabled()
     online = false
     inertial.can_reset = true
     inertial.reset_blocked_reason = null
